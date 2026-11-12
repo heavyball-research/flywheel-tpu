@@ -21,13 +21,16 @@ import pytest
 
 from flywheel_tpu.sparse_attention.dsa.attention import (
     dsa_attention_from_indices,
+    route_plan,
 )
 from flywheel_tpu.sparse_attention.dsa.routing import (
     MAX_MASKED_DENSE_KV_LEN_WITH_UNION,
     MIN_MASKED_DENSE_Q_LEN,
     MIN_UNION_Q_LEN,
+    MODE_UNION,
 )
 from tests.softmax_attention.mla.reference import SM_SCALE, check_is_allclose
+from tests.softmax_attention.util import requires_mxu_accumulators
 from tests.sparse_attention.dsa_reference import (
     LENGTH_CELLS,
     PADDED_TOKENS,
@@ -86,9 +89,36 @@ def mixed_params(heads: int) -> list[DsaParam]:
     ]
 
 
+def compiles_union_mode(param: DsaParam) -> bool:
+    """Whether the rule compiles the union mode for param's batch, as
+    dsa_attention_from_indices plans it on this chip."""
+    num_tokens = sum(param.q_lens) + param.padded_tokens
+    plan = route_plan(
+        None,
+        num_tokens=num_tokens,
+        num_heads=param.h_q,
+        batch=len(param.q_lens),
+        top_k=param.top_k,
+        max_seqlen_q=num_tokens,
+        max_seqlen_k=max(map(sum, zip(param.q_lens, param.prefix_lens))),
+        return_lse=False,
+    )
+    return MODE_UNION in plan.modes
+
+
+def by_capability(param: DsaParam):
+    """param, skipped on a chip without MXU result accumulators if its batch
+    compiles the union attention kernel, which is written with the explicit
+    MXU pipeline."""
+    if compiles_union_mode(param):
+        return pytest.param(param, marks=requires_mxu_accumulators)
+    else:
+        return param
+
+
 # Note (david): the slots past each token's positions name positions it sees.
 PARAMS = [
-    param
+    by_capability(param)
     for heads in HEADS
     for param in (
         *grid_params(h_q=heads, has_stale_slots=True),
