@@ -35,7 +35,7 @@ import json
 import pathlib
 from collections import defaultdict
 
-IMPLS = ("rpa", "splash", "flywheel")
+IMPLS = ("rpa", "splash", "kvmajor", "flywheel")
 SEGMENTS = ("qkv_proj", "layout", "attn_kernel", "out_proj")
 
 

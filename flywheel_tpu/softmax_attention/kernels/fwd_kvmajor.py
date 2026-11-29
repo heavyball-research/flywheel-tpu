@@ -1,0 +1,479 @@
+# Copyright 2026 heavyball-research
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Experimental kv-major dense forward for head_dim <= 128.
+
+The q-major kernels compute S = Q K^T and O += P V. At head_dim 128 the PV
+product has only 128 output columns, so it fills half of a 256-wide MXU. This
+kernel computes S^T = K Q^T (kv on sublanes, q on lanes) and O^T += V^T P^T:
+the stationary MXU operand of the PV product is then a full (kv, q) tile of
+P^T, and head_dim becomes the number of streamed rows.
+
+Note (deepolar): the kv-major layout follows maxdiffusion's
+custom_splash_attention.py (AI-Hypercomputer/maxdiffusion#392, from Yuyan
+Peng's Wan 2.2 torchax kernel), and dropping the per-block running max
+follows the fixed-m softmax of maxdiffusion#436/#477 and CLiS
+(arXiv:2611.00444). Instead of their Cauchy-Schwarz bound, the softmax here
+keeps FlyWheel's static anchor (the max of each query's first key chunk)
+and its checked row sum: a kv block whose row sums exceed the overflow guard
+is replayed from the state before the block with a raised anchor.
+"""
+
+import functools
+import math
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from flywheel_tpu.softmax_attention.config import vmem_limit_bytes as default_vmem
+from flywheel_tpu.softmax_attention.softmax import overflow_guard_threshold
+
+LOG2E = math.log2(math.e)
+# Note (deepolar): finite stand-in for -inf; exp2 of it minus any real anchor
+# is exactly 0, and it never wins a max against a real score.
+MASK = -1e30
+NT_DIMS = (((1,), (1,)), ((), ()))  # a @ b^T
+TN_DIMS = (((0,), (0,)), ((), ()))  # a^T @ b
+
+
+def _kernel(
+    qi_ref,
+    kj_ref,
+    q_ref,
+    k_ref,
+    v_ref,
+    o_ref,
+    qs_ref,
+    anchor_ref,
+    sum_ref,
+    acc_ref,
+    flag_ref,
+    *,
+    scale,
+    compact,
+    replay_rows,
+    replay_lanes,
+    bq,
+    bkv,
+    fkv,
+    fin,
+    q_len,
+    kv_len,
+    causal,
+    guard,
+    tau,
+):
+    if compact:
+        # Note (deepolar): a causal grid walks only the live (query tile, kv
+        # block) pairs listed in qi_ref / kj_ref; a grid over every pair spent
+        # a step on each block above the diagonal.
+        t = pl.program_id(1)
+        i, j = qi_ref[t], kj_ref[t]
+    else:
+        i, j = pl.program_id(1), pl.program_id(2)
+    write = j % 2
+    read = 1 - write
+    q_start = (i * bq) % q_len  # token of the tile's first query lane
+    kv_start = j * bkv
+    last_block = (kv_len - 1) // bkv
+    if causal:
+        last_block = jnp.minimum(last_block, (q_start + bq - 1) // bkv)
+    detect = 2.0**tau  # a row sum above this may hold a score past the guard
+
+    def scores(c, sub):
+        """(fin, bq) scores of rows [c*fkv + sub*fin, +fin) of the block."""
+        off = c * fkv + sub * fin
+        k = k_ref[pl.ds(off, fin), :]
+        s = lax.dot_general(
+            k, qs_ref[...], NT_DIMS, preferred_element_type=jnp.float32
+        )
+        return s, off
+
+    def scores_wide(c):
+        """(fkv, bq) scores of compute chunk c in one matmul."""
+        # Note (deepolar): one matmul per fkv keys, sliced by fin for the
+        # softmax, as CustomSplash does: the stationary q^T tiles then load
+        # once per fkv keys instead of once per fin. 1-4% faster on v6e
+        # (Wan 1.3B 23.70 -> 23.53 ms, causal 8K GQA 1.15 -> 1.10 ms).
+        k = k_ref[pl.ds(c * fkv, fkv), :]
+        return lax.dot_general(
+            k, qs_ref[...], NT_DIMS, preferred_element_type=jnp.float32
+        )
+
+    def mask(s, off, masked):
+        if not masked:
+            return s
+        kv_idx = kv_start + off + lax.broadcasted_iota(jnp.int32, s.shape, 0)
+        ok = kv_idx < kv_len
+        if causal:
+            q_idx = q_start + lax.broadcasted_iota(jnp.int32, s.shape, 1)
+            ok = jnp.logical_and(ok, kv_idx <= q_idx)
+        return jnp.where(ok, s, MASK)
+
+    @pl.when(j == 0)
+    def _init():
+        # Note (deepolar): q is scaled by softmax_scale * log2(e) once per
+        # query tile here, so the wrapper does not spend a pass over q on it.
+        qs_ref[...] = (q_ref[...].astype(jnp.float32) * scale).astype(
+            qs_ref.dtype
+        )
+        # Note (deepolar): the anchor is each query's max over the first fin
+        # keys. Under causal masking key 0 is visible to every query, so the
+        # anchor is always a real score and its own term keeps row sum >= 1.
+        s, off = scores(0, 0)
+        s = mask(s, off, True)
+        anchor_ref[...] = jnp.broadcast_to(
+            s.max(axis=0, keepdims=True), anchor_ref.shape
+        )
+        sum_ref[1] = jnp.zeros(sum_ref.shape[1:], jnp.float32)
+        acc_ref[1] = jnp.zeros(acc_ref.shape[1:], jnp.float32)
+        flag_ref[0] = 0
+
+    def fixed_pass(masked):
+        anchor = anchor_ref[0:1, :]
+        row_sum = sum_ref[read, 0:1, :]
+        acc = acc_ref[read]
+        for c in range(bkv // fkv):
+            wide = scores_wide(c)
+            for sub in range(fkv // fin):
+                s, off = wide[sub * fin : (sub + 1) * fin], c * fkv + sub * fin
+                s = mask(s, off, masked)
+                p = jnp.exp2(s - anchor)
+                row_sum = row_sum + p.sum(axis=0, keepdims=True)
+                v = v_ref[pl.ds(off, fin), :]
+                acc = acc + lax.dot_general(
+                    v,
+                    p.astype(v.dtype),
+                    TN_DIMS,
+                    preferred_element_type=jnp.float32,
+                )
+        sum_ref[write, 0:1, :] = row_sum
+        acc_ref[write] = acc
+        return row_sum
+
+    def diag_pass():
+        # Note (deepolar): on the diagonal block (block_q == block_kv), kv
+        # rows [off, off + fin) are invisible to the query lanes before off,
+        # so each step scores only lanes [off, bq). The first step starts at
+        # lane 0 and carries every lane over from the read slot.
+        anchor = anchor_ref[0:1, :]
+        for c in range(bkv // fkv):
+            for sub in range(fkv // fin):
+                off = c * fkv + sub * fin
+                lo = off
+                k = k_ref[pl.ds(off, fin), :]
+                s = lax.dot_general(
+                    k,
+                    qs_ref[pl.ds(lo, bq - lo), :],
+                    NT_DIMS,
+                    preferred_element_type=jnp.float32,
+                )
+                kv_idx = (
+                    kv_start + off + lax.broadcasted_iota(jnp.int32, s.shape, 0)
+                )
+                q_idx = (
+                    q_start + lo + lax.broadcasted_iota(jnp.int32, s.shape, 1)
+                )
+                ok = jnp.logical_and(kv_idx <= q_idx, kv_idx < kv_len)
+                s = jnp.where(ok, s, MASK)
+                p = jnp.exp2(s - anchor[:, lo:])
+                v = v_ref[pl.ds(off, fin), :]
+                pv = lax.dot_general(
+                    v,
+                    p.astype(v.dtype),
+                    TN_DIMS,
+                    preferred_element_type=jnp.float32,
+                )
+                src = read if off == 0 else write
+                sum_ref[write, 0:1, lo:] = sum_ref[src, 0:1, lo:] + p.sum(
+                    axis=0, keepdims=True
+                )
+                acc_ref[write, :, lo:] = acc_ref[src, :, lo:] + pv
+        return sum_ref[write, 0:1, :]
+
+    def replay_pass(masked):
+        # Note (deepolar): FlyWheel's guarded replay: rerun the block from
+        # the state before it, raising a query's anchor only when its chunk
+        # max passes it by more than tau, so every exp2 stays <= 2^tau. It
+        # is rare, so it runs as a rolled loop over replay_rows keys and
+        # replay_lanes queries at a time. Full-width f32 temporaries here
+        # took VMEM from the common path: at block_q 8192 that path ran 2.7x
+        # slower with the replay compiled in, even though it never ran.
+        sum_ref[write, 0:1, :] = sum_ref[read, 0:1, :]
+        acc_ref[write] = acc_ref[read]
+        lanes = replay_lanes
+        rows_steps = bkv // replay_rows
+
+        def step(t, carry):
+            r, l = t % rows_steps, t // rows_steps
+            off = pl.multiple_of(r * replay_rows, replay_rows)
+            lo = pl.multiple_of(l * lanes, lanes)
+            k = k_ref[pl.ds(off, replay_rows), :]
+            s = lax.dot_general(
+                k,
+                qs_ref[pl.ds(lo, lanes), :],
+                NT_DIMS,
+                preferred_element_type=jnp.float32,
+            )
+            if masked:
+                kv_idx = (
+                    kv_start + off + lax.broadcasted_iota(jnp.int32, s.shape, 0)
+                )
+                ok = kv_idx < kv_len
+                if causal:
+                    q_idx = (
+                        q_start
+                        + lo
+                        + lax.broadcasted_iota(jnp.int32, s.shape, 1)
+                    )
+                    ok = jnp.logical_and(ok, kv_idx <= q_idx)
+                s = jnp.where(ok, s, MASK)
+            anchor = anchor_ref[0:1, pl.ds(lo, lanes)]
+            chunk_max = s.max(axis=0, keepdims=True)
+            raised = jnp.where(chunk_max - anchor > tau, chunk_max, anchor)
+            rescale = jnp.exp2(anchor - raised)
+            p = jnp.exp2(s - raised)
+            v = v_ref[pl.ds(off, replay_rows), :]
+            pv = lax.dot_general(
+                v,
+                p.astype(v.dtype),
+                TN_DIMS,
+                preferred_element_type=jnp.float32,
+            )
+            sum_ref[write, 0:1, pl.ds(lo, lanes)] = rescale * sum_ref[
+                write, 0:1, pl.ds(lo, lanes)
+            ] + p.sum(axis=0, keepdims=True)
+            acc_ref[write, :, pl.ds(lo, lanes)] = (
+                rescale * acc_ref[write, :, pl.ds(lo, lanes)] + pv
+            )
+            anchor_ref[:, pl.ds(lo, lanes)] = jnp.broadcast_to(
+                raised, (anchor_ref.shape[0], lanes)
+            )
+            return carry
+
+        lax.fori_loop(0, rows_steps * (bq // lanes), step, 0)
+
+    def run_block(masked, diagonal=False):
+        row_sum = diag_pass() if diagonal else fixed_pass(masked)
+        if guard:
+            risk = jnp.logical_not(row_sum <= detect)
+            flag_ref[0] = jnp.max(risk.astype(jnp.int32))
+
+            @pl.when(flag_ref[0] > 0)
+            def _replay():
+                replay_pass(True if diagonal else masked)
+
+    split_diagonal = causal and bq == bkv and bkv % fin == 0
+    if split_diagonal:
+        # With block_q == block_kv only the diagonal block crosses the
+        # diagonal; the kv tail can still need a mask on other blocks.
+        is_diag = j == q_start // bkv
+        tail = kv_start + bkv > kv_len
+        off_diag = jnp.logical_not(is_diag)
+        pl.when(jnp.logical_and(off_diag, jnp.logical_not(tail)))(
+            lambda: run_block(False)
+        )
+        pl.when(jnp.logical_and(off_diag, tail))(lambda: run_block(True))
+        pl.when(is_diag)(lambda: run_block(True, diagonal=True))
+    else:
+        # A block needs masks when it holds the kv tail or crosses the
+        # diagonal.
+        needs_mask = kv_start + bkv > kv_len
+        if causal:
+            needs_mask = jnp.logical_or(
+                needs_mask, kv_start + bkv - 1 > q_start
+            )
+        pl.when(jnp.logical_not(needs_mask))(lambda: run_block(False))
+        pl.when(needs_mask)(lambda: run_block(True))
+
+    @pl.when(j == last_block)
+    def _finish():
+        final = last_block % 2
+        out = acc_ref[final] / sum_ref[final, 0:1, :]
+        o_ref[...] = out.T.astype(o_ref.dtype)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "softmax_scale",
+        "causal",
+        "block_q",
+        "block_kv",
+        "block_kv_compute",
+        "block_kv_inner",
+        "guard",
+        "vmem_limit_bytes",
+        "interpret",
+    ),
+)
+def kvmajor_attention(
+    q,
+    k,
+    v,
+    *,
+    softmax_scale=None,
+    causal=False,
+    block_q=None,
+    block_kv=None,
+    block_kv_compute=None,
+    block_kv_inner=None,
+    guard=True,
+    vmem_limit_bytes=None,
+    interpret=False,
+):
+    """Head-major dense attention: q (B, Hq, Sq, D), k and v (B, Hkv, Skv, D),
+    out (B, Hq, Sq, D). D <= 128; Hq % Hkv == 0; causal needs Sq == Skv.
+
+    The query heads that share a KV head are stacked along the lane axis, so
+    each kv tile serves group * block_q queries per load.
+    """
+    batch, hq, sq, d = q.shape
+    _, hkv, skv, _ = k.shape
+    if d > 128:
+        raise ValueError(f"kv-major path is for head_dim <= 128, got {d}.")
+    if hq % hkv:
+        raise ValueError(f"{hq=} must be a multiple of {hkv=}.")
+    if causal and sq != skv:
+        raise ValueError(
+            "causal kv-major attention needs seqlen_q == seqlen_k."
+        )
+    scale = 1.0 / math.sqrt(d) if softmax_scale is None else softmax_scale
+    group = hq // hkv
+    # Note (deepolar): defaults are the fastest tiles measured on v6e by
+    # kernel device time: long non-causal rows amortize the per-step cost
+    # over wide query tiles, causal rows keep block_q == block_kv for the
+    # diagonal split. A tile halves while padding the sequence to it would
+    # add more than 1/16 (Wan 2.1 at 480p, 32760 tokens: 8192 -> 4096).
+    default = (2048, 2048, 512, 256) if causal else (8192, 2048, 1024, 512)
+
+    def fit(n, tile):
+        while tile > 128 and -(-n // tile) * tile * 16 > n * 17:
+            tile //= 2
+        return tile
+
+    bq = block_q or fit(sq, default[0])
+    bkv = block_kv or fit(skv, default[1])
+    if causal and not (block_q or block_kv):
+        bq = bkv = min(bq, bkv)
+    fkv = min(block_kv_compute or default[2], bkv)
+    fin = min(block_kv_inner or default[3], fkv)
+    if bkv % fkv or fkv % fin:
+        raise ValueError(f"{bkv=} {fkv=} {fin=} must nest.")
+    sq_pad = -(-sq // bq) * bq
+    skv_pad = -(-skv // bkv) * bkv
+    qs = jnp.pad(q, ((0, 0), (0, 0), (0, sq_pad - sq), (0, 0)))
+    # Note (deepolar): GQA heads become consecutive query tiles of one row.
+    qs = qs.reshape(batch * hkv, group * sq_pad, d)
+    k = jnp.pad(k, ((0, 0), (0, 0), (0, skv_pad - skv), (0, 0)))
+    v = jnp.pad(v, ((0, 0), (0, 0), (0, skv_pad - skv), (0, 0)))
+    k = k.reshape(batch * hkv, skv_pad, d)
+    v = v.reshape(batch * hkv, skv_pad, d)
+    num_q_tiles = group * sq_pad // bq
+    last = (skv - 1) // bkv
+
+    pairs = [
+        (i, j)
+        for i in range(num_q_tiles)
+        for j in range(
+            1
+            + (
+                min(last, ((i * bq) % sq_pad + bq - 1) // bkv)
+                if causal
+                else last
+            )
+        )
+    ]
+    # Note (deepolar): the pair grid only when it skips steps: with every
+    # pair live (one kv block per query tile) it measured 1.5x slower than
+    # the plain grid on v6e (causal, 2K, GQA 24:8, batch 4).
+    compact = len(pairs) < num_q_tiles * (last + 1)
+    if not compact:
+        pairs = [(0, 0)]
+    qi = jnp.asarray([p[0] for p in pairs], jnp.int32)
+    kj = jnp.asarray([p[1] for p in pairs], jnp.int32)
+
+    kernel = functools.partial(
+        _kernel,
+        scale=scale * LOG2E,
+        compact=compact,
+        replay_rows=min(fin, 128),
+        replay_lanes=min(bq, 2048),
+        bq=bq,
+        bkv=bkv,
+        fkv=fkv,
+        fin=fin,
+        q_len=sq_pad,
+        kv_len=skv,
+        causal=causal,
+        guard=guard,
+        tau=overflow_guard_threshold(skv),
+    )
+    if compact:
+        grid = (batch * hkv, len(pairs))
+        semantics = ("parallel", "arbitrary")
+
+        def q_map(b, t, qi_ref, kj_ref):
+            del kj_ref  # Unused.
+            return (b, qi_ref[t], 0)
+
+        def kv_map(b, t, qi_ref, kj_ref):
+            del qi_ref  # Unused.
+            return (b, kj_ref[t], 0)
+
+    else:
+        grid = (batch * hkv, num_q_tiles, last + 1)
+        semantics = ("parallel", "parallel", "arbitrary")
+
+        def q_map(b, i, j, qi_ref, kj_ref):
+            del j, qi_ref, kj_ref  # Unused.
+            return (b, i, 0)
+
+        def kv_map(b, i, j, qi_ref, kj_ref):
+            del i, qi_ref, kj_ref  # Unused.
+            return (b, j, 0)
+
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=2,
+        grid=grid,
+        in_specs=[
+            pl.BlockSpec((None, bq, d), q_map),
+            pl.BlockSpec((None, bkv, d), kv_map),
+            pl.BlockSpec((None, bkv, d), kv_map),
+        ],
+        out_specs=pl.BlockSpec((None, bq, d), q_map),
+        scratch_shapes=[
+            pltpu.VMEM((bq, d), q.dtype),
+            pltpu.VMEM((8, bq), jnp.float32),
+            pltpu.VMEM((2, 8, bq), jnp.float32),
+            pltpu.VMEM((2, d, bq), jnp.float32),
+            pltpu.SMEM((1,), jnp.int32),
+        ],
+    )
+    out = pl.pallas_call(
+        kernel,
+        grid_spec=grid_spec,
+        out_shape=jax.ShapeDtypeStruct(qs.shape, q.dtype),
+        name="flash_attn_kvmajor_fwd",
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=semantics,
+            vmem_limit_bytes=vmem_limit_bytes or default_vmem(),
+        ),
+        interpret=interpret,
+    )(qi, kj, qs, k, v)
+    out = out.reshape(batch, hkv, group, sq_pad, d)[:, :, :, :sq]
+    return out.reshape(batch, hq, sq, d)
