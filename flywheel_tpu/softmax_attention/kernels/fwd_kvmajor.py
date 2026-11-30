@@ -357,8 +357,9 @@ def kvmajor_attention(
     # Note (deepolar): defaults are the fastest tiles measured on v6e by
     # kernel device time: long non-causal rows amortize the per-step cost
     # over wide query tiles, causal rows keep block_q == block_kv for the
-    # diagonal split. A tile halves while padding the sequence to it would
-    # add more than 1/16 (Wan 2.1 at 480p, 32760 tokens: 8192 -> 4096).
+    # diagonal split (one block per row up to 16K, below). A tile halves
+    # while padding the sequence to it would add more than 1/16 (Wan 2.1 at
+    # 480p, 32760 tokens: 8192 -> 4096).
     default = (2048, 2048, 512, 256) if causal else (8192, 2048, 1024, 512)
 
     def fit(n, tile):
@@ -370,6 +371,16 @@ def kvmajor_attention(
     bkv = block_kv or fit(skv, default[1])
     if causal and not (block_q or block_kv):
         bq = bkv = min(bq, bkv)
+        # Note (deepolar): up to 16K tokens a causal row is one diagonal
+        # block (one grid step per query head), which beat every multi-block
+        # tiling on v6e: 32 heads, 4K 488 -> 329 us, 8K 1473 -> 1054 us,
+        # 16K 4943 -> 4333 us. Larger diagonal blocks run out of VMEM, and
+        # tiles over 2048 with several kv blocks per row ran 3-6x slower.
+        # Short rows take 512-key softmax chunks (1K 66.8 -> 56.3 us).
+        whole = -(-sq // 512) * 512 if sq > 512 else -(-sq // 128) * 128
+        if whole <= 16384:
+            bq = bkv = whole
+            default = default[:3] + ((512,) if whole <= 2048 else default[3:])
     fkv = min(block_kv_compute or default[2], bkv)
     fin = min(block_kv_inner or default[3], fkv)
     if bkv % fkv or fkv % fin:
@@ -377,13 +388,15 @@ def kvmajor_attention(
     sq_pad = -(-sq // bq) * bq
     skv_pad = -(-skv // bkv) * bkv
     qs = jnp.pad(q, ((0, 0), (0, 0), (0, sq_pad - sq), (0, 0)))
-    # Note (deepolar): GQA heads become consecutive query tiles of one row.
-    qs = qs.reshape(batch * hkv, group * sq_pad, d)
     k = jnp.pad(k, ((0, 0), (0, 0), (0, skv_pad - skv), (0, 0)))
     v = jnp.pad(v, ((0, 0), (0, 0), (0, skv_pad - skv), (0, 0)))
-    k = k.reshape(batch * hkv, skv_pad, d)
-    v = v.reshape(batch * hkv, skv_pad, d)
-    num_q_tiles = group * sq_pad // bq
+    # Note (deepolar): the GQA heads of a kv head are consecutive query tiles
+    # of one grid row. The index maps pick them from the head-major q, which
+    # the kernel takes as it is: reshaping q to (B * Hkv, group * Sq, D)
+    # here made XLA write the q projection in another layout and transpose
+    # it (GQA 32:8, 4K: +0.26 ms in the projection, +0.04 ms copy).
+    tiles_per_head = sq_pad // bq
+    num_q_tiles = group * tiles_per_head
     last = (skv - 1) // bkv
 
     pairs = [
@@ -423,17 +436,23 @@ def kvmajor_attention(
         guard=guard,
         tau=overflow_guard_threshold(skv),
     )
+
+    def q_block(b, i):
+        """Block index in q (B, Hq, Sq, D) of query tile i of grid row b."""
+        head = (b % hkv) * group + i // tiles_per_head
+        return (b // hkv, head, i % tiles_per_head, 0)
+
     if compact:
         grid = (batch * hkv, len(pairs))
         semantics = ("parallel", "arbitrary")
 
         def q_map(b, t, qi_ref, kj_ref):
             del kj_ref  # Unused.
-            return (b, qi_ref[t], 0)
+            return q_block(b, qi_ref[t])
 
         def kv_map(b, t, qi_ref, kj_ref):
             del qi_ref  # Unused.
-            return (b, kj_ref[t], 0)
+            return (b // hkv, b % hkv, kj_ref[t], 0)
 
     else:
         grid = (batch * hkv, num_q_tiles, last + 1)
@@ -441,21 +460,21 @@ def kvmajor_attention(
 
         def q_map(b, i, j, qi_ref, kj_ref):
             del j, qi_ref, kj_ref  # Unused.
-            return (b, i, 0)
+            return q_block(b, i)
 
         def kv_map(b, i, j, qi_ref, kj_ref):
             del i, qi_ref, kj_ref  # Unused.
-            return (b, j, 0)
+            return (b // hkv, b % hkv, j, 0)
 
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
         grid=grid,
         in_specs=[
-            pl.BlockSpec((None, bq, d), q_map),
-            pl.BlockSpec((None, bkv, d), kv_map),
-            pl.BlockSpec((None, bkv, d), kv_map),
+            pl.BlockSpec((None, None, bq, d), q_map),
+            pl.BlockSpec((None, None, bkv, d), kv_map),
+            pl.BlockSpec((None, None, bkv, d), kv_map),
         ],
-        out_specs=pl.BlockSpec((None, bq, d), q_map),
+        out_specs=pl.BlockSpec((None, None, bq, d), q_map),
         scratch_shapes=[
             pltpu.VMEM((bq, d), q.dtype),
             pltpu.VMEM((8, bq), jnp.float32),
@@ -475,5 +494,4 @@ def kvmajor_attention(
         ),
         interpret=interpret,
     )(qi, kj, qs, k, v)
-    out = out.reshape(batch, hkv, group, sq_pad, d)[:, :, :, :sq]
-    return out.reshape(batch, hq, sq, d)
+    return out[:, :, :sq]

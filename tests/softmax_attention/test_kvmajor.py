@@ -92,18 +92,23 @@ def test_matches_reference(batch, hq, hkv, seq, d, causal, blocks):
     assert float(err) < 1e-2
 
 
-@pytest.mark.parametrize("causal", [False, True])
-def test_guarded_replay_survives_overflow(causal):
-    q, k, v = inputs(1, 2, 2, SEQ, 128, spike=True)
-    bq, bkv, fkv, fin = SMALL_BLOCKS if causal else BLOCKS
-    kwargs = dict(
-        causal=causal,
-        block_q=bq,
-        block_kv=bkv,
-        block_kv_compute=fkv,
-        block_kv_inner=fin,
-        interpret=INTERPRET,
-    )
+@pytest.mark.parametrize(
+    "causal,blocks",
+    # None: the default tiles, one diagonal block per causal row; 4 * SEQ
+    # puts the spike past the first 512-key softmax chunk in interpret mode.
+    [(False, BLOCKS), (True, SMALL_BLOCKS), (True, None)],
+)
+def test_guarded_replay_survives_overflow(causal, blocks):
+    seq = SEQ if blocks is not None else 4 * SEQ
+    q, k, v = inputs(1, 2, 2, seq, 128, spike=True)
+    kwargs = dict(causal=causal, interpret=INTERPRET)
+    if blocks is not None:
+        kwargs.update(
+            zip(
+                ("block_q", "block_kv", "block_kv_compute", "block_kv_inner"),
+                blocks,
+            )
+        )
     ref = reference(q, k, v, causal)
     out = kvmajor_attention(q, k, v, guard=True, **kwargs).astype(jnp.float32)
     assert bool(jnp.isfinite(out).all())
