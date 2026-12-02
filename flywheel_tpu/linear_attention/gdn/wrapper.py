@@ -595,6 +595,8 @@ def outer_kernel(
     out_buf: jax.Array,
     carry_conv_scratch_ref: jax.Array | None,
     carry_recurrent_scratch_ref: jax.Array | None,
+    conv_weight_buf: jax.Array,
+    weight_sems: jax.Array,
     sems: jax.Array,
     cfg: config.GDNConfig,
 ) -> None:
@@ -607,6 +609,10 @@ def outer_kernel(
     writes it. A replay tile's flushes wait for their checkpoints' lo plane
     reads and start their checkpoint writes inside its compute.
     """
+    if isinstance(metadata_ref, memory_ref.DecodeSeqRefs):
+        metadata_ref = memory_ref.DecodeMetadataRef(
+            metadata_ref, cfg.seq_tile_size
+        )
     # Note (david): the tile loop indexes its VMEM rings as t % 2 and 1 - slot.
     assert cfg.num_buffers == config.NUM_BUFFERS, cfg.num_buffers
     # Note (david): aliased_out_ref aliases out_ref and the state outputs alias
@@ -614,6 +620,23 @@ def outer_kernel(
     # recurrent one); the DMAs go through the other ref of each pair.
     del aliased_out_ref, conv_state_out_ref, recurrent_state_out_ref
     del extra_state_out_refs
+    # Note (deepolar): the conv weight arrives in HBM as [kernel_size, 1,
+    # dim_size], the caller's [dim_size, 1, kernel_size] with two axes swapped,
+    # which XLA writes in 0.1 us; flattening it to [kernel_size, dim_size]
+    # there is a relayout of 0.6-0.9 us on every call. One row DMA per tap
+    # flattens it into conv_weight_buf instead.
+    weight_copies = [
+        pltpu.make_async_copy(
+            weights_ref.conv.weight.at[tap],
+            conv_weight_buf.at[pl.ds(tap, 1)],
+            weight_sems.at[tap],
+        )
+        for tap in range(cfg.kernel_size)
+    ]
+    weights_ref = dataclasses.replace(
+        weights_ref,
+        conv=dataclasses.replace(weights_ref.conv, weight=conv_weight_buf),
+    )
 
     align = config.SUBLANE_ALIGN
     stage_tile = config.STAGE_TILE_ROWS
@@ -826,9 +849,20 @@ def outer_kernel(
             out_buf.at[1, pl.ds(0, align)],
             sems.at[config.STREAM_OUT, 1],
         )
-        seed_copy.start()
-        seed_copy.wait()
+        for copy in weight_copies:
+            copy.start()
+        # Note (deepolar): with delta 0 the seeded rows are never read (see
+        # above); a decode call's first window always starts at row 0.
+        first_delta = metadata_ref.get_record(0, 0).r_base & (align - 1)
+
+        @pl.when(first_delta > 0)
+        def _seed():
+            seed_copy.start()
+            seed_copy.wait()
+
         _start_in(0, 0)
+        for copy in weight_copies:
+            copy.wait()
 
     def _tile(tile_idx, prev_window_base):
         slot = lax.rem(tile_idx, config.NUM_BUFFERS)
@@ -1698,9 +1732,7 @@ def launch_fused_conv1d_gdn(
     b = jnp.pad(b, ((0, 0), (0, num_v_padding))).reshape(batch_size, 1, -1)
     a = jnp.pad(a, ((0, 0), (0, num_v_padding))).reshape(batch_size, 1, -1)
 
-    conv_weight = (
-        conv_weight.swapaxes(0, 2).reshape(kernel_size, dim).astype(jnp.float32)
-    )
+    conv_weight = conv_weight.swapaxes(0, 2).astype(jnp.float32)
     conv_bias = None if conv_bias is None else conv_bias.astype(jnp.float32)
     weights = memory_ref.WeightRefs(
         conv=memory_ref.ConvWeightsRef(weight=conv_weight, bias=conv_bias),
@@ -1711,6 +1743,10 @@ def launch_fused_conv1d_gdn(
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
+    weights_spec = dataclasses.replace(
+        weights_spec,
+        conv=dataclasses.replace(weights_spec.conv, weight=hbm_spec),
+    )
 
     def _call_kernel(
         in_conv_state: jax.Array,
@@ -1751,6 +1787,15 @@ def launch_fused_conv1d_gdn(
                 end_seq=distribution[-1],
                 read_indices=read_state_indices,
             )
+        elif not cfg.is_replay:
+            seq_metadata = memory_ref.DecodeSeqRefs(
+                seq_lens=seq_lens.astype(jnp.int32),
+                query_start_loc=query_start_loc.astype(jnp.int32),
+                state_indices=state_indices.astype(jnp.int32),
+                read_offsets=read_offsets.astype(jnp.int32),
+                read_indices=read_state_indices.astype(jnp.int32),
+                distribution=distribution.astype(jnp.int32),
+            )
         else:
             seq_metadata = metadata.compute_batched_seq_metadata(
                 cfg=cfg,
@@ -1764,7 +1809,7 @@ def launch_fused_conv1d_gdn(
             )
         metadata_spec = jax.tree.map(lambda _: smem_spec, seq_metadata)
 
-        num_metadata_leaves = len(seq_metadata)
+        num_metadata_leaves = len(jax.tree.leaves(seq_metadata))
         state_aliases = {
             num_metadata_leaves + CONV_STATE_OPERAND: 1,
             num_metadata_leaves + RECURRENT_STATE_OPERAND: 2,
