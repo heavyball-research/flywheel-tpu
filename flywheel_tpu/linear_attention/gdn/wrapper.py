@@ -1003,6 +1003,25 @@ def outer_kernel(
             )
 
 
+DECODE_TILE_SIZES = (16, 8, 4, 2, 1)
+# Note (deepolar): the fixed cost of one decode tile in per-head state
+# transfers. Measured over 16, 32 and 48 value heads at 8 to 256 sequences on
+# v6e and v7x: 96 picks a tile within 3% of the fastest at every point; GDN
+# v3's 16 picks tiles of 2 at 8 sequences, up to 17% slower than tiles of 4.
+DECODE_TILE_STEP_COST = 96
+
+
+def decode_tile_target(num_seqs: int, n_v: int) -> int:
+    """The largest tile T with T * T * n_v <= DECODE_TILE_STEP_COST * num_seqs.
+
+    A call pays a fixed cost per tile, num_seqs / T times, while the first
+    state fetch and the last write-back, which no tile overlaps, grow with
+    T * n_v; balancing the two gives the bound.
+    """
+    budget = DECODE_TILE_STEP_COST * num_seqs
+    return next((t for t in DECODE_TILE_SIZES if t * t * n_v <= budget), 1)
+
+
 STATIC_ARGNAMES = (
     "n_kq",
     "n_v",
@@ -1088,7 +1107,7 @@ def merge_checkpoint(checkpoint: jax.Array) -> jax.Array:
 
 @jax.jit(
     donate_argnames=("conv_state", "recurrent_state"),
-    static_argnames=STATIC_ARGNAMES + ("split_out_heads",),
+    static_argnames=STATIC_ARGNAMES + ("split_out_heads", "batched_only"),
 )
 def fused_conv1d_gdn(
     qkv: jax.Array,
@@ -1115,13 +1134,14 @@ def fused_conv1d_gdn(
     num_spec_tokens: int = 0,
     zero_initialize_out: bool = True,
     compute_precision: jnp.dtype = jnp.float32.dtype,
-    decode_tile_size: int = 4,
+    decode_tile_size: int | None = None,
     # Note (david): 128 is the widest tile no slower than 64 at every measured
     # v6e shape; wider tiles win 3-9% on long sequences but lose on short
     # ones, whose tail tile runs its chunks without cross-chunk overlap.
     mixed_tile_size: int = 128,
     compute_chunk_size: int = 64,
     split_out_heads: bool = False,
+    batched_only: bool = False,
 ) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
     """Conv1D + silu + gated delta rule in one fused kernel.
 
@@ -1172,12 +1192,16 @@ def fused_conv1d_gdn(
         zero_initialize_out: Whether to zero the output rows past the last
             real token, which no sequence owns. Real rows are always written.
         compute_precision: Computation dtype.
-        decode_tile_size: Sequences per tile for decode sequences.
+        decode_tile_size: Sequences per tile for decode sequences; None
+            picks it from the batch and head counts.
         mixed_tile_size: Rows one prefill / mixed DMA tile moves; a multiple
             of compute_chunk_size.
         compute_chunk_size: Tokens per chunked-GDN math step; a mixed tile
             unrolls mixed_tile_size // compute_chunk_size of them.
         split_out_heads: Return out as [batch_size, n_v, d_v].
+        batched_only: The call holds only decode sequences (verify windows
+            with num_spec_tokens > 0): distribution[0] == distribution[2].
+            Skips the prefill kernel, which would launch with no tile to run.
 
     Returns:
         (new_conv_state, new_recurrent_state): The updated state caches.
@@ -1216,6 +1240,7 @@ def fused_conv1d_gdn(
         compute_chunk_size=compute_chunk_size,
         replay_window=0,
         split_out_heads=split_out_heads,
+        batched_only=batched_only,
     )
     return (conv_state, recurrent_state), out
 
@@ -1398,11 +1423,12 @@ def launch_fused_conv1d_gdn(
     num_spec_tokens: int,
     zero_initialize_out: bool,
     compute_precision: jnp.dtype,
-    decode_tile_size: int,
+    decode_tile_size: int | None,
     mixed_tile_size: int,
     compute_chunk_size: int,
     replay_window: int,
     split_out_heads: bool = False,
+    batched_only: bool = False,
 ) -> tuple[
     tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None], jax.Array
 ]:
@@ -1626,6 +1652,8 @@ def launch_fused_conv1d_gdn(
     # Note (david): a replay tile reads a checkpoint's hi plane, and its lo
     # plane on a flush, and writes at most one checkpoint per sequence whatever
     # its window; its scratch counts the records.
+    if decode_tile_size is None:
+        decode_tile_size = decode_tile_target(min(num_seqs, num_tokens), n_v)
     decode_tile_size = min(decode_tile_size, num_tokens)
     if replay_window:
         vmem_fraction = DEFAULT_VMEM_FRACTION
@@ -1741,6 +1769,12 @@ def launch_fused_conv1d_gdn(
             num_metadata_leaves + CONV_STATE_OPERAND: 1,
             num_metadata_leaves + RECURRENT_STATE_OPERAND: 2,
         }
+        if aliased_out is None and batched_only and zero_initialize_out:
+            # Note (deepolar): the PER_SEQ kernel zero-fills the rows no
+            # sequence owns; without it the BATCHED kernel writes into zeros.
+            aliased_out = jnp.zeros(
+                (cfg.batch_size, *cfg.out_row_shape), cfg.dtypes.act_out
+            )
         if aliased_out is None:
             out_shape = jax.ShapeDtypeStruct(
                 (cfg.batch_size, *cfg.out_row_shape), cfg.dtypes.act_out
@@ -1871,14 +1905,15 @@ def launch_fused_conv1d_gdn(
         replay_state,
         replay_gates,
     )
-    out, conv_state_out, recurrent_state_out, _, _ = _call_kernel(
-        conv_state_out,
-        recurrent_state_out,
-        out,
-        config.GDNMode.PER_SEQ,
-        None,
-        None,
-    )
+    if not batched_only:
+        out, conv_state_out, recurrent_state_out, _, _ = _call_kernel(
+            conv_state_out,
+            recurrent_state_out,
+            out,
+            config.GDNMode.PER_SEQ,
+            None,
+            None,
+        )
 
     if not conv_slot_major:
         conv_state_out = jnp.swapaxes(conv_state_out, 0, 1)

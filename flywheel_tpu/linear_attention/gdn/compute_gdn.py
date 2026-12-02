@@ -1001,17 +1001,29 @@ def recurrent_gdn_one_token(
     state_prev: jax.Array,
     cfg: config.GDNConfig,
 ) -> tuple[jax.Array, jax.Array]:
-    """recurrent_gdn_per_seq for a single token, with one weight push of S.
+    """recurrent_gdn_per_seq for a single token.
 
     With S' = decay * S the decayed state, the output q S_new equals
-    q S' + (q . k) v_new, so q reads S' in the same dot as k, stacked as two
-    LHS rows, instead of a second dot against S_new after the update.
+    q S' + (q . k) v_new, so with GQA q reads S' in the same dot as k, stacked
+    as two LHS rows, instead of a second dot against S_new after the update.
     """
     q_curr = jnp.repeat(q_token[:, 0], cfg.v_per_kq_head, axis=0)
     k_curr = jnp.repeat(k_token[:, 0], cfg.v_per_kq_head, axis=0)
     k_curr_t = jnp.repeat(k_token_t[:, 0], cfg.v_per_kq_head, axis=0)
 
     state_decayed = state_prev * decay[:, 0]
+    # Note (deepolar): with one value head per kq head the stacked dot is the
+    # slower one (v7x, 16/16, batch 256, tiles of 4: 222 us stacked, 210 us as
+    # two dots) and its temporaries push a tile of 8 over the scoped VMEM limit
+    # (52.2 MiB of 51.2 MiB). With GQA the stacked dot is 0.5-1.2% faster.
+    if cfg.v_per_kq_head == 1:
+        k_reads = batched_matmul(k_curr, state_decayed).astype(
+            cfg.dtypes.compute
+        )
+        v_new = beta[:, 0] * (v_token[:, 0] - k_reads)
+        state = state_decayed + k_curr_t * v_new
+        out = batched_matmul(q_curr, state).astype(cfg.dtypes.compute)
+        return pack_out(out, cfg), state[None]
     state_reads = batched_matmul(
         jnp.concatenate([k_curr, q_curr], axis=1), state_decayed
     ).astype(cfg.dtypes.compute)
