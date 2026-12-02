@@ -360,7 +360,14 @@ def kvmajor_attention(
     # diagonal split (one block per row up to 16K, below). A tile halves
     # while padding the sequence to it would add more than 1/16 (Wan 2.1 at
     # 480p, 32760 tokens: 8192 -> 4096).
-    default = (2048, 2048, 512, 256) if causal else (8192, 2048, 1024, 512)
+    #
+    # With 64 MiB of VMEM (v7x) the tiles shrink: at head_dim 128 a 8192
+    # query tile ran 2.6x slower than 4096 (Wan 1.3B, 61.8 vs 23.4 ms;
+    # head_dim 64 kept 8192), and a whole 16K causal row did not fit.
+    vmem = vmem_limit_bytes or default_vmem()
+    small_vmem = vmem < 96 * 1024 * 1024
+    wide_q = 4096 if small_vmem and d > 64 else 8192
+    default = (2048, 2048, 512, 256) if causal else (wide_q, 2048, 1024, 512)
 
     def fit(n, tile):
         while tile > 128 and -(-n // tile) * tile * 16 > n * 17:
@@ -378,7 +385,7 @@ def kvmajor_attention(
         # tiles over 2048 with several kv blocks per row ran 3-6x slower.
         # Short rows take 512-key softmax chunks (1K 66.8 -> 56.3 us).
         whole = -(-sq // 512) * 512 if sq > 512 else -(-sq // 128) * 128
-        if whole <= 16384:
+        if whole <= (8192 if small_vmem else 16384):
             bq = bkv = whole
             default = default[:3] + ((512,) if whole <= 2048 else default[3:])
     fkv = min(block_kv_compute or default[2], bkv)
@@ -490,7 +497,7 @@ def kvmajor_attention(
         name="flash_attn_kvmajor_fwd",
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=semantics,
-            vmem_limit_bytes=vmem_limit_bytes or default_vmem(),
+            vmem_limit_bytes=vmem,
         ),
         interpret=interpret,
     )(qi, kj, qs, k, v)
