@@ -132,6 +132,83 @@ def test_fused_recurrent(
     assert_close("ht", ref_ht, tri_ht, 0.005)
 
 
+@pytest.mark.parametrize(
+    ("B", "H", "HV", "D", "decode_tile_size"),
+    param_grid(
+        "B{}-H{}-HV{}-D{}-decode_tile_size{}",
+        [
+            (3, 4, 4, 128, None),
+            (9, 4, 4, 128, 8),
+            (5, 2, 8, 128, None),
+            (4, 4, 8, 64, 2),
+        ],
+    ),
+)
+def test_fused_recurrent_batched_only(
+    B: int, H: int, HV: int, D: int, decode_tile_size: int | None
+) -> None:
+    """Decode-only calls that skip the prefill kernel: equal and grouped
+    heads, both decode math paths, automatic and explicit tiles."""
+    T = 256
+    rng = np.random.default_rng(7)
+    q = randn(rng, (B, T, H, D))
+    k = randn(rng, (B, T, H, D))
+    v = randn(rng, (B, T, HV, D))
+    beta = rand(rng, (B, T, HV))
+    g = logsigmoid(rand(rng, (B, T, HV)))
+    h0 = randn(rng, (B, HV, D, D))
+    fused = Fused(GDN, rng, q, k, v, initial_state=h0)
+    raw_g, g = encode_gate(GDN, g)
+
+    ref, ref_ht = reference(fused, beta, g, h0)
+    tri, tri_ht = fused.recurrent(
+        raw_g,
+        beta,
+        None,
+        batched_only=True,
+        decode_tile_size=decode_tile_size,
+    )
+    assert_close("o", ref, tri, 0.005)
+    assert_close("ht", ref_ht, tri_ht, 0.005)
+
+
+def test_batched_only_zeroes_unowned_rows() -> None:
+    """Rows past the decode tokens come back zero, as from the prefill
+    kernel's fill."""
+    n_kq, n_v, d = 2, 2, 128
+    num_seqs, num_rows = 3, 24
+    dim = (2 * n_kq + n_v) * d
+    rng = np.random.default_rng(3)
+    qkv = jnp.asarray(rng.standard_normal((num_rows, dim)), jnp.bfloat16)
+    b = jnp.asarray(rng.standard_normal((num_rows, n_v)), jnp.bfloat16)
+    a = jnp.asarray(rng.standard_normal((num_rows, n_v)), jnp.bfloat16)
+    slots = jnp.arange(1, num_seqs + 1, dtype=jnp.int32)
+    (_, _), out = gdn_wrapper.fused_conv1d_gdn(
+        qkv,
+        b,
+        a,
+        jnp.zeros((num_seqs + 1, 3, dim), jnp.float32),
+        jnp.zeros((num_seqs + 1, n_v, d, d), jnp.float32),
+        jnp.asarray(rng.standard_normal((dim, 1, 4)), jnp.float32),
+        None,
+        jnp.zeros((n_v,), jnp.float32),
+        jnp.zeros((n_v,), jnp.float32),
+        jnp.arange(num_seqs + 1, dtype=jnp.int32),
+        slots,
+        jnp.full((3,), num_seqs, jnp.int32),
+        jnp.full((num_seqs,), 5, jnp.int32),
+        slots,
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d,
+        d_v=d,
+        kernel_size=4,
+        batched_only=True,
+    )
+    assert bool(jnp.all(out[num_seqs:] == 0))
+    assert bool(jnp.any(out[:num_seqs] != 0))
+
+
 # Note (david): ratio bounds both o and ht. Rows above 0.005 carry their
 # measured error plus margin; that error is the kernel's bf16 rounding of
 # conv tap products, of the dots that invert T and of its MXU operands.

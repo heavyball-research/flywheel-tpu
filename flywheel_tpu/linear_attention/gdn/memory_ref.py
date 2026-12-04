@@ -15,6 +15,7 @@
 """Weight and metadata refs of the kernel and its HBM <-> VMEM DMA helpers."""
 
 import dataclasses
+from collections.abc import Callable
 from typing import Self
 
 import jax
@@ -196,6 +197,83 @@ class MetadataRef:
 
     def __len__(self) -> int:
         return len(jax.tree_util.tree_leaves(self))
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class DecodeSeqRefs:
+    """The caller's per-sequence arrays, as the BATCHED kernel reads them.
+
+    The kernel derives its records from these (DecodeMetadataRef) instead of
+    taking a MetadataRef built by XLA before the call.
+    """
+
+    seq_lens: jax.Array
+    query_start_loc: jax.Array
+    state_indices: jax.Array
+    read_offsets: jax.Array
+    read_indices: jax.Array
+    distribution: jax.Array
+
+
+@dataclasses.dataclass(frozen=True)
+class DecodeRecord:
+    """A PackedPIdRecord's fields, computed instead of unpacked."""
+
+    r_base: jax.Array
+    s_idx: jax.Array
+    r_size: jax.Array
+    is_first_tile: jax.Array
+    is_last_tile: jax.Array
+
+
+@dataclasses.dataclass(frozen=True)
+class _Derived:
+    """An SMEM-array-like view whose element s is fn(s)."""
+
+    fn: Callable[[jax.Array], jax.Array]
+
+    def __getitem__(self, idx: jax.Array) -> jax.Array:
+        return self.fn(idx)
+
+
+class DecodeMetadataRef:
+    """MetadataRef of a BATCHED call, derived in-kernel from DecodeSeqRefs.
+
+    Sequence p_id * records_per_tile + idx is record idx of tile p_id, and
+    holds that sequence's query tokens, as compute_batched_seq_metadata lays
+    them out.
+    """
+
+    # Note (deepolar): building the records in XLA is one more op before the
+    # kernel on every call, 0.6-0.8 us at batch 1 (v6e, v7x); each record is
+    # a few scalar ops on the caller's arrays, which the kernel does instead.
+
+    s_idx_to_replay_len = None
+    s_idx_to_flush = None
+
+    def __init__(self, refs: DecodeSeqRefs, records_per_tile: int):
+        self.refs = refs
+        self.records_per_tile = records_per_tile
+        qsl, seq_lens = refs.query_start_loc, refs.seq_lens
+        self.num_tiles = _Derived(
+            lambda _: (refs.distribution[0] + records_per_tile - 1)
+            // records_per_tile
+        )
+        self.s_idx_has_initial_state = _Derived(
+            lambda s: seq_lens[s] - (qsl[s + 1] - qsl[s]) > 0
+        )
+        self.s_idx_to_state_indices = refs.state_indices
+        self.s_idx_to_read_offset = refs.read_offsets
+        self.s_idx_to_read_indices = refs.read_indices
+
+    def get_record(self, p_id: int | jax.Array, idx: int) -> DecodeRecord:
+        qsl = self.refs.query_start_loc
+        seq = p_id * self.records_per_tile + idx
+        valid = seq < self.refs.distribution[0]
+        s_idx = jnp.where(valid, seq, 0)
+        r_size = jnp.where(valid, qsl[s_idx + 1] - qsl[s_idx], 0)
+        return DecodeRecord(qsl[s_idx], s_idx, r_size, valid, valid)
 
 
 def aligned_window(

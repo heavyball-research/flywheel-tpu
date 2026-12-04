@@ -342,6 +342,10 @@ class GDNConfig:
             ),
             "carry_conv_scratch_ref": carry_conv_scratch,
             "carry_recurrent_scratch_ref": carry_recurrent_scratch,
+            "conv_weight_buf": pltpu.VMEM(
+                (self.kernel_size, self.dim_size), jnp.float32
+            ),
+            "weight_sems": pltpu.SemaphoreType.DMA((self.kernel_size,)),
             "sems": pltpu.SemaphoreType.DMA((NUM_STREAMS, slots)),
         }
 
@@ -349,6 +353,10 @@ class GDNConfig:
         """VMEM bytes of the scratch buffers, padded to Mosaic's tiles."""
         return sum(
             vmem_buffer_bytes(ref.shape, ref.dtype)
-            for ref in self.get_scratch_shape_dict().values()
-            if ref is not None and ref.memory_space == pltpu.VMEM
+            for key, ref in self.get_scratch_shape_dict().items()
+            # Note (deepolar): the decode tile limits were bisected while the
+            # conv weight was a VMEM operand, which this sum did not count.
+            if ref is not None
+            and ref.memory_space == pltpu.VMEM
+            and key != "conv_weight_buf"
         )
