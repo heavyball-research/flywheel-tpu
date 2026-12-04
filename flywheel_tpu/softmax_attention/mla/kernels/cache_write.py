@@ -14,6 +14,19 @@
 
 """Ragged write of packed new latent tokens into the paged MLA cache."""
 
+# Dimensions.
+#   B              requests
+#   T              new tokens, packed token-major
+#   T_pad          T rounded up to whole cache tiles
+#   N              pages of the cache pool
+#   page_size      tokens of a page
+#   packing        tokens of a 32-bit cache word
+#   W              words of a page: page_size // packing
+#   pages_per_seq  pages of a request's block_table row
+#   group_tokens   cache positions of a group, whole cache tiles
+#   max_groups     groups of the longest stream any operands can make
+#   stage_rows     source rows of a group's stage
+
 import functools
 from typing import NamedTuple
 
@@ -28,6 +41,8 @@ from flywheel_tpu.softmax_attention.config import vmem_limit_bytes
 from flywheel_tpu.softmax_attention.mla.kernels.decode import (
     cache_packing,
     cache_tile_rows,
+    cache_token_rows,
+    kernel_cache_operand,
 )
 
 # Note (david): a group's copies run while the group before it computes, and
@@ -37,15 +52,20 @@ NUM_SLOTS = 3
 # Note (david): a shift step unrolls its tiles, so a longer step grows the code
 # and a shorter one loops more often.
 SHIFT_TILES = 4
+# Note (david): a group's rows rounded out to tiles (up to two more), plus a
+# tile before for a chunk that starts inside one and a tile after for the last
+# shift.
+STAGE_EXTRA_TILES = 4
 SEM_READ = 0
 SEM_WRITE = 1
+NUM_SEM_ROWS = 2
 WORD_BITS = 32
 
 
 class Piece(NamedTuple):
     """The cache tiles of one request's chunk that fall in one group: cache
     positions [start, start + tokens), built at rows [row, row + tokens) of
-    the group's cache_rows from its source rows [first_source_row,
+    the group's cache_rows_vmem_ref from its source rows [first_source_row,
     end_source_row). Position start + j takes source row source_tile + shift
     + j."""
 
@@ -64,54 +84,53 @@ class Piece(NamedTuple):
 
 
 def mla_cache_write_kernel(
-    cu_q_lens_ref: jax.Array,
-    kv_lens_ref: jax.Array,
-    block_table_ref: jax.Array,
-    stream_starts_ref: jax.Array,
-    group_first_request_ref: jax.Array,
-    new_kv_c_hbm: jax.Array,
-    new_k_pe_hbm: jax.Array,
-    _: jax.Array,
-    cache_hbm: jax.Array,
-    latent_stage: jax.Array,
-    rope_stage: jax.Array,
-    cache_rows: jax.Array,
-    stage_first_row_ref: jax.Array,
-    staged_rows_ref: jax.Array,
-    edge_rows_ref: jax.Array,
-    dma_sems: jax.Array,
     *,
+    # Inputs.
+    cu_q_lens_smem_ref,  # [B + 1] i32
+    kv_lens_smem_ref,  # [B] i32
+    block_table_smem_ref,  # [B * pages_per_seq] i32
+    stream_starts_smem_ref,  # [B + 1] i32  stream offset of each request
+    group_first_request_smem_ref,  # [max_groups + 1] i32
+    new_kv_c_hbm_ref,  # [T_pad, LATENT_DIM] cache dtype  full array
+    new_k_pe_hbm_ref,  # [T_pad, ROPE_DIM] cache dtype  full array
+    aliased_cache_hbm_ref,  # aliased to cache_hbm_ref, never read
+    # Outputs.
+    # [N, W, packing, CACHE_ROW_DIM] full array, written in place; the
+    # interpreter's is [N, page_size, CACHE_ROW_DIM].
+    cache_hbm_ref,
+    # Scratch.
+    latent_stage_vmem_ref,  # [NUM_SLOTS, stage_rows, LATENT_DIM] cache dtype
+    rope_stage_vmem_ref,  # [NUM_SLOTS, stage_rows, ROPE_DIM] cache dtype
+    # [NUM_SLOTS, group_tokens, CACHE_ROW_DIM] cache dtype
+    cache_rows_vmem_ref,
+    stage_first_row_smem_ref,  # [NUM_SLOTS] i32
+    staged_rows_smem_ref,  # [NUM_SLOTS] i32
+    edge_rows_smem_ref,  # [NUM_SLOTS] i32
+    dma_sems,  # [NUM_SEM_ROWS, NUM_SLOTS] DMA semaphores
+    # Static.
     batch: int,
     page_size: int,
     pages_per_seq: int,
-    group_tokens: int,
 ) -> None:
     """Write every active request's chunk rows (latent, rope, zeros) into its
     cache positions [kv_len - q_len, kv_len), one group of group_tokens cache
     positions at a time.
 
     The requests' cache tiles, laid end to end in request order, form a
-    stream that stream_starts_ref indexes and the groups cut; group g starts
-    at request group_first_request_ref[g].
+    stream that stream_starts_smem_ref indexes and the groups cut; group g
+    starts at request group_first_request_smem_ref[g].
     """
-    _, _, row_dim = cache_rows.shape
-    latent_dim = latent_stage.shape[-1]
-    rope_dim = rope_stage.shape[-1]
-    cache_dtype = cache_rows.dtype
+    del aliased_cache_hbm_ref
+    _, group_tokens, row_dim = cache_rows_vmem_ref.shape
+    _, _, latent_dim = latent_stage_vmem_ref.shape
+    _, _, rope_dim = rope_stage_vmem_ref.shape
+    cache_dtype = cache_rows_vmem_ref.dtype
     packing = cache_packing(cache_dtype)
     tile_rows = cache_tile_rows(cache_dtype)
     element_bits = WORD_BITS // packing
-    total_tokens = stream_starts_ref[batch]
+    total_tokens = stream_starts_smem_ref[batch]
     num_groups = pl.cdiv(total_tokens, group_tokens)
-    # Note (david): the word layout is a row-major reshape of the token rows,
-    # so every copy addresses token rows. The Pallas interpreter takes no ref
-    # reshape and is handed the token rows.
-    if len(cache_hbm.shape) == 3:
-        cache_token_rows = cache_hbm
-    else:
-        cache_token_rows = cache_hbm.reshape(
-            cache_hbm.shape[0], page_size, row_dim
-        )
+    token_rows_hbm_ref = cache_token_rows(cache_hbm_ref, page_size)
 
     def _tile_aligned(num_tokens):
         # Note (david): a copy window on the token axis must be whole staging
@@ -123,18 +142,18 @@ def mla_cache_write_kernel(
         the group; a request that holds none gives a piece of tokens <= 0."""
 
         def _request_piece(request, carry):
-            source_start = cu_q_lens_ref[request]
-            chunk_end = kv_lens_ref[request]
+            source_start = cu_q_lens_smem_ref[request]
+            chunk_end = kv_lens_smem_ref[request]
             chunk_start = chunk_end - (
-                cu_q_lens_ref[request + 1] - source_start
+                cu_q_lens_smem_ref[request + 1] - source_start
             )
             tile_start = chunk_start // tile_rows * tile_rows
             tile_end = pl.cdiv(chunk_end, tile_rows) * tile_rows
             group_start = group * group_tokens
-            stream_start = stream_starts_ref[request]
+            stream_start = stream_starts_smem_ref[request]
             stream_lo = jnp.maximum(stream_start, group_start)
             stream_hi = jnp.minimum(
-                stream_starts_ref[request + 1], group_start + group_tokens
+                stream_starts_smem_ref[request + 1], group_start + group_tokens
             )
             start = tile_start + stream_lo - stream_start
             tokens = stream_hi - stream_lo
@@ -179,16 +198,16 @@ def mla_cache_write_kernel(
         # Note (david): the request that holds the next group's first tile
         # may hold some of this group's too.
         return lax.fori_loop(
-            group_first_request_ref[group],
-            jnp.minimum(group_first_request_ref[group + 1] + 1, batch),
+            group_first_request_smem_ref[group],
+            jnp.minimum(group_first_request_smem_ref[group + 1] + 1, batch),
             _request_piece,
             init,
         )
 
     def _start_group_reads(group, slot):
         """Start the copies of the group's partial edge tiles from the cache
-        into cache_rows and of its source rows into its stages, and record
-        them for the wait and the shifts."""
+        into cache_rows_vmem_ref and of its source rows into its stages, and
+        record them for the wait and the shifts."""
 
         def _start_edge_reads(piece, carry):
             first_source_row, end_source_row, edge_rows = carry
@@ -203,8 +222,8 @@ def mla_cache_write_kernel(
                 def _start_edge_read(edge_offset=edge_offset):
                     position = piece.start + edge_offset
                     pltpu.make_async_copy(
-                        cache_token_rows.at[
-                            block_table_ref[
+                        token_rows_hbm_ref.at[
+                            block_table_smem_ref[
                                 piece.request * pages_per_seq
                                 + position // page_size
                             ],
@@ -213,7 +232,7 @@ def mla_cache_write_kernel(
                                 tile_rows,
                             ),
                         ],
-                        cache_rows.at[
+                        cache_rows_vmem_ref.at[
                             slot,
                             pl.ds(
                                 _tile_aligned(piece.row + edge_offset),
@@ -251,21 +270,21 @@ def mla_cache_write_kernel(
         num_rows = _tile_aligned(
             pl.cdiv(end_source_row, tile_rows) * tile_rows - stage_first_row
         )
-        for source_hbm, stage in (
-            (new_kv_c_hbm, latent_stage),
-            (new_k_pe_hbm, rope_stage),
+        for source_hbm_ref, stage_vmem_ref in (
+            (new_kv_c_hbm_ref, latent_stage_vmem_ref),
+            (new_k_pe_hbm_ref, rope_stage_vmem_ref),
         ):
             pltpu.make_async_copy(
-                source_hbm.at[pl.ds(stage_first_row, num_rows)],
-                stage.at[slot, pl.ds(tile_rows, num_rows)],
+                source_hbm_ref.at[pl.ds(stage_first_row, num_rows)],
+                stage_vmem_ref.at[slot, pl.ds(tile_rows, num_rows)],
                 dma_sems.at[SEM_READ, slot],
             ).start()
-        stage_first_row_ref[slot] = stage_first_row
-        staged_rows_ref[slot] = num_rows
-        edge_rows_ref[slot] = edge_rows
+        stage_first_row_smem_ref[slot] = stage_first_row
+        staged_rows_smem_ref[slot] = num_rows
+        edge_rows_smem_ref[slot] = edge_rows
 
     def _wait_group_writes(group, slot):
-        written = cache_rows.at[
+        written = cache_rows_vmem_ref.at[
             slot,
             pl.ds(
                 0,
@@ -281,10 +300,10 @@ def mla_cache_write_kernel(
         ).wait()
 
     def _build_tiles(piece, slot, stage_first_row, first_tile, num_tiles):
-        """Build num_tiles cache tiles of the piece in cache_rows, from its
-        tile first_tile on, out of its stage rows from shift on; the word
-        shift rotates within each tile's vregs and selects between neighbors,
-        as a rotation across vregs would pay for in selects."""
+        """Build num_tiles cache tiles of the piece in cache_rows_vmem_ref,
+        from its tile first_tile on, out of its stage rows from shift on; the
+        word shift rotates within each tile's vregs and selects between
+        neighbors, as a rotation across vregs would pay for in selects."""
         rows = pl.ds(
             _tile_aligned(piece.row + first_tile * tile_rows),
             num_tiles * tile_rows,
@@ -303,18 +322,21 @@ def mla_cache_write_kernel(
         )
         # Note (david): the rope is narrower than a lane tile, so the zeros go
         # in as the whole tile and the rope over them.
-        cache_rows[slot, rows, pl.ds(latent_dim, row_dim - latent_dim)] = (
-            jnp.zeros(
-                (num_tiles * tile_rows, row_dim - latent_dim), cache_dtype
-            )
+        cache_rows_vmem_ref[
+            slot, rows, pl.ds(latent_dim, row_dim - latent_dim)
+        ] = jnp.zeros(
+            (num_tiles * tile_rows, row_dim - latent_dim), cache_dtype
         )
-        for stage, lanes in (
-            (latent_stage, pl.ds(0, latent_dim)),
-            (rope_stage, pl.ds(latent_dim, rope_dim)),
+        for stage_vmem_ref, lanes in (
+            (latent_stage_vmem_ref, pl.ds(0, latent_dim)),
+            (rope_stage_vmem_ref, pl.ds(latent_dim, rope_dim)),
         ):
-            words = pltpu.bitcast(stage[slot, stage_rows, :], jnp.uint32)
+            words = pltpu.bitcast(
+                stage_vmem_ref[slot, stage_rows, :], jnp.uint32
+            )
+            _, word_lanes = words.shape
             sublane = lax.broadcasted_iota(
-                jnp.int32, (NUM_SUBLANES, words.shape[1]), 0
+                jnp.int32, (NUM_SUBLANES, word_lanes), 0
             )
             shifted_words = []
             for word_offset in (word_shift, word_shift + 1):
@@ -339,7 +361,7 @@ def mla_cache_write_kernel(
             low_words, high_words = shifted_words[0], shifted_words[1]
             # Note (david): shifted in two steps, so a zero bit_shift drops
             # high_words instead of shifting by the full word width.
-            cache_rows[slot, rows, lanes] = pltpu.bitcast(
+            cache_rows_vmem_ref[slot, rows, lanes] = pltpu.bitcast(
                 (low_words >> bit_shift)
                 | ((high_words << 1) << (WORD_BITS - 1 - bit_shift)),
                 cache_dtype,
@@ -353,15 +375,15 @@ def mla_cache_write_kernel(
             - write_start
         )
         pltpu.make_async_copy(
-            cache_rows.at[
+            cache_rows_vmem_ref.at[
                 slot,
                 pl.ds(
                     _tile_aligned(piece.row + write_start - piece.start),
                     num_tokens,
                 ),
             ],
-            cache_token_rows.at[
-                block_table_ref[piece.request * pages_per_seq + page],
+            token_rows_hbm_ref.at[
+                block_table_smem_ref[piece.request * pages_per_seq + page],
                 pl.ds(_tile_aligned(write_start - page_start), num_tokens),
             ],
             dma_sems.at[SEM_WRITE, slot],
@@ -391,7 +413,7 @@ def mla_cache_write_kernel(
                         tile_rows,
                     )
                     cached_words = pltpu.bitcast(
-                        cache_rows[slot, rows, :], jnp.uint32
+                        cache_rows_vmem_ref[slot, rows, :], jnp.uint32
                     )
                     build_tiles(edge_tile, 1)
                     word_start = (
@@ -415,9 +437,9 @@ def mla_cache_write_kernel(
                             jnp.uint32(0),
                         )
                     new_words = pltpu.bitcast(
-                        cache_rows[slot, rows, :], jnp.uint32
+                        cache_rows_vmem_ref[slot, rows, :], jnp.uint32
                     )
-                    cache_rows[slot, rows, :] = pltpu.bitcast(
+                    cache_rows_vmem_ref[slot, rows, :] = pltpu.bitcast(
                         (new_words & chunk_bits) | (cached_words & ~chunk_bits),
                         cache_dtype,
                     )
@@ -469,21 +491,25 @@ def mla_cache_write_kernel(
         # which counts bytes, so one wait per kind sized to the group's rows
         # covers them all.
         read_sem = dma_sems.at[SEM_READ, slot]
-        for stage in (latent_stage, rope_stage):
-            staged = stage.at[
-                slot, pl.ds(0, _tile_aligned(staged_rows_ref[slot]))
+        for stage_vmem_ref in (latent_stage_vmem_ref, rope_stage_vmem_ref):
+            staged = stage_vmem_ref.at[
+                slot, pl.ds(0, _tile_aligned(staged_rows_smem_ref[slot]))
             ]
             pltpu.make_async_copy(staged, staged, read_sem).wait()
-        edge_rows = edge_rows_ref[slot]
+        edge_rows = edge_rows_smem_ref[slot]
 
         @pl.when(edge_rows > 0)
         def _wait_edge_reads():
-            edges = cache_rows.at[slot, pl.ds(0, _tile_aligned(edge_rows))]
+            edges = cache_rows_vmem_ref.at[
+                slot, pl.ds(0, _tile_aligned(edge_rows))
+            ]
             pltpu.make_async_copy(edges, edges, read_sem).wait()
 
         _fold_pieces(
             group,
-            functools.partial(_write_piece, slot, stage_first_row_ref[slot]),
+            functools.partial(
+                _write_piece, slot, stage_first_row_smem_ref[slot]
+            ),
             0,
         )
         return carry
@@ -518,10 +544,10 @@ def mla_cache_write_pallas(
     group_tokens cache positions long, whole cache tiles; returns the
     cache."""
     num_tokens, latent_dim = new_kv_c.shape
-    rope_dim = new_k_pe.shape[-1]
+    _, rope_dim = new_k_pe.shape
     _, page_words, packing, row_dim = kv_cache.shape
-    page_size = page_words * packing
     batch, pages_per_seq = block_table.shape
+    page_size = page_words * packing
     cache_dtype = kv_cache.dtype
     tile_rows = cache_tile_rows(cache_dtype)
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
@@ -537,57 +563,80 @@ def mla_cache_write_pallas(
     # Note (david): a group's first request is the count of requests that end
     # by its start, one small fusion where jnp.searchsorted runs a loop.
     group_starts = jnp.arange(max_groups + 1, dtype=jnp.int32) * group_tokens
-    scalar_prefetches = (
-        cu_q_lens,
-        kv_lens,
-        block_table.reshape(-1),
-        jnp.concatenate([jnp.zeros((1,), jnp.int32), stream_ends]),
-        jnp.sum(
+    scalar_prefetches = {
+        "cu_q_lens_smem_ref": cu_q_lens,
+        "kv_lens_smem_ref": kv_lens,
+        "block_table_smem_ref": block_table.reshape(-1),
+        "stream_starts_smem_ref": jnp.concatenate(
+            [jnp.zeros((1,), jnp.int32), stream_ends]
+        ),
+        "group_first_request_smem_ref": jnp.sum(
             stream_ends[None, :] <= group_starts[:, None],
             axis=1,
             dtype=jnp.int32,
         ),
-    )
+    }
     # Note (david): a source copy moves whole tiles, the last one too.
     padded_tokens = pl.cdiv(num_tokens, tile_rows) * tile_rows
     token_pad = ((0, padded_tokens - num_tokens), (0, 0))
-    # Note (david): the Pallas interpreter takes no ref reshape, so an
-    # interpreted call hands the kernel the token rows.
-    if interpret:
-        cache_operand = kv_cache.reshape(kv_cache.shape[0], page_size, row_dim)
-    else:
-        cache_operand = kv_cache
-    # Note (david): a group's rows rounded out to tiles, plus a tile before for
-    # a chunk that starts inside one and a tile after for the last shift.
-    stage_rows = group_tokens + 4 * tile_rows
+    cache_operand = kernel_cache_operand(kv_cache, interpret=interpret)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
-    call = pl.pallas_call(
-        functools.partial(
-            mla_cache_write_kernel,
-            batch=batch,
-            page_size=page_size,
-            pages_per_seq=pages_per_seq,
-            group_tokens=group_tokens,
+    inputs = {
+        "new_kv_c_hbm_ref": (jnp.pad(new_kv_c, token_pad), hbm_spec),
+        "new_k_pe_hbm_ref": (jnp.pad(new_k_pe, token_pad), hbm_spec),
+        "aliased_cache_hbm_ref": (cache_operand, hbm_spec),
+    }
+    outputs = {
+        "cache_hbm_ref": (
+            jax.ShapeDtypeStruct(cache_operand.shape, cache_dtype),
+            hbm_spec,
         ),
+    }
+    stage_rows = group_tokens + STAGE_EXTRA_TILES * tile_rows
+    scratch_shapes = {
+        "latent_stage_vmem_ref": pltpu.VMEM(
+            (NUM_SLOTS, stage_rows, latent_dim), cache_dtype
+        ),
+        "rope_stage_vmem_ref": pltpu.VMEM(
+            (NUM_SLOTS, stage_rows, rope_dim), cache_dtype
+        ),
+        "cache_rows_vmem_ref": pltpu.VMEM(
+            (NUM_SLOTS, group_tokens, row_dim), cache_dtype
+        ),
+        "stage_first_row_smem_ref": pltpu.SMEM((NUM_SLOTS,), jnp.int32),
+        "staged_rows_smem_ref": pltpu.SMEM((NUM_SLOTS,), jnp.int32),
+        "edge_rows_smem_ref": pltpu.SMEM((NUM_SLOTS,), jnp.int32),
+        "dma_sems": pltpu.SemaphoreType.DMA((NUM_SEM_ROWS, NUM_SLOTS)),
+    }
+    ref_names = (*scalar_prefetches, *inputs, *outputs, *scratch_shapes)
+    kernel = functools.partial(
+        mla_cache_write_kernel,
+        batch=batch,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+    )
+
+    def _kernel_by_name(*refs):
+        kernel(**dict(zip(ref_names, refs, strict=True)))
+
+    call = pl.pallas_call(
+        _kernel_by_name,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalar_prefetches),
             grid=(1,),
-            in_specs=[hbm_spec, hbm_spec, hbm_spec],
-            out_specs=hbm_spec,
-            scratch_shapes=(
-                pltpu.VMEM((NUM_SLOTS, stage_rows, latent_dim), cache_dtype),
-                pltpu.VMEM((NUM_SLOTS, stage_rows, rope_dim), cache_dtype),
-                pltpu.VMEM((NUM_SLOTS, group_tokens, row_dim), cache_dtype),
-                pltpu.SMEM((NUM_SLOTS,), jnp.int32),
-                pltpu.SMEM((NUM_SLOTS,), jnp.int32),
-                pltpu.SMEM((NUM_SLOTS,), jnp.int32),
-                pltpu.SemaphoreType.DMA((2, NUM_SLOTS)),
-            ),
+            in_specs=[spec for _, spec in inputs.values()],
+            out_specs=[spec for _, spec in outputs.values()],
+            scratch_shapes=tuple(scratch_shapes.values()),
         ),
-        out_shape=jax.ShapeDtypeStruct(cache_operand.shape, cache_dtype),
+        out_shape=[shape for shape, _ in outputs.values()],
         # Note (david): the kernel writes only the chunks' tiles, so the output
         # aliases the cache operand to keep every other row.
-        input_output_aliases={len(scalar_prefetches) + 2: 0},
+        input_output_aliases={
+            len(scalar_prefetches)
+            + list(inputs).index("aliased_cache_hbm_ref"): (
+                list(outputs).index("cache_hbm_ref")
+            )
+        },
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes(),
@@ -595,9 +644,7 @@ def mla_cache_write_pallas(
         name="flash_mla_cache_write",
         interpret=pltpu.InterpretParams() if interpret else False,
     )
-    return call(
-        *scalar_prefetches,
-        jnp.pad(new_kv_c, token_pad),
-        jnp.pad(new_k_pe, token_pad),
-        cache_operand,
-    ).reshape(kv_cache.shape)
+    (updated_cache,) = call(
+        *scalar_prefetches.values(), *(array for array, _ in inputs.values())
+    )
+    return updated_cache.reshape(kv_cache.shape)

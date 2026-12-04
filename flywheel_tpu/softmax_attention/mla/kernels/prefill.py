@@ -12,10 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Absorbed MLA chunked prefill: a ragged chunk of queries attends its
-requests' paged latent cache as MQA, every head of a q block folded into the
-score rows, with the static-anchor softmax and an online-softmax replay when
-its overflow guard trips."""
+"""Absorbed MLA chunked prefill: a ragged chunk of queries attends as MQA."""
+
+# Dimensions.
+#   B              requests
+#   T              query tokens of the chunk, packed token-major
+#   H              query heads
+#   N              pages of the cache pool
+#   page_size      tokens of a page
+#   packing        tokens of a 32-bit cache word
+#   W              words of a page: page_size // packing
+#   pages_per_seq  pages of a request's block_table row
+#   block_q        query tokens of a q block, all H heads of each folded into
+#                  the score rows: block_q * H rows, token-major
+#   block_kv       cache tokens of a kv block
+#   row_groups     row groups an item splits a q block's rows into
+#   max_q_blocks   schedule entries: q blocks of every request
 
 import functools
 import math
@@ -27,25 +39,18 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tpu import (
-    BF16_BYTES,
-    BF16_TILE_ROWS,
-    F32_BYTES,
-    NUM_LANES,
-    NUM_SUBLANES,
-)
+from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.softmax_attention.config import (
     LOG2E,
     NT_DIM_NUMBERS,
-    next_pow2,
     vmem_limit_bytes,
 )
 from flywheel_tpu.softmax_attention.kernels.decode import lane_broadcast
 from flywheel_tpu.softmax_attention.mla.kernels.decode import (
-    CACHE_ROW_DIM,
-    LATENT_DIM,
     cache_tile_rows,
-    mla_block_kv,
+    cache_token_rows,
+    kernel_cache_operand,
+    physical_page,
 )
 from flywheel_tpu.softmax_attention.softmax import overflow_guard_threshold
 
@@ -66,15 +71,7 @@ Q_BLOCK_MASK = (1 << REQUEST_SHIFT) - 1
 SEM_KV = 0
 SEM_QUERY = 1
 SEM_OUTPUT = 2
-
-
-class MlaPrefillConfig(NamedTuple):
-    """Query tokens of a q block, cache tokens of a kv block, and the row
-    groups an item splits the q block's rows into."""
-
-    block_q: int
-    block_kv: int
-    row_groups: int
+NUM_SEM_ROWS = 3
 
 
 class QueryBlock(NamedTuple):
@@ -87,114 +84,6 @@ class QueryBlock(NamedTuple):
     kv_len: jax.Array
     first_position: jax.Array
     num_kv_blocks: jax.Array
-
-
-def mla_prefill_vmem_bytes(
-    config: MlaPrefillConfig,
-    *,
-    num_heads: int,
-    cache_dtype: jnp.dtype,
-    return_lse: bool,
-) -> int:
-    """VMEM bytes of mla_prefill_pallas's scratch at config, plus an item's
-    score temporaries."""
-    block_q, block_kv, row_groups = config
-    itemsize = jnp.dtype(cache_dtype).itemsize
-    num_rows = block_q * num_heads
-    group_rows = num_rows // row_groups
-    # Note (david): a bf16 (tokens, heads, lanes) buffer tiles its heads in
-    # whole bf16 tiles.
-    staged_rows = block_q * pl.cdiv(num_heads, BF16_TILE_ROWS) * BF16_TILE_ROWS
-    kv_ring_bytes = NUM_KV_STAGES * block_kv * CACHE_ROW_DIM * itemsize
-    if itemsize < BF16_BYTES:
-        widened_bytes = block_kv * CACHE_ROW_DIM * BF16_BYTES
-    else:
-        widened_bytes = 0
-    query_bytes = (
-        NUM_QUERY_SLOTS
-        * staged_rows
-        * (CACHE_ROW_DIM + NUM_LANES + LATENT_DIM)
-        * BF16_BYTES
-    )
-    state_bytes = (
-        num_rows * (3 * NUM_LANES + LATENT_DIM) + NUM_SUBLANES * NUM_LANES
-    ) * F32_BYTES
-    if return_lse:
-        lse_bytes = (
-            NUM_QUERY_SLOTS
-            * pl.cdiv(block_q, NUM_SUBLANES)
-            * NUM_SUBLANES
-            * NUM_LANES
-            * F32_BYTES
-        )
-    else:
-        lse_bytes = 0
-    # Note (david): f32 scores, their f32 exponentials and the bf16
-    # probabilities of two row groups are live at once.
-    score_bytes = 2 * group_rows * block_kv * (2 * F32_BYTES + BF16_BYTES)
-    return (
-        kv_ring_bytes
-        + widened_bytes
-        + query_bytes
-        + state_bytes
-        + lse_bytes
-        + score_bytes
-    )
-
-
-def default_mla_prefill_config(
-    *,
-    num_heads: int,
-    page_size: int,
-    pages_per_seq: int,
-    cache_dtype: jnp.dtype,
-    return_lse: bool,
-    max_seqlen_q: int,
-    max_seqlen_k: int,
-) -> MlaPrefillConfig:
-    """A q block of about target_rows score rows, no longer than the longest
-    chunk, in row groups of group_rows rows, and a kv block of about
-    target_block_kv tokens fitted to the pages and the longest request; past
-    the VMEM budget the q block halves, then the kv block."""
-    # Note (david): big q blocks amortize the fixed costs of an item and a q
-    # block; bigger kv blocks or row groups spill the scores, and smaller row
-    # groups starve the MXU.
-    target_rows = 4096
-    group_rows = 256
-    target_block_kv = min(512, max(NUM_LANES, next_pow2(max_seqlen_k)))
-    vmem_budget = 0.75 * vmem_limit_bytes()
-    block_q = min(max(1, target_rows // num_heads), next_pow2(max_seqlen_q))
-    bound_pages = pl.cdiv(
-        min(max_seqlen_k, pages_per_seq * page_size), page_size
-    )
-    while True:
-        block_kv = mla_block_kv(page_size, bound_pages, target_block_kv)
-        config = MlaPrefillConfig(
-            block_q, block_kv, max(1, block_q * num_heads // group_rows)
-        )
-        shrunk_block_kv = mla_block_kv(
-            page_size, bound_pages, target_block_kv // 2
-        )
-        if (
-            mla_prefill_vmem_bytes(
-                config,
-                num_heads=num_heads,
-                cache_dtype=cache_dtype,
-                return_lse=return_lse,
-            )
-            <= vmem_budget
-        ):
-            return config
-        elif block_q > 1:
-            block_q //= 2
-        elif shrunk_block_kv < block_kv:
-            target_block_kv //= 2
-        else:
-            raise ValueError(
-                "flash_mla_prefill needs more than 0.75 of the"
-                f" {vmem_limit_bytes()}-byte VMEM limit at a one-token q"
-                f" block and a {block_kv}-token kv block."
-            )
 
 
 def mla_prefill_schedule(
@@ -215,7 +104,7 @@ def mla_prefill_schedule(
     block up to its last token's causal frontier; the last two entries are
     the q block count and the item count. An inactive request has no q block.
     """
-    batch = kv_lens.shape[0]
+    (batch,) = kv_lens.shape
     q_begin = cu_q_lens[:-1]
     q_end = cu_q_lens[1:]
     request_q_blocks = (
@@ -253,101 +142,88 @@ def mla_prefill_schedule(
 
 
 def mla_prefill_kernel(
-    schedule_ref: jax.Array,
-    cu_q_lens_ref: jax.Array,
-    kv_lens_ref: jax.Array,
-    block_table_ref: jax.Array,
-    q_nope_hbm: jax.Array,
-    q_pe_hbm: jax.Array,
-    cache_hbm: jax.Array,
-    *refs: jax.Array,
+    *,
+    # Inputs.
+    schedule_smem_ref,  # [2 * max_q_blocks + 2] i32  mla_prefill_schedule's
+    cu_q_lens_smem_ref,  # [B + 1] i32
+    kv_lens_smem_ref,  # [B] i32
+    block_table_smem_ref,  # [B * pages_per_seq] i32
+    q_nope_hbm_ref,  # [T, H, LATENT_DIM] bf16  full array
+    q_pe_hbm_ref,  # [T, H, ROPE_DIM] bf16  full array
+    # [N, W, packing, CACHE_ROW_DIM] full array, read only; the interpreter's
+    # is [N, page_size, CACHE_ROW_DIM].
+    cache_hbm_ref,
+    kv_scale_smem_ref=None,  # [1] f32  fp8 cache only
+    # Outputs.
+    out_hbm_ref,  # [T, H, LATENT_DIM] bf16  full array
+    # [max_q_blocks, block_q, NUM_LANES] f32  full array, q block j's token i
+    # and head h at [j, i, h]; return_lse only.
+    lse_hbm_ref=None,
+    # Scratch.
+    kv_ring_vmem_ref,  # [NUM_KV_STAGES, block_kv, CACHE_ROW_DIM] cache dtype
+    # [NUM_QUERY_SLOTS, block_q, H, CACHE_ROW_DIM] bf16  q_nope, then q_pe,
+    # then zero lanes.
+    query_buffer_vmem_ref,
+    q_pe_stage_vmem_ref,  # [NUM_QUERY_SLOTS, block_q, H, ROPE_DIM] bf16
+    out_stage_vmem_ref,  # [NUM_QUERY_SLOTS, block_q, H, LATENT_DIM] bf16
+    row_max_vmem_ref,  # [block_q * H, NUM_LANES] f32
+    row_sum_vmem_ref,  # [block_q * H, NUM_LANES] f32  a partial sum per lane
+    accumulator_vmem_ref,  # [block_q * H, LATENT_DIM] f32
+    row_token_vmem_ref,  # [block_q * H, NUM_LANES] i32  each row's token
+    max_row_sum_vmem_ref,  # [NUM_SUBLANES, NUM_LANES] f32
+    should_replay_smem_ref,  # [1] i32
+    dma_sems,  # [NUM_SEM_ROWS, slots] DMA semaphores
+    widened_block_vmem_ref=None,  # [block_kv, CACHE_ROW_DIM] bf16  fp8 only
+    # [NUM_QUERY_SLOTS, block_q, NUM_LANES] f32  return_lse only
+    lse_stage_vmem_ref=None,
+    # Static.
     page_size: int,
     pages_per_seq: int,
     max_q_blocks: int,
-    config: MlaPrefillConfig,
-    num_heads: int,
+    row_groups: int,
     sm_scale_log2: float,
     is_causal: bool,
-    return_lse: bool,
-    is_quantized: bool,
     guard_threshold: float,
 ) -> None:
     """Run the schedule's items, (q block, kv block) pairs in q block order,
     with the static-anchor softmax, and replay every q block with the online
-    softmax if the overflow guard tripped.
-
-    Score rows are a q block's tokens times its heads, token-major (row
-    t * H + h). With is_quantized, refs start with the SMEM (1,) f32 kv_scale
-    and the scratch ends with the widened block; with return_lse, the outputs
-    end with q block j's lse at [j, token, head] and the scratch with its
-    stage. guard_threshold is the guard's bound in log2 units.
-    """
+    softmax if the overflow guard tripped. guard_threshold is the guard's
+    bound in log2 units."""
     # Note (david): K and V share the fp8 cache's one kv_scale, so it folds
     # into the score scale and the output normalization instead of scaling
     # cache elements.
-    if is_quantized:
-        kv_scale_ref, out_hbm, *refs = refs
-        kv_scale = kv_scale_ref[0]
-        score_scale = kv_scale * sm_scale_log2
-    else:
-        out_hbm, *refs = refs
+    if kv_scale_smem_ref is None:
         kv_scale = 1.0
         score_scale = sm_scale_log2
-    if return_lse:
-        lse_hbm, *refs = refs
     else:
-        lse_hbm = None
-    (
-        kv_ring,
-        query_buffer,
-        q_pe_stage,
-        out_stage,
-        row_max_ref,
-        row_sum_ref,
-        accumulator_ref,
-        row_token_ref,
-        max_row_sum_ref,
-        should_replay_ref,
-        dma_sems,
-        *refs,
-    ) = refs
-    if is_quantized:
-        widened_block, *refs = refs
-    else:
-        widened_block = None
-    if return_lse:
-        (lse_stage,) = refs
-    else:
-        lse_stage = None
-    block_q, block_kv, num_groups = config
+        kv_scale = kv_scale_smem_ref[0]
+        score_scale = kv_scale * sm_scale_log2
+    is_quantized = kv_scale_smem_ref is not None
+    return_lse = lse_hbm_ref is not None
+    _, block_kv, _ = kv_ring_vmem_ref.shape
+    num_query_slots, block_q, num_heads, row_dim = query_buffer_vmem_ref.shape
+    _, _, _, rope_dim = q_pe_stage_vmem_ref.shape
+    _, _, _, latent_dim = out_stage_vmem_ref.shape
     num_rows = block_q * num_heads
-    row_dim = query_buffer.shape[-1]
-    rope_dim = q_pe_stage.shape[-1]
-    latent_dim = out_stage.shape[-1]
-    tile_rows = cache_tile_rows(kv_ring.dtype)
-    group_tokens = block_q // num_groups
+    tile_rows = cache_tile_rows(kv_ring_vmem_ref.dtype)
+    group_tokens = block_q // row_groups
     group_rows = group_tokens * num_heads
-    num_q_blocks = schedule_ref[2 * max_q_blocks]
-    num_items = schedule_ref[2 * max_q_blocks + 1]
-    # Note (david): the word layout is a row-major reshape of the token rows,
-    # so every copy addresses token rows, as flash_mla_decode's do. The Pallas
-    # interpreter takes no ref reshape and is handed the token rows.
-    if len(cache_hbm.shape) == 3:
-        cache_token_rows = cache_hbm
-    else:
-        cache_token_rows = cache_hbm.reshape(
-            cache_hbm.shape[0], page_size, row_dim
-        )
+    num_q_blocks = schedule_smem_ref[2 * max_q_blocks]
+    num_items = schedule_smem_ref[2 * max_q_blocks + 1]
+    token_rows_hbm_ref = cache_token_rows(cache_hbm_ref, page_size)
+    request_page = functools.partial(
+        physical_page, block_table_smem_ref, pages_per_seq=pages_per_seq
+    )
 
     def _query_block(ordinal):
         # Note (david): the prefetch cursor walks past the last q block on the
         # last items, and its reads must stay in the table.
         entry_index = jnp.minimum(ordinal, max_q_blocks - 1)
-        entry = schedule_ref[entry_index]
+        entry = schedule_smem_ref[entry_index]
         request = lax.shift_right_logical(entry, REQUEST_SHIFT)
-        q_end = cu_q_lens_ref[request + 1]
-        q_start = cu_q_lens_ref[request] + (entry & Q_BLOCK_MASK) * block_q
-        kv_len = kv_lens_ref[request]
+        q_end = cu_q_lens_smem_ref[request + 1]
+        q_start = cu_q_lens_smem_ref[request] + (entry & Q_BLOCK_MASK) * block_q
+        kv_len = kv_lens_smem_ref[request]
         return QueryBlock(
             ordinal,
             request,
@@ -355,7 +231,7 @@ def mla_prefill_kernel(
             jnp.minimum(block_q, q_end - q_start),
             kv_len,
             kv_len - q_end + q_start,
-            schedule_ref[max_q_blocks + entry_index],
+            schedule_smem_ref[max_q_blocks + entry_index],
         )
 
     def _next_item(block, kv_block):
@@ -372,14 +248,6 @@ def mla_prefill_kernel(
             (num_tokens + tile_rows - 1) // tile_rows * tile_rows, tile_rows
         )
 
-    def _physical_page(request, page_index, num_tokens):
-        # Note (david): a copy of no tokens still forms its address, so it
-        # reads page 0, never a block_table entry past the request's pages.
-        table_index = request * pages_per_seq + jnp.minimum(
-            page_index, pages_per_seq - 1
-        )
-        return jnp.where(num_tokens > 0, block_table_ref[table_index], 0)
-
     def _start_kv_copies(block, kv_block, slot):
         """Copy the kv block's cache tokens below kv_len, their last tile
         whole, to the front of the ring slot."""
@@ -395,12 +263,14 @@ def mla_prefill_kernel(
                         page_size,
                     )
                 )
-                page_id = _physical_page(
+                page_id = request_page(
                     block.request, kv_block * pages_per_block + page, num_tokens
                 )
                 pltpu.make_async_copy(
-                    cache_token_rows.at[page_id, pl.ds(0, num_tokens)],
-                    kv_ring.at[slot, pl.ds(page * page_size, num_tokens)],
+                    token_rows_hbm_ref.at[page_id, pl.ds(0, num_tokens)],
+                    kv_ring_vmem_ref.at[
+                        slot, pl.ds(page * page_size, num_tokens)
+                    ],
                     kv_sem,
                 ).start()
         else:
@@ -408,15 +278,15 @@ def mla_prefill_kernel(
             num_tokens = _staged_tokens(
                 jnp.clip(block.kv_len - block_start, 0, block_kv)
             )
-            page_id = _physical_page(
+            page_id = request_page(
                 block.request, kv_block // blocks_per_page, num_tokens
             )
             page_offset = pl.multiple_of(
                 lax.rem(kv_block, blocks_per_page) * block_kv, tile_rows
             )
             pltpu.make_async_copy(
-                cache_token_rows.at[page_id, pl.ds(page_offset, num_tokens)],
-                kv_ring.at[slot, pl.ds(0, num_tokens)],
+                token_rows_hbm_ref.at[page_id, pl.ds(page_offset, num_tokens)],
+                kv_ring_vmem_ref.at[slot, pl.ds(0, num_tokens)],
                 kv_sem,
             ).start()
 
@@ -430,7 +300,7 @@ def mla_prefill_kernel(
 
         @pl.when(num_tokens > 0)
         def _wait():
-            staged = kv_ring.at[slot, pl.ds(0, num_tokens)]
+            staged = kv_ring_vmem_ref.at[slot, pl.ds(0, num_tokens)]
             pltpu.make_async_copy(
                 staged, staged, dma_sems.at[SEM_KV, slot]
             ).wait()
@@ -440,15 +310,15 @@ def mla_prefill_kernel(
         tokens = pl.ds(block.q_start, block.q_count)
         return (
             pltpu.make_async_copy(
-                q_nope_hbm.at[tokens],
-                query_buffer.at[
+                q_nope_hbm_ref.at[tokens],
+                query_buffer_vmem_ref.at[
                     slot, pl.ds(0, block.q_count), :, pl.ds(0, latent_dim)
                 ],
                 query_sem,
             ),
             pltpu.make_async_copy(
-                q_pe_hbm.at[tokens],
-                q_pe_stage.at[slot, pl.ds(0, block.q_count)],
+                q_pe_hbm_ref.at[tokens],
+                q_pe_stage_vmem_ref.at[slot, pl.ds(0, block.q_count)],
                 query_sem,
             ),
         )
@@ -456,15 +326,17 @@ def mla_prefill_kernel(
     def _output_copies(block, slot):
         output_sem = dma_sems.at[SEM_OUTPUT, slot]
         out_copy = pltpu.make_async_copy(
-            out_stage.at[slot, pl.ds(0, block.q_count)],
-            out_hbm.at[pl.ds(block.q_start, block.q_count)],
+            out_stage_vmem_ref.at[slot, pl.ds(0, block.q_count)],
+            out_hbm_ref.at[pl.ds(block.q_start, block.q_count)],
             output_sem,
         )
         if return_lse:
             return (
                 out_copy,
                 pltpu.make_async_copy(
-                    lse_stage.at[slot], lse_hbm.at[block.ordinal], output_sem
+                    lse_stage_vmem_ref.at[slot],
+                    lse_hbm_ref.at[block.ordinal],
+                    output_sem,
                 ),
             )
         else:
@@ -495,7 +367,7 @@ def mla_prefill_kernel(
         """(rows, scores): row group group's slice of the score rows and its
         log2-unit scores against the kv block's tokens [first_column,
         first_column + num_columns)."""
-        queries = query_buffer[
+        queries = query_buffer_vmem_ref[
             query_slot, pl.ds(group * group_tokens, group_tokens)
         ].reshape(group_rows, row_dim)
         scores = (
@@ -520,7 +392,7 @@ def mla_prefill_kernel(
             # staged once: an iota // H here is hoisted out of every row group
             # and its spills stall the MXU.
             token = lane_broadcast(
-                row_token_ref[_group_rows(group)], num_columns
+                row_token_vmem_ref[_group_rows(group)], num_columns
             )
             return token >= column + (first_key - block.first_position)
         else:
@@ -529,9 +401,10 @@ def mla_prefill_kernel(
     def _lane_sums(values):
         """values (rows, n * NUM_LANES) summed pairwise over its lane tiles
         into (rows, NUM_LANES): each lane keeps its own partial sum."""
+        _, num_columns = values.shape
         lane_tiles = [
             values[:, i : i + NUM_LANES]
-            for i in range(0, values.shape[1], NUM_LANES)
+            for i in range(0, num_columns, NUM_LANES)
         ]
         while len(lane_tiles) > 1:
             pairs = [a + b for a, b in zip(lane_tiles[0::2], lane_tiles[1::2])]
@@ -581,13 +454,15 @@ def mla_prefill_kernel(
                     lane_broadcast(
                         first_tile.max(axis=1, keepdims=True), NUM_LANES
                     ),
-                    row_max_ref[rows],
+                    row_max_vmem_ref[rows],
                 )
-                row_max_ref[rows] = anchor
-                previous_sum = jnp.where(is_first_block, 0.0, row_sum_ref[rows])
+                row_max_vmem_ref[rows] = anchor
+                previous_sum = jnp.where(
+                    is_first_block, 0.0, row_sum_vmem_ref[rows]
+                )
             else:
-                anchor = row_max_ref[rows]
-                previous_sum = row_sum_ref[rows]
+                anchor = row_max_vmem_ref[rows]
+                previous_sum = row_sum_vmem_ref[rows]
             if visible is None:
                 shifted = scores - lane_broadcast(anchor, num_columns)
             else:
@@ -601,7 +476,7 @@ def mla_prefill_kernel(
             probabilities = jnp.exp2(shifted)
             # Note (david): row_sum keeps a partial sum per lane, which the q
             # block's finish adds up once, so no item reduces across lanes.
-            row_sum_ref[rows] = previous_sum + _lane_sums(probabilities)
+            row_sum_vmem_ref[rows] = previous_sum + _lane_sums(probabilities)
             return rows, probabilities.astype(jnp.bfloat16)
 
         def _accumulate(rows, probabilities):
@@ -613,13 +488,15 @@ def mla_prefill_kernel(
                 preferred_element_type=jnp.float32,
             )
             if may_anchor:
-                previous = jnp.where(is_first_block, 0.0, accumulator_ref[rows])
+                previous = jnp.where(
+                    is_first_block, 0.0, accumulator_vmem_ref[rows]
+                )
             else:
-                previous = accumulator_ref[rows]
-            accumulator_ref[rows] = previous + pv
+                previous = accumulator_vmem_ref[rows]
+            accumulator_vmem_ref[rows] = previous + pv
 
         pending = _softmax(0)
-        for group in range(1, num_groups):
+        for group in range(1, row_groups):
             current = _softmax(group)
             _accumulate(*pending)
             pending = current
@@ -637,33 +514,37 @@ def mla_prefill_kernel(
             functools.partial(_wait_output, previous_ordinal)
         )
         row_sum = lane_broadcast(
-            row_sum_ref[...].sum(axis=1, keepdims=True), NUM_LANES
+            row_sum_vmem_ref[...].sum(axis=1, keepdims=True), NUM_LANES
         )
         # Note (david): an anchored row sum bounds each of its terms, so its
         # max trips the guard when a score may have overflowed, NaN included;
         # rows past q_count hold no output and stay out.
         real_row_sum = jnp.where(
-            row_token_ref[...] < block.q_count, row_sum, 0.0
+            row_token_vmem_ref[...] < block.q_count, row_sum, 0.0
         )
-        max_row_sum_ref[...] = jnp.maximum(
-            max_row_sum_ref[...],
+        max_row_sum_vmem_ref[...] = jnp.maximum(
+            max_row_sum_vmem_ref[...],
             real_row_sum.reshape(
                 num_rows // NUM_SUBLANES, NUM_SUBLANES, NUM_LANES
             ).max(axis=0),
         )
-        _stage_outputs(slot, row_max_ref[...], row_sum)
+        _stage_outputs(slot, row_max_vmem_ref[...], row_sum)
         for copy in _output_copies(block, slot):
             copy.start()
 
     def _stage_outputs(slot, row_max, row_sum):
-        """The q block's normalized rows into out_stage at slot, and with
-        return_lse their lse into lse_stage; row_sum is each row's total."""
+        """The q block's normalized rows into out_stage_vmem_ref at slot, and
+        with return_lse their lse into lse_stage_vmem_ref; row_sum is each
+        row's total."""
         has_keys = row_max > 0.5 * MASKED_SCORE
         inverse_row_sum = jnp.where(has_keys, kv_scale / row_sum, 0.0)
         out_rows = (
-            (accumulator_ref[...] * lane_broadcast(inverse_row_sum, latent_dim))
+            (
+                accumulator_vmem_ref[...]
+                * lane_broadcast(inverse_row_sum, latent_dim)
+            )
             .reshape(block_q, num_heads, latent_dim)
-            .astype(out_stage.dtype)
+            .astype(out_stage_vmem_ref.dtype)
         )
         if return_lse:
             lse = jnp.where(
@@ -682,9 +563,12 @@ def mla_prefill_kernel(
                 .reshape(block_q, num_heads, NUM_LANES)
                 .sum(axis=1)
             )
-            stores = ((out_stage, out_rows), (lse_stage, token_lse))
+            stores = (
+                (out_stage_vmem_ref, out_rows),
+                (lse_stage_vmem_ref, token_lse),
+            )
         else:
-            stores = ((out_stage, out_rows),)
+            stores = ((out_stage_vmem_ref, out_rows),)
         for stage, value in stores:
             stage[slot] = value
 
@@ -701,35 +585,40 @@ def mla_prefill_kernel(
             @pl.when(is_partial)
             def _widen_partial_block():
                 token_row = lax.broadcasted_iota(
-                    jnp.int32, widened_block.shape, 0
+                    jnp.int32, widened_block_vmem_ref.shape, 0
                 )
-                widened_block[...] = jnp.where(
+                widened_block_vmem_ref[...] = jnp.where(
                     token_row < valid_tokens,
-                    kv_ring[kv_slot].astype(widened_block.dtype),
-                    jnp.zeros(widened_block.shape, widened_block.dtype),
+                    kv_ring_vmem_ref[kv_slot].astype(
+                        widened_block_vmem_ref.dtype
+                    ),
+                    jnp.zeros(
+                        widened_block_vmem_ref.shape,
+                        widened_block_vmem_ref.dtype,
+                    ),
                 )
 
             @pl.when(jnp.logical_not(is_partial))
             def _widen_block():
-                widened_block[...] = kv_ring[kv_slot].astype(
-                    widened_block.dtype
+                widened_block_vmem_ref[...] = kv_ring_vmem_ref[kv_slot].astype(
+                    widened_block_vmem_ref.dtype
                 )
 
-            return widened_block
+            return widened_block_vmem_ref
         else:
 
             @pl.when(is_partial)
             def _zero_rows_past_kv_len():
                 token_row = lax.broadcasted_iota(
-                    jnp.int32, kv_ring.shape[1:], 0
+                    jnp.int32, (block_kv, row_dim), 0
                 )
-                kv_ring[kv_slot] = jnp.where(
+                kv_ring_vmem_ref[kv_slot] = jnp.where(
                     token_row < valid_tokens,
-                    kv_ring[kv_slot],
-                    jnp.zeros(kv_ring.shape[1:], kv_ring.dtype),
+                    kv_ring_vmem_ref[kv_slot],
+                    jnp.zeros((block_kv, row_dim), kv_ring_vmem_ref.dtype),
                 )
 
-            return kv_ring.at[kv_slot]
+            return kv_ring_vmem_ref.at[kv_slot]
 
     def _run_item(item, carry):
         block_ordinal, kv_block, prefetch_ordinal, prefetch_kv_block = carry
@@ -760,9 +649,9 @@ def mla_prefill_kernel(
             # Note (david): q_pe is narrower than a lane tile, which no copy
             # window can address, so it reaches its lanes through vector
             # stores.
-            query_buffer[query_slot, :, :, pl.ds(latent_dim, rope_dim)] = (
-                q_pe_stage[query_slot]
-            )
+            query_buffer_vmem_ref[
+                query_slot, :, :, pl.ds(latent_dim, rope_dim)
+            ] = q_pe_stage_vmem_ref[query_slot]
             next_ordinal = block_ordinal + 1
 
             @pl.when(next_ordinal < num_q_blocks)
@@ -837,7 +726,7 @@ def mla_prefill_kernel(
         visible = _visible_keys(block, kv_block, group, 0, block_kv)
         is_first_block = kv_block == 0
         previous_max = jnp.where(
-            is_first_block, MASKED_SCORE, row_max_ref[rows]
+            is_first_block, MASKED_SCORE, row_max_vmem_ref[rows]
         )
         row_max = jnp.maximum(
             previous_max,
@@ -856,17 +745,17 @@ def mla_prefill_kernel(
                 MASKED_SCORE,
             )
         )
-        row_max_ref[rows] = row_max
-        row_sum_ref[rows] = rescale * jnp.where(
-            is_first_block, 0.0, row_sum_ref[rows]
+        row_max_vmem_ref[rows] = row_max
+        row_sum_vmem_ref[rows] = rescale * jnp.where(
+            is_first_block, 0.0, row_sum_vmem_ref[rows]
         ) + _lane_sums(probabilities)
         pv = jnp.dot(
             probabilities.astype(jnp.bfloat16),
             kv_block_ref[:, :latent_dim],
             preferred_element_type=jnp.float32,
         )
-        accumulator_ref[rows] = (
-            jnp.where(is_first_block, 0.0, accumulator_ref[rows])
+        accumulator_vmem_ref[rows] = (
+            jnp.where(is_first_block, 0.0, accumulator_vmem_ref[rows])
             * lane_broadcast(rescale, latent_dim)
             + pv
         )
@@ -881,7 +770,9 @@ def mla_prefill_kernel(
             copy.start()
         for copy in _query_copies(block, 0):
             copy.wait()
-        query_buffer[0, :, :, pl.ds(latent_dim, rope_dim)] = q_pe_stage[0]
+        query_buffer_vmem_ref[0, :, :, pl.ds(latent_dim, rope_dim)] = (
+            q_pe_stage_vmem_ref[0]
+        )
 
         def _replay_kv_block(kv_block, carry):
             _start_kv_copies(block, kv_block, 0)
@@ -889,7 +780,7 @@ def mla_prefill_kernel(
             kv_block_ref = _prepare_kv_block(block, kv_block, 0)
             return lax.fori_loop(
                 0,
-                num_groups,
+                row_groups,
                 functools.partial(_replay_group, block, kv_block, kv_block_ref),
                 carry,
             )
@@ -897,9 +788,9 @@ def mla_prefill_kernel(
         lax.fori_loop(0, block.num_kv_blocks, _replay_kv_block, 0)
         _stage_outputs(
             0,
-            row_max_ref[...],
+            row_max_vmem_ref[...],
             lane_broadcast(
-                row_sum_ref[...].sum(axis=1, keepdims=True), NUM_LANES
+                row_sum_vmem_ref[...].sum(axis=1, keepdims=True), NUM_LANES
             ),
         )
         for copy in _output_copies(block, 0):
@@ -910,12 +801,18 @@ def mla_prefill_kernel(
 
     # Note (david): the cache's padding lanes are zero, but NaN * 0 is NaN, so
     # the queries' padding lanes must not hold the scratch's garbage.
-    query_buffer[:, :, :, pl.ds(latent_dim, row_dim - latent_dim)] = jnp.zeros(
-        (*query_buffer.shape[:-1], row_dim - latent_dim), query_buffer.dtype
+    query_buffer_vmem_ref[:, :, :, pl.ds(latent_dim, row_dim - latent_dim)] = (
+        jnp.zeros(
+            (num_query_slots, block_q, num_heads, row_dim - latent_dim),
+            query_buffer_vmem_ref.dtype,
+        )
     )
-    max_row_sum_ref[...] = jnp.zeros(max_row_sum_ref.shape, jnp.float32)
-    row_token_ref[...] = (
-        lax.broadcasted_iota(jnp.int32, row_token_ref.shape, 0) // num_heads
+    max_row_sum_vmem_ref[...] = jnp.zeros(
+        max_row_sum_vmem_ref.shape, jnp.float32
+    )
+    row_token_vmem_ref[...] = (
+        lax.broadcasted_iota(jnp.int32, row_token_vmem_ref.shape, 0)
+        // num_heads
     )
     first_block = _query_block(jnp.int32(0))
 
@@ -952,11 +849,11 @@ def mla_prefill_kernel(
     # Note (david): the ring is refilled before the guard is known, so the
     # replay reruns every q block; it runs only when the guard trips, so it is
     # one row group's code in rolled loops.
-    should_replay_ref[0] = jnp.any(
-        jnp.logical_not(max_row_sum_ref[...] <= 2.0**guard_threshold)
+    should_replay_smem_ref[0] = jnp.any(
+        jnp.logical_not(max_row_sum_vmem_ref[...] <= 2.0**guard_threshold)
     ).astype(jnp.int32)
 
-    @pl.when(should_replay_ref[0] > 0)
+    @pl.when(should_replay_smem_ref[0] > 0)
     def _replay():
         lax.fori_loop(0, num_q_blocks, _replay_query_block, 0)
 
@@ -975,21 +872,23 @@ def mla_prefill_pallas(
     return_lse: bool,
     max_seqlen_q: int,
     interpret: bool,
-    config: MlaPrefillConfig,
+    block_q: int,
+    block_kv: int,
+    row_groups: int,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """flash_mla_prefill's pallas_call on operands it has checked, at config.
+    """flash_mla_prefill's pallas_call on operands it has checked, at q blocks
+    of block_q tokens in row_groups row groups and kv blocks of block_kv
+    tokens.
 
     Returns out, or (out, lse) with return_lse, as flash_mla_prefill does.
     """
     num_tokens, num_heads, latent_dim = q_nope.shape
-    rope_dim = q_pe.shape[-1]
-    batch = kv_lens.shape[0]
+    _, _, rope_dim = q_pe.shape
+    (batch,) = kv_lens.shape
     _, page_words, packing, row_dim = kv_cache.shape
+    _, pages_per_seq = block_table.shape
     page_size = page_words * packing
-    pages_per_seq = block_table.shape[1]
     cache_dtype = kv_cache.dtype
-    is_quantized = kv_scale is not None
-    block_q, block_kv, row_groups = config
     tile_rows = cache_tile_rows(cache_dtype)
     if (
         block_q < 1
@@ -999,145 +898,157 @@ def mla_prefill_pallas(
         or (block_kv % page_size and page_size % block_kv)
     ):
         raise ValueError(
-            f"{config} needs a q block of at least one token in whole row"
-            " groups and a kv block of whole lane tiles and"
-            f" {tile_rows}-token cache tiles that holds whole"
-            f" {page_size}-token pages or a whole fraction of one."
+            f"block_q={block_q}, block_kv={block_kv}, row_groups={row_groups}"
+            " needs a q block of at least one token in whole row groups and a"
+            f" kv block of whole lane tiles and {tile_rows}-token cache tiles"
+            f" that holds whole {page_size}-token pages or a whole fraction of"
+            " one."
         )
-    elif (
+    if (
         batch >= 1 << (31 - REQUEST_SHIFT)
         or pl.cdiv(max_seqlen_q, block_q) > Q_BLOCK_MASK
     ):
-        raise ValueError(
+        raise NotImplementedError(
             f"batch {batch} or {pl.cdiv(max_seqlen_q, block_q)} q blocks a"
             " request overflow a schedule entry."
         )
+    # Note (david): a request of n tokens takes at most n // block_q + 1 q
+    # blocks, so the table holds what any cu_q_lens within the bounds needs.
+    max_q_blocks = max(
+        1,
+        min(
+            num_tokens // block_q + min(batch, num_tokens),
+            batch * pl.cdiv(max_seqlen_q, block_q),
+        ),
+    )
+    schedule, request_first_q_block = mla_prefill_schedule(
+        cu_q_lens,
+        kv_lens,
+        block_q=block_q,
+        block_kv=block_kv,
+        max_q_blocks=max_q_blocks,
+        causal=causal,
+    )
+    cache_operand = kernel_cache_operand(kv_cache, interpret=interpret)
+    if kv_scale is None:
+        kv_scale_operand = None
     else:
-        # Note (david): a request of n tokens takes at most n // block_q + 1 q
-        # blocks, so the table holds what any cu_q_lens within the bounds needs.
-        max_q_blocks = max(
-            1,
-            min(
-                num_tokens // block_q + min(batch, num_tokens),
-                batch * pl.cdiv(max_seqlen_q, block_q),
-            ),
+        kv_scale_operand = kv_scale.reshape(1).astype(jnp.float32)
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    scalar_prefetches = {
+        "schedule_smem_ref": schedule,
+        "cu_q_lens_smem_ref": cu_q_lens,
+        "kv_lens_smem_ref": kv_lens,
+        "block_table_smem_ref": block_table.reshape(-1),
+    }
+    inputs = {
+        "q_nope_hbm_ref": (q_nope, hbm_spec),
+        "q_pe_hbm_ref": (q_pe, hbm_spec),
+        "cache_hbm_ref": (cache_operand, hbm_spec),
+    }
+    if kv_scale_operand is not None:
+        inputs["kv_scale_smem_ref"] = (
+            kv_scale_operand,
+            pl.BlockSpec(memory_space=pltpu.SMEM),
         )
-        schedule, request_first_q_block = mla_prefill_schedule(
-            cu_q_lens,
-            kv_lens,
-            block_q=block_q,
-            block_kv=block_kv,
-            max_q_blocks=max_q_blocks,
-            causal=causal,
+    outputs = {
+        "out_hbm_ref": (
+            jax.ShapeDtypeStruct(q_nope.shape, q_nope.dtype),
+            hbm_spec,
+        ),
+    }
+    if return_lse:
+        outputs["lse_hbm_ref"] = (
+            jax.ShapeDtypeStruct(
+                (max_q_blocks, block_q, NUM_LANES), jnp.float32
+            ),
+            hbm_spec,
         )
-        # Note (david): the Pallas interpreter takes no ref reshape, so an
-        # interpreted call hands the kernel the token rows.
-        if interpret:
-            cache_operand = kv_cache.reshape(
-                kv_cache.shape[0], page_size, row_dim
-            )
-        else:
-            cache_operand = kv_cache
-        hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
-        out_shape = jax.ShapeDtypeStruct(q_nope.shape, q_nope.dtype)
-        if return_lse:
-            out_shapes = [
-                out_shape,
-                jax.ShapeDtypeStruct(
-                    (max_q_blocks, block_q, NUM_LANES), jnp.float32
-                ),
-            ]
-            lse_scratch = [
-                pltpu.VMEM((NUM_QUERY_SLOTS, block_q, NUM_LANES), jnp.float32)
-            ]
-        else:
-            out_shapes = [out_shape]
-            lse_scratch = []
-        if is_quantized:
-            quantized_scratch = [pltpu.VMEM((block_kv, row_dim), jnp.bfloat16)]
-            quantized_inputs = [kv_scale.reshape(1).astype(jnp.float32)]
-        else:
-            quantized_scratch = []
-            quantized_inputs = []
-        num_rows = block_q * num_heads
-        scratch_shapes = [
-            pltpu.VMEM((NUM_KV_STAGES, block_kv, row_dim), cache_dtype),
-            pltpu.VMEM(
-                (NUM_QUERY_SLOTS, block_q, num_heads, row_dim), q_nope.dtype
-            ),
-            pltpu.VMEM(
-                (NUM_QUERY_SLOTS, block_q, num_heads, rope_dim), q_pe.dtype
-            ),
-            pltpu.VMEM(
-                (NUM_QUERY_SLOTS, block_q, num_heads, latent_dim), q_nope.dtype
-            ),
-            pltpu.VMEM((num_rows, NUM_LANES), jnp.float32),
-            pltpu.VMEM((num_rows, NUM_LANES), jnp.float32),
-            pltpu.VMEM((num_rows, latent_dim), jnp.float32),
-            pltpu.VMEM((num_rows, NUM_LANES), jnp.int32),
-            pltpu.VMEM((NUM_SUBLANES, NUM_LANES), jnp.float32),
-            pltpu.SMEM((1,), jnp.int32),
-            pltpu.SemaphoreType.DMA((3, max(NUM_KV_STAGES, NUM_QUERY_SLOTS))),
-            *quantized_scratch,
-            *lse_scratch,
-        ]
-        kernel = functools.partial(
-            mla_prefill_kernel,
-            page_size=page_size,
-            pages_per_seq=pages_per_seq,
-            max_q_blocks=max_q_blocks,
-            config=config,
-            num_heads=num_heads,
-            sm_scale_log2=sm_scale * LOG2E,
-            is_causal=causal,
-            return_lse=return_lse,
-            is_quantized=is_quantized,
-            # Note (david): sized on the block table's capacity, which bounds
-            # every kv_lens.
-            guard_threshold=overflow_guard_threshold(pages_per_seq * page_size),
+    num_rows = block_q * num_heads
+    scratch_shapes = {
+        "kv_ring_vmem_ref": pltpu.VMEM(
+            (NUM_KV_STAGES, block_kv, row_dim), cache_dtype
+        ),
+        "query_buffer_vmem_ref": pltpu.VMEM(
+            (NUM_QUERY_SLOTS, block_q, num_heads, row_dim), q_nope.dtype
+        ),
+        "q_pe_stage_vmem_ref": pltpu.VMEM(
+            (NUM_QUERY_SLOTS, block_q, num_heads, rope_dim), q_pe.dtype
+        ),
+        "out_stage_vmem_ref": pltpu.VMEM(
+            (NUM_QUERY_SLOTS, block_q, num_heads, latent_dim), q_nope.dtype
+        ),
+        "row_max_vmem_ref": pltpu.VMEM((num_rows, NUM_LANES), jnp.float32),
+        "row_sum_vmem_ref": pltpu.VMEM((num_rows, NUM_LANES), jnp.float32),
+        "accumulator_vmem_ref": pltpu.VMEM((num_rows, latent_dim), jnp.float32),
+        "row_token_vmem_ref": pltpu.VMEM((num_rows, NUM_LANES), jnp.int32),
+        "max_row_sum_vmem_ref": pltpu.VMEM(
+            (NUM_SUBLANES, NUM_LANES), jnp.float32
+        ),
+        "should_replay_smem_ref": pltpu.SMEM((1,), jnp.int32),
+        "dma_sems": pltpu.SemaphoreType.DMA(
+            (NUM_SEM_ROWS, max(NUM_KV_STAGES, NUM_QUERY_SLOTS))
+        ),
+    }
+    if kv_scale_operand is not None:
+        scratch_shapes["widened_block_vmem_ref"] = pltpu.VMEM(
+            (block_kv, row_dim), jnp.bfloat16
         )
-        scalar_prefetches = (
-            schedule,
-            cu_q_lens,
-            kv_lens,
-            block_table.reshape(-1),
+    if return_lse:
+        scratch_shapes["lse_stage_vmem_ref"] = pltpu.VMEM(
+            (NUM_QUERY_SLOTS, block_q, NUM_LANES), jnp.float32
         )
-        inputs = [q_nope, q_pe, cache_operand, *quantized_inputs]
-        in_specs = [hbm_spec] * 3 + [
-            pl.BlockSpec(memory_space=pltpu.SMEM)
-        ] * len(quantized_inputs)
-        call = pl.pallas_call(
-            kernel,
-            grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=len(scalar_prefetches),
-                grid=(1,),
-                in_specs=in_specs,
-                out_specs=[hbm_spec] * len(out_shapes),
-                scratch_shapes=scratch_shapes,
-            ),
-            out_shape=out_shapes,
-            compiler_params=pltpu.CompilerParams(
-                dimension_semantics=("arbitrary",),
-                vmem_limit_bytes=vmem_limit_bytes(),
-            ),
-            name="flash_mla_prefill",
-            interpret=pltpu.InterpretParams() if interpret else False,
+    ref_names = (*scalar_prefetches, *inputs, *outputs, *scratch_shapes)
+    kernel = functools.partial(
+        mla_prefill_kernel,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        max_q_blocks=max_q_blocks,
+        row_groups=row_groups,
+        sm_scale_log2=sm_scale * LOG2E,
+        is_causal=causal,
+        # Note (david): sized on the block table's capacity, which bounds
+        # every kv_lens.
+        guard_threshold=overflow_guard_threshold(pages_per_seq * page_size),
+    )
+
+    def _kernel_by_name(*refs):
+        kernel(**dict(zip(ref_names, refs, strict=True)))
+
+    call = pl.pallas_call(
+        _kernel_by_name,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=len(scalar_prefetches),
+            grid=(1,),
+            in_specs=[spec for _, spec in inputs.values()],
+            out_specs=[spec for _, spec in outputs.values()],
+            scratch_shapes=list(scratch_shapes.values()),
+        ),
+        out_shape=[shape for shape, _ in outputs.values()],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=vmem_limit_bytes(),
+        ),
+        name="flash_mla_prefill",
+        interpret=pltpu.InterpretParams() if interpret else False,
+    )
+    out, *lse_blocks = call(
+        *scalar_prefetches.values(), *(array for array, _ in inputs.values())
+    )
+    if not return_lse:
+        return out
+    else:
+        # Note (david): q block j keeps token i's lse at [j, i, head]; this
+        # gather back to (H, T) costs far less than one cache read.
+        token = jnp.arange(num_tokens, dtype=jnp.int32)
+        request = jnp.minimum(
+            jnp.searchsorted(cu_q_lens[1:], token, side="right"), batch - 1
         )
-        out, *lse_blocks = call(*scalar_prefetches, *inputs)
-        if not return_lse:
-            return out
-        else:
-            # Note (david): q block j keeps token i's lse at [j, i, head]; this
-            # gather back to (H, T) costs far less than one cache read.
-            token = jnp.arange(num_tokens, dtype=jnp.int32)
-            request = jnp.minimum(
-                jnp.searchsorted(cu_q_lens[1:], token, side="right"), batch - 1
-            )
-            token_in_request = token - cu_q_lens[request]
-            ordinal = jnp.clip(
-                request_first_q_block[request] + token_in_request // block_q,
-                0,
-                max_q_blocks - 1,
-            )
-            lse = lse_blocks[0][ordinal, token_in_request % block_q, :num_heads]
-            return out, lse.T
+        token_in_request = token - cu_q_lens[request]
+        ordinal = jnp.clip(
+            request_first_q_block[request] + token_in_request // block_q,
+            0,
+            max_q_blocks - 1,
+        )
+        lse = lse_blocks[0][ordinal, token_in_request % block_q, :num_heads]
+        return out, lse.T

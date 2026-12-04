@@ -40,11 +40,10 @@ from flywheel_tpu.softmax_attention.mla.decode import (
     MAX_QUERY_TOKENS,
     flash_mla_decode,
 )
-from flywheel_tpu.softmax_attention.mla.kernels.decode import (
+from flywheel_tpu.softmax_attention.mla.kernels.decode import mla_decode_pallas
+from flywheel_tpu.softmax_attention.mla.kernels.decode_config import (
     VMEM_BUDGET_FRACTION,
-    MlaDecodeConfig,
     default_mla_config,
-    mla_decode_pallas,
     mla_vmem_bytes,
 )
 from tests.softmax_attention.mla.reference import (
@@ -505,7 +504,8 @@ def test_flash_mla_decode_replay_chunks(is_fp8, block_kv):
         causal=True,
         return_lse=True,
         interpret=INTERPRET,
-        config=MlaDecodeConfig(block_kv, 2),
+        block_kv=block_kv,
+        items_per_step=2,
     )
     check_decode(case, param, LSE_TOL, out, lse, kv_cache)
 
@@ -542,7 +542,9 @@ def test_default_mla_config_at_large_batch(page_size, batch, s_q, h_q):
 @pytest.mark.parametrize("page_size", [16, 1024])
 def test_default_mla_config_rejects_vmem_overflow(page_size):
     """A shape that fits no block raises the VMEM error."""
-    with pytest.raises(ValueError, match="VMEM limit at one 128-token item"):
+    with pytest.raises(
+        NotImplementedError, match="VMEM limit at one 128-token item"
+    ):
         default_mla_config(
             batch=16384,
             page_size=page_size,
@@ -556,11 +558,11 @@ def test_default_mla_config_rejects_vmem_overflow(page_size):
 
 
 @pytest.mark.parametrize(
-    "config",
-    [MlaDecodeConfig(64, 2), MlaDecodeConfig(384, 2), MlaDecodeConfig(512, 0)],
+    "block_kv, items_per_step",
+    [(64, 2), (384, 2), (512, 0)],
     ids=["under-a-lane-tile", "not-page-aligned", "no-items"],
 )
-def test_mla_decode_pallas_rejects_config(config):
+def test_mla_decode_pallas_rejects_config(block_kv, items_per_step):
     """An explicit config whose block is no whole lane tiles, neither a
     multiple nor a divisor of the page, or whose step has no item."""
     case = make_case(MlaParam(2, 1, 20, False, True, page_size=256))
@@ -573,5 +575,6 @@ def test_mla_decode_pallas_rejects_config(config):
             causal=True,
             return_lse=False,
             interpret=INTERPRET,
-            config=config,
+            block_kv=block_kv,
+            items_per_step=items_per_step,
         )
