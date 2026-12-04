@@ -12,20 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Packed varlen forward main loop on the explicit MXU pipeline.
+"""Packed varlen forward main loop on the explicit MXU pipeline."""
 
-A build with traits.uses_mxu_pipeline runs varlen_mxu_fwd_body in place of
-kernels/fwd_varlen.py's varlen_fwd_body. A pipeline head stacks the q heads
-of one kv head, which share every K and V tile. A row runs its live kv tiles
-in a start segment, then loop bodies; its last tile stays in flight into the
-next row's start segment, so rows alternate between NUM_ROW_PARITIES row
-states. Under a left window bound a row starts in its pivot tile, which
-every kept row sees. The overflow guard checks a row by check units of
-UNIT_TILES tiles and replays a flagged unit from its checkpoint.
-"""
+# A build with traits.uses_mxu_pipeline runs varlen_mxu_fwd_body in place of
+# kernels/fwd_varlen.py's varlen_fwd_body. A pipeline head stacks the q heads of
+# one kv head, which share every K and V tile. A row runs its live kv tiles in a
+# start segment, then loop bodies; its last tile stays in flight into the next
+# row's start segment, so rows alternate between NUM_ROW_PARITIES row states.
+# Under a left window bound a row starts in its pivot tile, which every kept row
+# sees. The overflow guard checks a row by check units of UNIT_TILES tiles and
+# replays a flagged unit from its checkpoint.
+
+# Dimensions.
+#   D, Dv     head_dim_qk and head_dim_v
+#   bq, bkv   q rows and kv keys of a block (traits.bq, traits.bkv)
+#   *G        a head-group axis, present when group_heads > 1
+#   group_bq  q rows of a pipeline head: gqa_fold * bq (traits.group_bq)
+#   states    row states of the loop's scratch: NUM_ROW_PARITIES per group row
+#   L         lanes of a row-state row (NUM_LANES); every lane holds the row's
+#             value
 
 import dataclasses
-import math
 from collections.abc import Callable, Sequence
 from functools import cached_property, partial
 from typing import NamedTuple
@@ -36,14 +43,13 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tiling import round_up
 from flywheel_tpu.core.tpu import BF16_TILE_ROWS, MXU_COLUMNS, NUM_LANES
 from flywheel_tpu.softmax_attention.block_stream import (
     BlockDesc,
     RowVisits,
     VarlenBlockStream,
 )
-from flywheel_tpu.softmax_attention.config import BlockSizes, QKVLayout
+from flywheel_tpu.softmax_attention.config import QKVLayout
 from flywheel_tpu.softmax_attention.dma import drain
 from flywheel_tpu.softmax_attention.fwd_blocks import (
     NUM_KV_STAGES,
@@ -65,9 +71,19 @@ from flywheel_tpu.softmax_attention.fwd_blocks import (
 )
 from flywheel_tpu.softmax_attention.fwd_call import staged_shape
 from flywheel_tpu.softmax_attention.inputs import pad_axis
+from flywheel_tpu.softmax_attention.mxu.config import (
+    LOOP_BODY_TILES,
+    NUM_ROW_PARITIES,
+    REPLAY_RESULT_SLOTS,
+    ROW_START_TILES,
+    row_tiles,
+    varlen_gqa_fold,
+    varlen_group_rows,
+    varlen_pipeline_shape,
+    zeroes_row_start,
+)
 from flywheel_tpu.softmax_attention.mxu.pipeline import (
     FRAGMENT_ROWS,
-    NUM_SLOTS,
     FragmentOps,
     MxuPipeline,
     PipelineShape,
@@ -77,12 +93,7 @@ from flywheel_tpu.softmax_attention.mxu.pipeline import (
 )
 from flywheel_tpu.softmax_attention.mxu.row_state import (
     ENTRY_PARITY,
-    LOOP_BODY_TILES,
     NUM_CHECKPOINTS,
-    NUM_ROW_PARITIES,
-    QUEUED_GROUPS,
-    REPLAY_RESULT_SLOTS,
-    ROW_START_TILES,
     UNIT_TILES,
     FlaggedTailOps,
     LargestSums,
@@ -97,20 +108,14 @@ from flywheel_tpu.softmax_attention.mxu.row_state import (
     fold_unit_end_scores,
     for_each_later_row,
     fragment_rows,
-    group_capacity,
     guard_flag,
     masked_logits,
-    mxu_pipeline_applies,
     per_seq_geometry,
-    pipeline_shape,
-    pivot_kept_rows,
     pivot_order,
     replay_matmul,
     row_finish_state,
-    row_tiles,
     stage_row_finish,
     tile_bounds,
-    zeroes_row_start,
 )
 from flywheel_tpu.softmax_attention.schedule import (
     FwdSchedule,
@@ -121,111 +126,11 @@ from flywheel_tpu.softmax_attention.schedule import (
 from flywheel_tpu.softmax_attention.traits import FwdTraits
 from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
 
-# The row finish normalizes at most this many rows a step.
-FINISH_STEP_ROWS = 256
 # A row group's later rows read their tiles from its first row's kv block, at
 # offsets on the bf16 tile grid.
 TILE_START_ROWS = BF16_TILE_ROWS
-# The schedule checks each row of a group only against the row before it
-# (schedule.varlen_schedule_table), so a group holds at most two rows.
-MAX_VARLEN_GROUP_ROWS = 2
 # A key index past every packed kv axis: a tile from it hides every key.
 DEAD_KEY = 1 << 30
-
-
-def varlen_uses_mxu_pipeline(
-    *,
-    block_sizes: BlockSizes,
-    head_dim: int,
-    head_dim_v: int,
-    transposed_pv: bool,
-) -> bool:
-    """Whether a varlen build runs on the explicit MXU pipeline."""
-    return mxu_pipeline_applies(
-        block_sizes=block_sizes,
-        head_dim=head_dim,
-        head_dim_v=head_dim_v,
-        transposed_pv=transposed_pv,
-    )
-
-
-def varlen_gqa_fold(q_heads_per_kv_head: int, is_token_major: bool) -> int:
-    """The q heads a pipeline head stacks: those of one kv head, or one on a
-    token-major Q, whose heads ride the lanes of one staged row."""
-    return 1 if is_token_major else q_heads_per_kv_head
-
-
-def varlen_group_rows(fragments_per_tile: int, shape: PipelineShape) -> int:
-    """The most rows of a row group of an explicit varlen build on a
-    pipeline of shape."""
-    return min(group_capacity(fragments_per_tile, shape), MAX_VARLEN_GROUP_ROWS)
-
-
-def varlen_pipeline_shape(traits: FwdTraits) -> PipelineShape:
-    """The pipeline of the build's rows, whose start segment runs inside
-    one kv block."""
-    return pipeline_shape(
-        traits.group_bq // FRAGMENT_ROWS, traits.num_k_compute_tiles
-    )
-
-
-def varlen_mxu_groups(traits: FwdTraits) -> tuple[MxuRowTiles, int]:
-    """(row tiles, group capacity) of the build's rows, for its schedule."""
-    fragments_per_tile = traits.group_bq // FRAGMENT_ROWS
-    shape = varlen_pipeline_shape(traits)
-    return (
-        row_tiles(fragments_per_tile, shape),
-        varlen_group_rows(fragments_per_tile, shape),
-    )
-
-
-def explicit_block_kv(block_kv: int, fragments_per_tile: int) -> int:
-    """block_kv in whole MXU tiles, at least ROW_START_TILES, padded to
-    whole loop bodies of the pipeline it takes
-    (mxu.row_state.pipeline_shape)."""
-    num_tiles = round_up(
-        max(-(-block_kv // MXU_COLUMNS), ROW_START_TILES), LOOP_BODY_TILES
-    )
-    tiles = row_tiles(
-        fragments_per_tile, pipeline_shape(fragments_per_tile, num_tiles)
-    )
-    return round_up(num_tiles, tiles.body_tiles) * MXU_COLUMNS
-
-
-def varlen_mxu_block_sizes(
-    block_sizes: BlockSizes,
-    gqa_fold: int,
-    window: tuple[int | None, int | None],
-) -> BlockSizes:
-    """The blocks of an explicit varlen build whose pipeline head stacks
-    gqa_fold q heads; block_q counts tokens per head and, under a window
-    bounded on both sides, follows the rows a block keeps. block_q_compute
-    is the row finish's step."""
-    block_q = round_up(block_sizes.block_q, FRAGMENT_ROWS)
-    max_kept_rows = pivot_kept_rows(window)
-    if max_kept_rows is not None:
-        # The smallest per-head block whose folded rows fill whole laps.
-        lap_rows = NUM_SLOTS // math.gcd(NUM_SLOTS, gqa_fold) * FRAGMENT_ROWS
-        block_q = max(
-            min(block_q, max_kept_rows // lap_rows * lap_rows), lap_rows
-        )
-    block_q_compute = FRAGMENT_ROWS
-    while (
-        2 * block_q_compute * gqa_fold <= FINISH_STEP_ROWS
-        and block_q % (2 * block_q_compute) == 0
-    ):
-        block_q_compute *= 2
-    fragments_per_tile = gqa_fold * block_q // FRAGMENT_ROWS
-    block_kv = explicit_block_kv(block_sizes.block_kv, fragments_per_tile)
-    shape = pipeline_shape(fragments_per_tile, block_kv // MXU_COLUMNS)
-    return BlockSizes(
-        block_q=block_q,
-        block_kv=block_kv,
-        block_kv_compute=MXU_COLUMNS,
-        block_q_compute=block_q_compute,
-        num_stages=QUEUED_GROUPS * varlen_group_rows(fragments_per_tile, shape),
-        qkv_layout=QKVLayout.HEAD_DIM_MINOR,
-    )
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -292,8 +197,8 @@ def row_tile_bounds(
 
 
 def staged_q_head(
-    traits: FwdTraits, q_slot_ref: jax.Array, head: jax.Array | int
-) -> jax.Array:
+    traits: FwdTraits, q_slot_ref: jax.Ref, head: jax.Array | int
+) -> jax.Ref:
     """Folded head head's (bq, head_dim) rows of a Q staging slot."""
     if traits.group_heads == 1:
         return q_slot_ref
@@ -303,7 +208,7 @@ def staged_q_head(
 def fill_padding_tiles(
     traits: FwdTraits,
     packed_q_end: jax.Array,
-    stage_ref: jax.Array,
+    stage_ref: jax.Ref,
     finish: RowFinish,
     fill_value: float,
 ) -> None:
@@ -347,9 +252,9 @@ class TileMember(NamedTuple):
 
     q_slot: jax.Array | int
     ctx: ScheduleRow
-    row_max: jax.Array
-    row_sum: jax.Array
-    o: jax.Array
+    row_max_vmem_ref: jax.Ref  # [group_bq, L] f32
+    row_sum_vmem_ref: jax.Ref  # [group_bq, L] f32
+    o_vmem_ref: jax.Ref  # [group_bq, Dv] f32
 
 
 def tile_rows(start: jax.Array) -> pl.Slice:
@@ -367,13 +272,13 @@ class VarlenFragmentOps:
     variant: Variant
     schedule: FwdSchedule
     ctx: ScheduleRow
-    q_buf: jax.Array
+    q_vmem_ref: jax.Ref  # [q slots, *G, bq, D] Q staging ring
     q_slot: jax.Array
-    k_buf: jax.Array
-    v_buf: jax.Array
-    row_max: jax.Array
-    row_sum: jax.Array
-    o: jax.Array
+    k_vmem_ref: jax.Ref  # [kv slots, bkv, D] K staging ring
+    v_vmem_ref: jax.Ref  # [kv slots, bkv, Dv] V staging ring
+    row_max_vmem_ref: jax.Ref  # [group_bq, L] f32
+    row_sum_vmem_ref: jax.Ref  # [group_bq, L] f32
+    o_vmem_ref: jax.Ref  # [group_bq, Dv] f32
     tiles: tuple[TileRef, ...]
     unit_end: UnitCheckpoint | None = None
     members: tuple[TileMember, ...] = ()
@@ -384,7 +289,11 @@ class VarlenFragmentOps:
         if self.members:
             return self.members[tile]
         return TileMember(
-            self.q_slot, self.ctx, self.row_max, self.row_sum, self.o
+            self.q_slot,
+            self.ctx,
+            self.row_max_vmem_ref,
+            self.row_sum_vmem_ref,
+            self.o_vmem_ref,
         )
 
     def is_row_start(self, tile: int) -> bool | jax.Array:
@@ -403,20 +312,20 @@ class VarlenFragmentOps:
 
     def v_tile_at(self, handle: tuple[jax.Array, ...]) -> jax.Array:
         slot, start = handle
-        return self.v_buf[slot, tile_rows(start), :]
+        return self.v_vmem_ref[slot, tile_rows(start), :]
 
     def k_tile(self, tile: int) -> jax.Array:
         slot, rows = self._tile_rows(tile)
-        return self.k_buf[slot, rows, :]
+        return self.k_vmem_ref[slot, rows, :]
 
     def v_tile(self, tile: int) -> jax.Array:
         slot, rows = self._tile_rows(tile)
-        return self.v_buf[slot, rows, :]
+        return self.v_vmem_ref[slot, rows, :]
 
     def q_fragment(self, item: WorkItem) -> jax.Array:
         chunk, head = item.fragment
         q_slot = self.member(item.tile).q_slot
-        q_ref = staged_q_head(self.traits, self.q_buf.at[q_slot], head)
+        q_ref = staged_q_head(self.traits, self.q_vmem_ref.at[q_slot], head)
         return q_ref[fragment_rows(chunk), :]
 
     @cached_property
@@ -458,24 +367,30 @@ class VarlenFragmentOps:
         member = self.member(item.tile)
         if not self.is_unit_end(item):
             return fold_fragment_scores(
-                member.row_max,
-                member.row_sum,
+                member.row_max_vmem_ref,
+                member.row_sum_vmem_ref,
                 rows,
                 masked,
                 is_row_start=self.is_row_start(item.tile),
             )
         assert self.is_row_start(item.tile) is False, item
         return fold_unit_end_scores(
-            member.row_max, member.row_sum, rows, masked, self.unit_end
+            member.row_max_vmem_ref,
+            member.row_sum_vmem_ref,
+            rows,
+            masked,
+            self.unit_end,
         )
 
     def accumulate(self, item: WorkItem, weighted_values: jax.Array) -> None:
         accumulate_fragment(
-            self.member(item.tile).o,
+            self.member(item.tile).o_vmem_ref,
             self.rows(item),
             weighted_values,
             is_row_start=self.is_row_start(item.tile),
-            checkpoint_o=self.unit_end.o if self.is_unit_end(item) else None,
+            checkpoint_o_ref=self.unit_end.o_vmem_ref
+            if self.is_unit_end(item)
+            else None,
         )
 
 
@@ -585,10 +500,10 @@ class ReplayRefs:
 
 
 class ReplayedRow(NamedTuple):
-    """A row as a replay recomputes it: its staged Q (slot q_slot of q_buf),
-    row-state index, live tiles, schedule row and kv head."""
+    """A row as a replay recomputes it: its staged Q (slot q_slot of
+    q_vmem_ref), row-state index, live tiles, schedule row and kv head."""
 
-    q_buf: jax.Array
+    q_vmem_ref: jax.Ref  # [q slots, *G, bq, D] Q staging ring
     q_slot: jax.Array | int
     state: jax.Array
     span: RowSpan
@@ -598,10 +513,9 @@ class ReplayedRow(NamedTuple):
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class VarlenMxuLoop:
-    """The explicit loop's static context and its steps. row_max, row_sum
-    and o hold the row states of NUM_ROW_PARITIES parities; checkpoint_sum
-    and checkpoint_o a check unit's entry state. In SMEM, guard is a row's
-    overflow flag and unit_guard a check unit's."""
+    """The explicit loop's static context and its steps. The row-state refs
+    hold the row states of NUM_ROW_PARITIES parities, and the checkpoint
+    refs a check unit's entry state."""
 
     traits: FwdTraits
     variant: Variant
@@ -612,13 +526,13 @@ class VarlenMxuLoop:
     q_refs: QRefs
     kv_refs: KVRefs
     out_refs: OutRefs
-    row_max: jax.Array
-    row_sum: jax.Array
-    o: jax.Array
-    checkpoint_sum: jax.Array
-    checkpoint_o: jax.Array
-    guard: jax.Array
-    unit_guard: jax.Array
+    row_max_vmem_ref: jax.Ref  # [states, group_bq, L] f32
+    row_sum_vmem_ref: jax.Ref  # [states, group_bq, L] f32
+    o_vmem_ref: jax.Ref  # [states, group_bq, Dv] f32
+    checkpoint_sum_vmem_ref: jax.Ref  # [NUM_CHECKPOINTS, group_bq, L] f32
+    checkpoint_o_vmem_ref: jax.Ref  # [NUM_CHECKPOINTS, group_bq, Dv] f32
+    guard_smem_ref: jax.Ref  # [head_fold] i32, a row's overflow flag
+    unit_guard_smem_ref: jax.Ref  # [1] i32, a check unit's overflow flag
     replay: ReplayRefs
 
     @property
@@ -835,13 +749,13 @@ class VarlenMxuLoop:
             variant=self.variant,
             schedule=self.schedule,
             ctx=ctx,
-            q_buf=self.q_refs.buf,
+            q_vmem_ref=self.q_refs.vmem_ref,
             q_slot=q_slot,
-            k_buf=self.kv_refs.k_buf,
-            v_buf=self.kv_refs.v_buf,
-            row_max=row_max,
-            row_sum=row_sum,
-            o=o,
+            k_vmem_ref=self.kv_refs.k_vmem_ref,
+            v_vmem_ref=self.kv_refs.v_vmem_ref,
+            row_max_vmem_ref=row_max,
+            row_sum_vmem_ref=row_sum,
+            o_vmem_ref=o,
             tiles=tiles,
         )
 
@@ -869,7 +783,7 @@ class VarlenMxuLoop:
 
     def k_tile_at(self, slot: jax.Array, tile: jax.Array) -> jax.Array:
         start = pl.multiple_of(tile * MXU_COLUMNS, MXU_COLUMNS)
-        return self.kv_refs.k_buf[slot, pl.ds(start, MXU_COLUMNS), :]
+        return self.kv_refs.k_vmem_ref[slot, pl.ds(start, MXU_COLUMNS), :]
 
     def next_k_tile(
         self,
@@ -953,9 +867,13 @@ class VarlenMxuLoop:
 
     def state_refs(
         self, state: jax.Array | int
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Ref, jax.Ref, jax.Ref]:
         """A row state's anchor, lane partial sums and accumulator."""
-        return self.row_max.at[state], self.row_sum.at[state], self.o.at[state]
+        return (
+            self.row_max_vmem_ref.at[state],
+            self.row_sum_vmem_ref.at[state],
+            self.o_vmem_ref.at[state],
+        )
 
     def slot_member(self, slot: int) -> int:
         """The row state of start segment slot slot of a group of one-tile
@@ -1260,8 +1178,8 @@ class VarlenMxuLoop:
         if not is_short and zeroes_row_start(
             self.traits.group_bq // FRAGMENT_ROWS, self.shape
         ):
-            self.o[self.row_state(parity, 0)] = jnp.zeros(
-                self.o.shape[1:], self.o.dtype
+            self.o_vmem_ref[self.row_state(parity, 0)] = jnp.zeros(
+                self.o_vmem_ref.shape[1:], self.o_vmem_ref.dtype
             )
 
         def _segment(is_half, probs):
@@ -1677,8 +1595,8 @@ class VarlenMxuLoop:
         write checkpoint slot slot and fold their row sums into largest."""
         unit_end = UnitCheckpoint(
             tile=tile,
-            row_sum=self.checkpoint_sum.at[slot],
-            o=self.checkpoint_o.at[slot],
+            row_sum_vmem_ref=self.checkpoint_sum_vmem_ref.at[slot],
+            o_vmem_ref=self.checkpoint_o_vmem_ref.at[slot],
             largest=largest,
         )
         return dataclasses.replace(ops, unit_end=unit_end)
@@ -1690,7 +1608,7 @@ class VarlenMxuLoop:
         carry and the live tile after them."""
         final_unit = self.final_unit(run.span.num_tiles)
         num_units = jnp.where(final_unit > 0, final_unit + 1, 0)
-        self.unit_guard[0] = jnp.int32(0)
+        self.unit_guard_smem_ref[0] = jnp.int32(0)
         tile_carry = lax.fori_loop(
             0,
             num_units,
@@ -1732,7 +1650,7 @@ class VarlenMxuLoop:
             ops_of=partial(unit_end_ops, tile=LOOP_BODY_TILES - 1),
             tail_ops_of=partial(
                 FlaggedTailOps,
-                is_flagged=self.unit_guard[0] > 0,
+                is_flagged=self.unit_guard_smem_ref[0] > 0,
                 is_row_bound=lambda mode: mode is not None,
             ),
         )
@@ -1745,11 +1663,11 @@ class VarlenMxuLoop:
             steps_block=True,
             tail_ops_of=partial(unit_end_ops, tile=0),
         )
-        self.unit_guard[0] = jnp.where(
+        self.unit_guard_smem_ref[0] = jnp.where(
             unit < final_unit, guard_flag(self.traits, largest.value), 0
         )
 
-        @pl.when(self.unit_guard[0] > 0)
+        @pl.when(self.unit_guard_smem_ref[0] > 0)
         def _replay():
             self.replay_tiles(
                 self.replayed_row(run),
@@ -1788,7 +1706,7 @@ class VarlenMxuLoop:
         unit behind tail where the guard flagged it, then a live row's
         writes."""
 
-        @pl.when(self.guard[0] > 0)
+        @pl.when(self.guard_smem_ref[0] > 0)
         def _replay():
             self.replay_row_end(
                 finish, self.pipeline.free_slots(tail, REPLAY_RESULT_SLOTS)
@@ -1827,7 +1745,11 @@ class VarlenMxuLoop:
             self.variant,
             self.operands,
             row_finish_state(
-                self.row_max, self.row_sum, self.o, self.guard, finish.parity
+                self.row_max_vmem_ref,
+                self.row_sum_vmem_ref,
+                self.o_vmem_ref,
+                self.guard_smem_ref,
+                finish.parity,
             ),
             self.out_refs,
             finish,
@@ -1846,7 +1768,7 @@ class VarlenMxuLoop:
         wait_rotated_q_row(traits, replay.q_refs, 0)
         span = RowSpan(lo, *self.row_span(lo, hi, ctx), jnp.int32(0))
         row = ReplayedRow(
-            q_buf=replay.q_refs.buf,
+            q_vmem_ref=replay.q_refs.vmem_ref,
             q_slot=0,
             state=finish.parity,
             span=span,
@@ -1861,7 +1783,7 @@ class VarlenMxuLoop:
         """The running row as a replay between two of its segments
         recomputes it, from its Q in the Q stream."""
         return ReplayedRow(
-            q_buf=self.q_refs.buf,
+            q_vmem_ref=self.q_refs.vmem_ref,
             q_slot=run.q_slot,
             state=run.state,
             span=run.span,
@@ -1964,33 +1886,33 @@ class VarlenMxuLoop:
         keys = pl.ds(
             pl.multiple_of(tile * MXU_COLUMNS, MXU_COLUMNS), MXU_COLUMNS
         )
-        q_ref = staged_q_head(traits, row.q_buf.at[row.q_slot], head)
+        q_ref = staged_q_head(traits, row.q_vmem_ref.at[row.q_slot], head)
         scores = replay_matmul(
             score_slot,
             q_ref[fragment_rows(chunk), :],
-            kv_refs.k_buf[0, keys, :],
+            kv_refs.k_vmem_ref[0, keys, :],
             transpose=True,
         )
         first_row = chunk * FRAGMENT_ROWS
         fold_replayed_fragment(
-            self.row_max.at[row.state, rows],
-            self.row_sum.at[row.state, rows],
-            self.o.at[row.state, rows],
+            self.row_max_vmem_ref.at[row.state, rows],
+            self.row_sum_vmem_ref.at[row.state, rows],
+            self.o_vmem_ref.at[row.state, rows],
             masked_logits(self.variant, scores, bounds, first_row),
             is_row_start,
             value_slot,
-            lambda: kv_refs.v_buf[0, keys, :],
+            lambda: kv_refs.v_vmem_ref[0, keys, :],
         )
 
     def row_checkpoints(self, state: jax.Array) -> RowCheckpoints:
         """The check unit checkpoints of the row at row state state."""
         return RowCheckpoints(
-            checkpoint_sum=self.checkpoint_sum,
-            checkpoint_o=self.checkpoint_o,
-            row_sum=self.row_sum,
-            o=self.o,
+            checkpoint_sum_vmem_ref=self.checkpoint_sum_vmem_ref,
+            checkpoint_o_vmem_ref=self.checkpoint_o_vmem_ref,
+            row_sum_vmem_ref=self.row_sum_vmem_ref,
+            o_vmem_ref=self.o_vmem_ref,
             parity=state,
-            row_anchor=lambda rows: self.row_max[state, rows, :],
+            row_anchor=lambda rows: self.row_max_vmem_ref[state, rows, :],
         )
 
 
@@ -1998,10 +1920,10 @@ def varlen_mxu_fwd_body(
     traits: FwdTraits,
     variant: Variant,
     schedule: FwdSchedule,
-    q_hbm: jax.Array,
-    k_hbm: jax.Array,
-    v_hbm: jax.Array,
-    refs: Sequence[jax.Array],
+    q_hbm_ref: jax.Ref,
+    k_hbm_ref: jax.Ref,
+    v_hbm_ref: jax.Ref,
+    refs: Sequence[jax.Ref],
     *,
     operands: VariantOperands,
 ) -> None:
@@ -2015,7 +1937,14 @@ def varlen_mxu_fwd_body(
     assert not variant.has_kv_scales, variant
     variant.check_operands(operands)
     loop, carry = make_mxu_loop(
-        traits, variant, schedule, q_hbm, k_hbm, v_hbm, refs, operands
+        traits,
+        variant,
+        schedule,
+        q_hbm_ref,
+        k_hbm_ref,
+        v_hbm_ref,
+        refs,
+        operands,
     )
     carry = run_entry_tile(loop, carry)
     carry = lax.fori_loop(
@@ -2113,25 +2042,25 @@ def make_mxu_loop(
     traits: FwdTraits,
     variant: Variant,
     schedule: FwdSchedule,
-    q_hbm: jax.Array,
-    k_hbm: jax.Array,
-    v_hbm: jax.Array,
-    refs: Sequence[jax.Array],
+    q_hbm_ref: jax.Ref,
+    k_hbm_ref: jax.Ref,
+    v_hbm_ref: jax.Ref,
+    refs: Sequence[jax.Ref],
     operands: VariantOperands,
 ) -> tuple[VarlenMxuLoop, VarlenRowCarry]:
     """The explicit loop's context from the kernel's refs and its first
     carry, after the prologue."""
     q_refs, kv_refs, out_refs, state, replay = split_mxu_refs(
-        traits, variant, (q_hbm, k_hbm, v_hbm), refs
+        traits, variant, (q_hbm_ref, k_hbm_ref, v_hbm_ref), refs
     )
     (
-        row_max,
-        row_sum,
-        o_scratch,
-        checkpoint_sum,
-        checkpoint_o,
-        guard_smem,
-        unit_guard,
+        row_max_vmem_ref,
+        row_sum_vmem_ref,
+        o_vmem_ref,
+        checkpoint_sum_vmem_ref,
+        checkpoint_o_vmem_ref,
+        guard_smem_ref,
+        unit_guard_smem_ref,
     ) = state
     shape = varlen_pipeline_shape(traits)
     loop = VarlenMxuLoop(
@@ -2159,21 +2088,23 @@ def make_mxu_loop(
         q_refs=q_refs,
         kv_refs=kv_refs,
         out_refs=out_refs,
-        row_max=row_max,
-        row_sum=row_sum,
-        o=o_scratch,
-        checkpoint_sum=checkpoint_sum,
-        checkpoint_o=checkpoint_o,
-        guard=guard_smem,
-        unit_guard=unit_guard,
+        row_max_vmem_ref=row_max_vmem_ref,
+        row_sum_vmem_ref=row_sum_vmem_ref,
+        o_vmem_ref=o_vmem_ref,
+        checkpoint_sum_vmem_ref=checkpoint_sum_vmem_ref,
+        checkpoint_o_vmem_ref=checkpoint_o_vmem_ref,
+        guard_smem_ref=guard_smem_ref,
+        unit_guard_smem_ref=unit_guard_smem_ref,
         replay=replay,
     )
     if variant.return_lse:
-        lse_stage = out_refs.lse_stage
-        lse_stage[...] = jnp.zeros(lse_stage.shape, jnp.float32)
+        lse_stage_vmem_ref = out_refs.lse_stage_vmem_ref
+        lse_stage_vmem_ref[...] = jnp.zeros(
+            lse_stage_vmem_ref.shape, jnp.float32
+        )
     # The first group finishes the entry tile as its previous group: from a
     # zero anchor and zero sums its masked scores raise no guard flag.
-    for ref in (row_max, row_sum):
+    for ref in (row_max_vmem_ref, row_sum_vmem_ref):
         ref[loop.row_state(ENTRY_PARITY, 0)] = jnp.zeros(
             ref.shape[1:], jnp.float32
         )
@@ -2181,106 +2112,121 @@ def make_mxu_loop(
 
 
 def split_stages(
-    refs: Sequence[jax.Array], traits: FwdTraits
-) -> tuple[tuple, list[jax.Array]]:
+    refs: Sequence[jax.Ref], traits: FwdTraits
+) -> tuple[tuple, list[jax.Ref]]:
     """(The Q, K and V stages that lead refs with their Q and K coefficient
     stages, None without rotary or rotary_k; the refs after them)."""
-    q_buf, k_buf, v_buf, *rest = refs
-    rotary_q_buf = rest.pop(0) if traits.rotary_dim else None
-    rotary_k_buf = (
+    q_vmem_ref, k_vmem_ref, v_vmem_ref, *rest = refs
+    rotary_q_vmem_ref = rest.pop(0) if traits.rotary_dim else None
+    rotary_k_vmem_ref = (
         rest.pop(0) if traits.rotary_dim and traits.rotary_k else None
     )
-    return (q_buf, k_buf, v_buf, rotary_q_buf, rotary_k_buf), rest
+    return (
+        q_vmem_ref,
+        k_vmem_ref,
+        v_vmem_ref,
+        rotary_q_vmem_ref,
+        rotary_k_vmem_ref,
+    ), rest
 
 
 def split_mxu_refs(
     traits: FwdTraits,
     variant: Variant,
-    hbm_refs: tuple[jax.Array, jax.Array, jax.Array],
-    refs: Sequence[jax.Array],
+    hbm_refs: tuple[jax.Ref, jax.Ref, jax.Ref],
+    refs: Sequence[jax.Ref],
 ) -> tuple[QRefs, KVRefs, OutRefs, tuple, ReplayRefs]:
     """The explicit loop's refs from the kernel's Q, K and V operands and its
     other refs (operands, then varlen_mxu_scratch_shapes's order); the row
     state refs come in VarlenMxuLoop's field order."""
-    q_hbm, k_hbm, v_hbm = hbm_refs
+    q_hbm_ref, k_hbm_ref, v_hbm_ref = hbm_refs
     rest = list(refs)
-    rotary_q_hbm = rest.pop(0) if traits.rotary_dim else None
-    rotary_k_hbm = (
+    rotary_q_hbm_ref = rest.pop(0) if traits.rotary_dim else None
+    rotary_k_hbm_ref = (
         rest.pop(0) if traits.rotary_dim and traits.rotary_k else None
     )
-    o_hbm = rest.pop(0)
-    lse_hbm = rest.pop(0) if variant.return_lse else None
-    (q_buf, k_buf, v_buf, rotary_q_buf, rotary_k_buf), rest = split_stages(
-        rest, traits
-    )
+    o_hbm_ref = rest.pop(0)
+    lse_hbm_ref = rest.pop(0) if variant.return_lse else None
     (
-        o_stage,
-        row_max,
-        row_sum,
-        o_scratch,
-        checkpoint_sum,
-        checkpoint_o,
+        q_vmem_ref,
+        k_vmem_ref,
+        v_vmem_ref,
+        rotary_q_vmem_ref,
+        rotary_k_vmem_ref,
+    ), rest = split_stages(rest, traits)
+    (
+        o_stage_vmem_ref,
+        row_max_vmem_ref,
+        row_sum_vmem_ref,
+        o_vmem_ref,
+        checkpoint_sum_vmem_ref,
+        checkpoint_o_vmem_ref,
         *rest,
     ) = rest
     replay_stages, rest = split_stages(rest, traits)
-    guard_smem, unit_guard, sems, replay_sems, *rest = rest
-    lse_stage = rest.pop(0) if variant.return_lse else None
+    guard_smem_ref, unit_guard_smem_ref, dma_sems, replay_dma_sems, *rest = rest
+    lse_stage_vmem_ref = rest.pop(0) if variant.return_lse else None
     assert not rest, rest
     q_refs = QRefs(
-        hbm=q_hbm,
-        buf=q_buf,
-        rotary_hbm=rotary_q_hbm,
-        rotary_buf=rotary_q_buf,
-        sems=sems,
+        hbm_ref=q_hbm_ref,
+        vmem_ref=q_vmem_ref,
+        rotary_hbm_ref=rotary_q_hbm_ref,
+        rotary_vmem_ref=rotary_q_vmem_ref,
+        dma_sems=dma_sems,
     )
     kv_refs = KVRefs(
-        k_hbm=k_hbm,
-        v_hbm=v_hbm,
-        k_buf=k_buf,
-        v_buf=v_buf,
-        rotary_hbm=rotary_k_hbm,
-        rotary_buf=rotary_k_buf,
-        sems=sems,
+        k_hbm_ref=k_hbm_ref,
+        v_hbm_ref=v_hbm_ref,
+        k_vmem_ref=k_vmem_ref,
+        v_vmem_ref=v_vmem_ref,
+        rotary_hbm_ref=rotary_k_hbm_ref,
+        rotary_vmem_ref=rotary_k_vmem_ref,
+        dma_sems=dma_sems,
     )
     out_refs = OutRefs(
-        o_hbm=o_hbm,
-        o_stage=o_stage,
-        lse_hbm=lse_hbm,
-        lse_stage=lse_stage,
-        sems=sems,
+        o_hbm_ref=o_hbm_ref,
+        o_stage_vmem_ref=o_stage_vmem_ref,
+        lse_hbm_ref=lse_hbm_ref,
+        lse_stage_vmem_ref=lse_stage_vmem_ref,
+        dma_sems=dma_sems,
     )
     state = (
-        row_max,
-        row_sum,
-        o_scratch,
-        checkpoint_sum,
-        checkpoint_o,
-        guard_smem,
-        unit_guard,
+        row_max_vmem_ref,
+        row_sum_vmem_ref,
+        o_vmem_ref,
+        checkpoint_sum_vmem_ref,
+        checkpoint_o_vmem_ref,
+        guard_smem_ref,
+        unit_guard_smem_ref,
     )
-    replay = replay_refs(q_refs, kv_refs, replay_stages, replay_sems)
+    replay = replay_refs(q_refs, kv_refs, replay_stages, replay_dma_sems)
     return q_refs, kv_refs, out_refs, state, replay
 
 
 def replay_refs(
     q_refs: QRefs,
     kv_refs: KVRefs,
-    stages: tuple[jax.Array | None, ...],
-    sems: jax.Array,
+    stages: tuple[jax.Ref | None, ...],
+    dma_sems: jax.Ref,
 ) -> ReplayRefs:
     """The replay's refs: the operands of q_refs and kv_refs with the
     replay's own stages (split_stages's) and semaphores."""
-    q_buf, k_buf, v_buf, rotary_q_buf, rotary_k_buf = stages
+    q_vmem_ref, k_vmem_ref, v_vmem_ref, rotary_q_vmem_ref, rotary_k_vmem_ref = (
+        stages
+    )
     return ReplayRefs(
         q_refs=dataclasses.replace(
-            q_refs, buf=q_buf, rotary_buf=rotary_q_buf, sems=sems
+            q_refs,
+            vmem_ref=q_vmem_ref,
+            rotary_vmem_ref=rotary_q_vmem_ref,
+            dma_sems=dma_sems,
         ),
         kv_refs=dataclasses.replace(
             kv_refs,
-            k_buf=k_buf,
-            v_buf=v_buf,
-            rotary_buf=rotary_k_buf,
-            sems=sems,
+            k_vmem_ref=k_vmem_ref,
+            v_vmem_ref=v_vmem_ref,
+            rotary_vmem_ref=rotary_k_vmem_ref,
+            dma_sems=dma_sems,
         ),
     )
 
@@ -2454,7 +2400,7 @@ def run_padded_to_blocks(
     run_varlen_kernel, its other arguments bound) with the q heads stacked
     and the operands padded to whole blocks; slice the outputs back."""
     folded_traits = fold_q_heads(traits)
-    q_seq_len = q.shape[1]
+    _, q_seq_len, *_ = q.shape
     padded_q, padded_k, padded_v, padded_rotary, padded_sched = pad_to_blocks(
         q, k, v, rotary, folded_traits
     )

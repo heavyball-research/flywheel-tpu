@@ -12,20 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dense forward rows on the explicit MXU pipeline.
+"""Dense forward rows on the explicit MXU pipeline."""
 
-A dense build with traits.uses_mxu_pipeline runs its rows through DenseMxuLoop:
-a row is one pipeline over its kv blocks, from its first tile to its drain, and
-keeps its row state at MXU_ROW_PARITY.
+# A dense build with traits.uses_mxu_pipeline runs its rows through
+# DenseMxuLoop: a row is one pipeline over its kv blocks, from its first tile to
+# its drain, and keeps its row state at MXU_ROW_PARITY.
+#
+# A row's blocks are the left edge (a left window bound hides keys), the
+# interior (every row sees every key) and the right edge. A build with a static
+# mask geometry lists each edge block's live items at compile time
+# (static_row_plan); any other runs them as masked loop bodies.
+#
+# The overflow guard checks a row by check units of one kv block: a flagged unit
+# replays from its checkpoint, a row's final unit after the drain.
 
-A row's blocks are the left edge (a left window bound hides keys), the interior
-(every row sees every key) and the right edge. A build with a static mask
-geometry lists each edge block's live items at compile time (static_row_plan);
-any other runs them as masked loop bodies.
-
-The overflow guard checks a row by check units of one kv block: a flagged unit
-replays from its checkpoint, a row's final unit after the drain.
-"""
+# Dimensions.
+#   Dv       head_dim_v
+#   bq       q rows of a block (traits.bq)
+#   *G       a head-group axis, present when group_heads > 1
+#   L        lanes of a row-state row (NUM_LANES); every lane holds the row's
+#            value
 
 import dataclasses
 import functools
@@ -45,7 +51,6 @@ from flywheel_tpu.softmax_attention.block_stream import (
     RowVisits,
     select_desc,
 )
-from flywheel_tpu.softmax_attention.config import BlockSizes
 from flywheel_tpu.softmax_attention.fwd_blocks import (
     NUM_KV_STAGES,
     KVRefs,
@@ -63,6 +68,17 @@ from flywheel_tpu.softmax_attention.fwd_blocks import (
     wait_rotated_q_row,
     wait_row_out_slot,
 )
+from flywheel_tpu.softmax_attention.mxu.config import (
+    FINAL_UNIT_SPAN,
+    LOOP_BODY_TILES,
+    MIN_BLOCK_BODIES,
+    REPLAY_RESULT_SLOTS,
+    SECOND_BODY,
+    dense_body_tiles,
+    dense_has_checked_units,
+    masks_single_block_rows,
+    zeroes_row_start,
+)
 from flywheel_tpu.softmax_attention.mxu.pipeline import (
     FRAGMENT_ROWS,
     MxuPipeline,
@@ -73,10 +89,7 @@ from flywheel_tpu.softmax_attention.mxu.pipeline import (
     tile_starts,
 )
 from flywheel_tpu.softmax_attention.mxu.row_state import (
-    FINAL_UNIT_SPAN,
-    LOOP_BODY_TILES,
     NUM_CHECKPOINTS,
-    REPLAY_RESULT_SLOTS,
     UNBOUNDED_ROW,
     FlaggedTailOps,
     ItemClass,
@@ -94,12 +107,9 @@ from flywheel_tpu.softmax_attention.mxu.row_state import (
     guard_flag,
     item_class,
     masked_logits,
-    mxu_pipeline_applies,
     replay_matmul,
-    row_tiles,
     scaled_logits,
     tile_bounds,
-    zeroes_row_start,
 )
 from flywheel_tpu.softmax_attention.schedule import FwdSchedule
 from flywheel_tpu.softmax_attention.traits import FwdTraits
@@ -107,98 +117,11 @@ from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
 
 # The row-state parity a row holds from its first tile to its finish.
 MXU_ROW_PARITY = 0
-# The body of a checked block that finishes its first body's items.
-SECOND_BODY = 1
-# The fewest loop bodies of a kv block: a row's first body precedes the body
-# that ends it.
-MIN_BLOCK_BODIES = SECOND_BODY + 1
 # A segment before a block step ends on a tile of at least this many items: its
 # V push then runs before the step's DMA may overwrite the block it reads.
 MIN_LAST_TILE_ITEMS = (
     PipelineDelays().pv_issue - PipelineDelays().v_push_lead + 1
 )
-
-
-def dense_uses_mxu_pipeline(
-    *,
-    variant: Variant,
-    block_sizes: BlockSizes,
-    head_dim: int,
-    head_dim_v: int,
-    transposed_pv: bool,
-) -> bool:
-    """Whether a dense build runs on the explicit MXU pipeline. The loop scales
-    its scores by the static Q scale, so it takes no kv descales."""
-    return not variant.has_kv_scales and mxu_pipeline_applies(
-        block_sizes=block_sizes,
-        head_dim=head_dim,
-        head_dim_v=head_dim_v,
-        transposed_pv=transposed_pv,
-    )
-
-
-def dense_body_tiles(num_fragments: int) -> int:
-    """The kv tiles of a loop body of rows of num_fragments fragments: whole
-    slot ring laps of items (mxu.row_state.row_tiles)."""
-    return row_tiles(num_fragments).body_tiles
-
-
-def has_static_causal_blocks(variant: Variant, block_sizes: BlockSizes) -> bool:
-    """Whether a build's mask is a static causal one of whole square blocks,
-    which the static plan lists."""
-    return (
-        variant.window == (None, 0)
-        and not variant.runtime_causal_offset
-        and block_sizes.block_q == block_sizes.block_kv
-        and variant.causal_offset % block_sizes.block_kv == 0
-    )
-
-
-def holds_masked_bodies(block_sizes: BlockSizes) -> bool:
-    """Whether blocks of block_sizes run masked loop bodies or edge segments:
-    kv blocks of whole loop bodies, at least MIN_BLOCK_BODIES."""
-    block_q, block_kv = block_sizes.block_q, block_sizes.block_kv
-    body_keys = dense_body_tiles(block_q // FRAGMENT_ROWS) * MXU_COLUMNS
-    return (
-        block_kv % body_keys == 0 and block_kv >= MIN_BLOCK_BODIES * body_keys
-    )
-
-
-def masks_single_block_rows(
-    variant: Variant, block_sizes: BlockSizes, num_kv_blocks: int
-) -> bool:
-    """Whether every row of a build runs the kv axis's one block as one segment
-    that masks its items: under a mask without a static causal plan."""
-    return (
-        num_kv_blocks == 1
-        and variant.window != (None, None)
-        and not has_static_causal_blocks(variant, block_sizes)
-    )
-
-
-def dense_mxu_runs_blocks(
-    variant: Variant, block_sizes: BlockSizes, num_kv_blocks: int
-) -> bool:
-    """Whether the explicit dense loop runs a build of block_sizes over
-    num_kv_blocks kv blocks: any without a mask or under a static causal one of
-    whole square blocks; under another mask, blocks that hold masked loop
-    bodies, or a kv axis of one block."""
-    if variant.window == (None, None) or has_static_causal_blocks(
-        variant, block_sizes
-    ):
-        return True
-    return holds_masked_bodies(block_sizes) or num_kv_blocks == 1
-
-
-def dense_has_checked_units(num_kv_blocks: int, num_fragments: int) -> bool:
-    """Whether rows of up to num_kv_blocks kv blocks and num_fragments fragments
-    have a check unit before their final unit: none does unless loop bodies are
-    LOOP_BODY_TILES tiles."""
-    return (
-        num_kv_blocks > FINAL_UNIT_SPAN
-        and not zeroes_row_start(num_fragments)
-        and dense_body_tiles(num_fragments) == LOOP_BODY_TILES
-    )
 
 
 class FragmentMode(NamedTuple):
@@ -556,7 +479,7 @@ def pad_block(
                 return
             if fragment in started and (tile, fragment) not in items:
                 items[(tile, fragment)] = True
-    raise ValueError(
+    raise NotImplementedError(
         f"an edge block of {len(items)} items has too few started fragments"
         " to fill a segment."
     )
@@ -751,29 +674,28 @@ def static_row_plan(
 
 
 class CheckRefs(NamedTuple):
-    """A build's check unit scratch: the (NUM_CHECKPOINTS, bq, ...) entry row
-    sums and accumulators, and the SMEM (1,) flag of the unit a first body
-    checks."""
+    """A build's check unit scratch: the entry row sums and accumulators of
+    NUM_CHECKPOINTS units, and the flag of the unit a first body checks."""
 
-    checkpoint_sum: jax.Array
-    checkpoint_o: jax.Array
-    unit_guard: jax.Array
+    checkpoint_sum_vmem_ref: jax.Ref  # [NUM_CHECKPOINTS, bq, L] f32
+    checkpoint_o_vmem_ref: jax.Ref  # [NUM_CHECKPOINTS, bq, Dv] f32
+    unit_guard_smem_ref: jax.Ref  # [1] i32
 
 
 @dataclasses.dataclass(eq=False)
 class RowEnd:
     """What a row's last items finish into: the output stage slot and the head's
     sink logit (None without sinks). largest_sum collects the finished row sums;
-    the drain stores their maximum into largest_sum_ref for the guard."""
+    the drain stores their maximum into largest_sum_vmem_ref for the guard."""
 
     out_slot: jax.Array
     sink: jax.Array | None
-    largest_sum_ref: jax.Array
+    largest_sum_vmem_ref: jax.Ref  # [NUM_SUBLANES, L] f32
     largest_sum: LargestSums = dataclasses.field(default_factory=LargestSums)
 
     def store_largest_sum(self) -> None:
         """Store the largest row sum, after the row's drain."""
-        self.largest_sum_ref[...] = self.largest_sum.value
+        self.largest_sum_vmem_ref[...] = self.largest_sum.value
         self.largest_sum.value = None
 
 
@@ -795,8 +717,9 @@ class DenseFragmentOps:
     and V tiles of the kv block at kv_slot (first key block_key) counted from
     first_tile, and the row state at MXU_ROW_PARITY. A masked item takes
     geometry's mask, its rows counted from q_first. A row-end item writes its
-    normalized output rows into o_stage at row_end's slot. unit_end is a check
-    unit's last tile; largest collects the row sums of tile key 0."""
+    normalized output rows into o_stage_vmem_ref at row_end's slot. unit_end
+    is a check unit's last tile; largest collects the row sums of tile key
+    0."""
 
     traits: FwdTraits
     variant: Variant
@@ -804,7 +727,7 @@ class DenseFragmentOps:
     q_refs: QRefs
     kv_refs: KVRefs
     state: RowStateRefs
-    o_stage: jax.Array
+    o_stage_vmem_ref: jax.Ref  # [num_stages, *G, bq, Dv] out staging ring
     q_slot: jax.Array
     geometry: MaskGeometry
     q_first: jax.Array
@@ -835,14 +758,14 @@ class DenseFragmentOps:
         """These ops with every item masked."""
         return dataclasses.replace(self, masks_all=True)
 
-    def _tile(self, buf: jax.Array, tile: int) -> jax.Array:
+    def _tile(self, kv_vmem_ref: jax.Ref, tile: int) -> jax.Array:
         assert self.kv_slot is not None, "a tail's ops push no kv tile."
         tile_start = (self.first_tile + tile) * MXU_COLUMNS
         if isinstance(tile_start, int):
             keys = pl.ds(tile_start, MXU_COLUMNS)
         else:
             keys = pl.ds(pl.multiple_of(tile_start, MXU_COLUMNS), MXU_COLUMNS)
-        return buf[self.kv_slot, keys, :]
+        return kv_vmem_ref[self.kv_slot, keys, :]
 
     # A V handle: the block's staging slot and the tile's first key in it.
     v_handle_words = 2
@@ -857,24 +780,26 @@ class DenseFragmentOps:
     def v_tile_at(self, handle: tuple[jax.Array, ...]) -> jax.Array:
         slot, start = handle
         keys = pl.ds(pl.multiple_of(start, MXU_COLUMNS), MXU_COLUMNS)
-        return self.kv_refs.v_buf[slot, keys, :]
+        return self.kv_refs.v_vmem_ref[slot, keys, :]
 
     def k_tile(self, tile: int) -> jax.Array:
-        return self._tile(self.kv_refs.k_buf, tile)
+        return self._tile(self.kv_refs.k_vmem_ref, tile)
 
     def v_tile(self, tile: int) -> jax.Array:
-        return self._tile(self.kv_refs.v_buf, tile)
+        return self._tile(self.kv_refs.v_vmem_ref, tile)
 
     def q_fragment(self, item: WorkItem) -> jax.Array:
-        return self.q_refs.buf[self.q_slot, fragment_rows(item.fragment), :]
+        return self.q_refs.vmem_ref[
+            self.q_slot, fragment_rows(item.fragment), :
+        ]
 
     @property
-    def row_max(self) -> jax.Array:
-        return self.state.row_max
+    def row_max_vmem_ref(self) -> jax.Ref:
+        return self.state.row_max_vmem_ref
 
     @property
-    def row_sum(self) -> jax.Array:
-        return self.state.row_sum.at[MXU_ROW_PARITY]
+    def row_sum_vmem_ref(self) -> jax.Ref:
+        return self.state.row_sum_vmem_ref.at[MXU_ROW_PARITY]
 
     def rows(self, item: WorkItem) -> pl.Slice:
         """The row-state rows of item's fragment."""
@@ -926,14 +851,16 @@ class DenseFragmentOps:
         is_unit_end = self.is_unit_end(item)
         largest = self.largest if item.tile == 0 and not is_unit_end else None
         probs = fold_fragment_scores(
-            self.row_max,
-            self.row_sum,
+            self.row_max_vmem_ref,
+            self.row_sum_vmem_ref,
             self.rows(item),
             self.masked_scores(item, scores),
             is_row_start=item.mode.is_row_start,
             takes_anchor=self.takes_anchor(item),
             largest=largest,
-            checkpoint_sum=self.unit_end.row_sum if is_unit_end else None,
+            checkpoint_sum_ref=self.unit_end.row_sum_vmem_ref
+            if is_unit_end
+            else None,
         )
         if item.mode.is_row_end and not is_unit_end:
             self.finish_row_sums(item)
@@ -942,7 +869,7 @@ class DenseFragmentOps:
     def finish_row_sums(self, item: WorkItem) -> None:
         """Reduce a row-end item's lane partial sums to row sums and fold them
         into row_end's maximum."""
-        rows, row_sum_ref = self.rows(item), self.row_sum
+        rows, row_sum_ref = self.rows(item), self.row_sum_vmem_ref
         row_sum = across_lanes(row_sum_ref[rows, :].sum(axis=-1))
         row_sum_ref[rows, :] = row_sum
         self.row_end.largest_sum.fold(row_sum)
@@ -951,11 +878,13 @@ class DenseFragmentOps:
         is_unit_end = self.is_unit_end(item)
         if is_unit_end or not item.mode.is_row_end:
             accumulate_fragment(
-                self.state.o.at[MXU_ROW_PARITY],
+                self.state.o_vmem_ref.at[MXU_ROW_PARITY],
                 self.rows(item),
                 weighted_values,
                 is_row_start=item.mode.is_row_start,
-                checkpoint_o=self.unit_end.o if is_unit_end else None,
+                checkpoint_o_ref=self.unit_end.o_vmem_ref
+                if is_unit_end
+                else None,
             )
             return
         # A row-end item's output rows are final: they go to the stage
@@ -963,20 +892,20 @@ class DenseFragmentOps:
         rows = fragment_rows(item.fragment)
         out = weighted_values
         if not item.mode.is_row_start:
-            out += self.state.o[MXU_ROW_PARITY, rows, :]
-        row_sum = self.state.row_sum[MXU_ROW_PARITY, rows, :]
+            out += self.state.o_vmem_ref[MXU_ROW_PARITY, rows, :]
+        row_sum = self.state.row_sum_vmem_ref[MXU_ROW_PARITY, rows, :]
         if self.row_end.sink is not None:
             _, _, out_scale = self.variant.fold_sink(
-                self.state.row_max[rows, :], row_sum, self.row_end.sink
+                self.state.row_max_vmem_ref[rows, :], row_sum, self.row_end.sink
             )
             row_sum = 1.0 / out_scale
         scale = jnp.tile(
             self.variant.output_scale(row_sum, self.operands),
             (1, self.traits.head_dim_v_repeats),
         )
-        self.o_stage[self.row_end.out_slot, rows, :] = (out * scale).astype(
-            self.o_stage.dtype
-        )
+        self.o_stage_vmem_ref[self.row_end.out_slot, rows, :] = (
+            out * scale
+        ).astype(self.o_stage_vmem_ref.dtype)
 
 
 class DenseRow(NamedTuple):
@@ -1141,10 +1070,11 @@ def dense_row_layout(
 @dataclasses.dataclass(frozen=True, eq=False)
 class DenseMxuLoop:
     """The rows of a dense build on the explicit MXU pipeline, over
-    dense_fwd_body's refs. row_end_sum holds the largest finished row sum of a
-    drained row; check_refs the check units' scratch, None in a build without
-    checked units. num_valid_keys is the keys of a kv axis padded to whole
-    blocks where the mask shows a padded key to a row, else None."""
+    dense_fwd_body's refs. row_end_sum_vmem_ref holds the largest finished
+    row sum of a drained row; check_refs the check units' scratch, None in a
+    build without checked units. num_valid_keys is the keys of a kv axis
+    padded to whole blocks where the mask shows a padded key to a row, else
+    None."""
 
     traits: FwdTraits
     variant: Variant
@@ -1157,7 +1087,7 @@ class DenseMxuLoop:
     kv_refs: KVRefs
     out_refs: OutRefs
     state: RowStateRefs
-    row_end_sum: jax.Array
+    row_end_sum_vmem_ref: jax.Ref  # [NUM_SUBLANES, L] f32
     check_refs: CheckRefs | None
     num_valid_keys: int | None = None
 
@@ -1712,7 +1642,7 @@ class DenseMxuLoop:
         tail = assumed.with_ops(
             FlaggedTailOps(
                 first_body_ops,
-                self.check_refs.unit_guard[0] > 0,
+                self.check_refs.unit_guard_smem_ref[0] > 0,
                 is_row_bound=is_row_bound,
             )
         )
@@ -1726,8 +1656,8 @@ class DenseMxuLoop:
         index = lax.rem(unit, NUM_CHECKPOINTS)
         unit_end = UnitCheckpoint(
             tile=tile,
-            row_sum=self.check_refs.checkpoint_sum.at[index],
-            o=self.check_refs.checkpoint_o.at[index],
+            row_sum_vmem_ref=self.check_refs.checkpoint_sum_vmem_ref.at[index],
+            o_vmem_ref=self.check_refs.checkpoint_o_vmem_ref.at[index],
         )
         return dataclasses.replace(ops, unit_end=unit_end)
 
@@ -1869,7 +1799,7 @@ class DenseMxuLoop:
         self.check_unit(row, visit, blocks, largest, state)
         tail_ops = FlaggedTailOps(
             state.tail.ops,
-            self.check_refs.unit_guard[0] > 0,
+            self.check_refs.unit_guard_smem_ref[0] > 0,
             is_row_bound=is_row_bound,
         )
         return state._replace(tail=state.tail.with_ops(tail_ops))
@@ -1886,13 +1816,13 @@ class DenseMxuLoop:
         guard and it is not in the row's final unit, and replay it at once;
         state is what visit visit's first body left."""
         check_refs = self.check_refs
-        check_refs.unit_guard[0] = jnp.where(
+        check_refs.unit_guard_smem_ref[0] = jnp.where(
             visit - 1 < self.final_unit(row),
             guard_flag(self.traits, largest.value),
             0,
         )
 
-        @pl.when(check_refs.unit_guard[0] > 0)
+        @pl.when(check_refs.unit_guard_smem_ref[0] > 0)
         def _replay():
             self.replay_unit(
                 row.ops,
@@ -1938,7 +1868,7 @@ class DenseMxuLoop:
             self.check_unit(row, visit, (prev, staged), largest, start_state)
         elif self.has_checked_units:
             # A row-start segment at the row's first visit checks nothing.
-            self.check_refs.unit_guard[0] = jnp.int32(0)
+            self.check_refs.unit_guard_smem_ref[0] = jnp.int32(0)
         return LoopEntry(start_state, visit, 1), staged
 
     def run_row_end(
@@ -2192,9 +2122,9 @@ class DenseMxuLoop:
         )
         rows = fragment_rows(fragment)
         fold_replayed_fragment(
-            state.row_max.at[rows],
-            state.row_sum.at[MXU_ROW_PARITY, rows],
-            state.o.at[MXU_ROW_PARITY, rows],
+            state.row_max_vmem_ref.at[rows],
+            state.row_sum_vmem_ref.at[MXU_ROW_PARITY, rows],
+            state.o_vmem_ref.at[MXU_ROW_PARITY, rows],
             masked_logits(self.variant, scores, bounds, first_row),
             is_row_start,
             value_slot,
@@ -2210,12 +2140,12 @@ class DenseMxuLoop:
     def row_checkpoints(self) -> RowCheckpoints:
         """The checkpoints of a row's check units."""
         return RowCheckpoints(
-            checkpoint_sum=self.check_refs.checkpoint_sum,
-            checkpoint_o=self.check_refs.checkpoint_o,
-            row_sum=self.state.row_sum,
-            o=self.state.o,
+            checkpoint_sum_vmem_ref=self.check_refs.checkpoint_sum_vmem_ref,
+            checkpoint_o_vmem_ref=self.check_refs.checkpoint_o_vmem_ref,
+            row_sum_vmem_ref=self.state.row_sum_vmem_ref,
+            o_vmem_ref=self.state.o_vmem_ref,
             parity=MXU_ROW_PARITY,
-            row_anchor=lambda rows: self.state.row_max[rows, :],
+            row_anchor=lambda rows: self.state.row_max_vmem_ref[rows, :],
         )
 
     def replay_row_end(
@@ -2227,7 +2157,7 @@ class DenseMxuLoop:
         final_visit = self.final_unit(row)
         visits = row.visits
         # A drained pipeline holds no result.
-        result_slots = self.pipeline.qk_slots[:REPLAY_RESULT_SLOTS]
+        result_slots = self.pipeline.qk_slot_refs[:REPLAY_RESULT_SLOTS]
         if self.has_checked_units:
 
             @pl.when(final_visit > 0)
@@ -2262,7 +2192,10 @@ class DenseMxuLoop:
         """Normalize a replayed row's output into its stage slot, which the row
         already waited for."""
         traits, variant, state = self.traits, self.variant, self.state
-        bq_compute, o_stage = traits.bq_compute, self.out_refs.o_stage
+        bq_compute, o_stage_vmem_ref = (
+            traits.bq_compute,
+            self.out_refs.o_stage_vmem_ref,
+        )
 
         def _normalize_tile(q_tile, carry):
             rows = pl.ds(
@@ -2270,13 +2203,14 @@ class DenseMxuLoop:
             )
             scale = jnp.tile(
                 variant.output_scale(
-                    state.row_sum[MXU_ROW_PARITY, rows, :], self.operands
+                    state.row_sum_vmem_ref[MXU_ROW_PARITY, rows, :],
+                    self.operands,
                 ),
                 (1, traits.head_dim_v_repeats),
             )
-            o_stage[out_slot, rows, :] = (
-                state.o[MXU_ROW_PARITY, rows, :] * scale
-            ).astype(o_stage.dtype)
+            o_stage_vmem_ref[out_slot, rows, :] = (
+                state.o_vmem_ref[MXU_ROW_PARITY, rows, :] * scale
+            ).astype(o_stage_vmem_ref.dtype)
             return carry
 
         lax.fori_loop(0, traits.num_q_compute_tiles, _normalize_tile, None)
@@ -2327,7 +2261,7 @@ class DenseMxuLoop:
         wait_row_out_slot(traits, self.out_refs, finish, out_slot)
         sink = self.row_sink(base_head)
         if zeroes_row_start(self.num_fragments):
-            o_ref = self.state.o.at[MXU_ROW_PARITY]
+            o_ref = self.state.o_vmem_ref.at[MXU_ROW_PARITY]
             o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
         row = self.dense_row(si, base_head, q_slot, kv_carry, out_slot, sink)
         if self.is_single_block_row:
@@ -2363,7 +2297,7 @@ class DenseMxuLoop:
             interior_start=interior_start,
             interior_end=interior_end,
             num_masked=num_masked,
-            row_end=RowEnd(out_slot, sink, self.row_end_sum),
+            row_end=RowEnd(out_slot, sink, self.row_end_sum_vmem_ref),
             start_state=self.pipeline.idle_state(),
         )
 
@@ -2373,7 +2307,7 @@ class DenseMxuLoop:
             return None
         return head_sinks(
             self.traits,
-            self.operands.sinks_ref,
+            self.operands.sinks_smem_ref,
             self.schedule.heads_outer_batch,
             base_head,
         )[0]
@@ -2389,7 +2323,7 @@ class DenseMxuLoop:
             self.q_refs,
             self.kv_refs,
             self.state,
-            self.out_refs.o_stage,
+            self.out_refs.o_stage_vmem_ref,
             q_slot,
             self.geometry,
             q_first,
@@ -2407,7 +2341,7 @@ class DenseMxuLoop:
         flag the guard, and its output copy. last_slot holds its last block."""
         traits, variant = self.traits, self.variant
         out_slot = row_out_slot(traits, finish)
-        row_guard = guard_flag(traits, self.row_end_sum[...])
+        row_guard = guard_flag(traits, self.row_end_sum_vmem_ref[...])
         if variant.return_lse:
             finish_row_lse(
                 traits,
@@ -2452,8 +2386,8 @@ def make_dense_mxu_loop(
     num_valid_keys: int | None = None,
 ) -> tuple[DenseMxuLoop, DenseBlockStream]:
     """The explicit loop of a dense build and its kv block stream. loop_refs is
-    (q_refs, out_refs, state, row_end_sum, check_refs)."""
-    q_refs, out_refs, state, row_end_sum, check_refs = loop_refs
+    (q_refs, out_refs, state, row_end_sum_vmem_ref, check_refs)."""
+    q_refs, out_refs, state, row_end_sum_vmem_ref, check_refs = loop_refs
     pipeline = MxuPipeline.allocate(
         head_dim_v=traits.head_dim_v,
         has_mode_free_accumulate=zeroes_row_start(traits.bq // FRAGMENT_ROWS),
@@ -2484,7 +2418,7 @@ def make_dense_mxu_loop(
         kv_refs=kv_refs,
         out_refs=out_refs,
         state=state,
-        row_end_sum=row_end_sum,
+        row_end_sum_vmem_ref=row_end_sum_vmem_ref,
         check_refs=check_refs,
         num_valid_keys=num_valid_keys,
     )

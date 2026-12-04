@@ -94,13 +94,14 @@ class VariantOperands(NamedTuple):
     causal_offset: runtime_causal_offset's int32 scalar, read from SMEM.
     q_scale / v_scale: has_kv_scales' f32 scalars, the Q scale times K's
       descale (Variant.descaled_q_scale) and V's descale.
-    sinks_ref: has_sinks' SMEM (nheads,) float32 sink logits in log2 units.
+    sinks_smem_ref: has_sinks' SMEM (nheads,) float32 sink logits in log2
+      units.
     """
 
     causal_offset: jax.Array | None = None
     q_scale: jax.Array | None = None
     v_scale: jax.Array | None = None
-    sinks_ref: jax.Array | None = None
+    sinks_smem_ref: jax.Ref | None = None
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -256,7 +257,7 @@ class Variant:
         ) == self.runtime_causal_offset, operands
         assert (operands.q_scale is not None) == self.has_kv_scales, operands
         assert (operands.v_scale is not None) == self.has_kv_scales, operands
-        assert (operands.sinks_ref is not None) == self.has_sinks, operands
+        assert (operands.sinks_smem_ref is not None) == self.has_sinks, operands
 
     def descaled_q_scale(self, k_descale: jax.Array) -> jax.Array:
         """The q_scale operand of a has_kv_scales build: K's descale joins the
@@ -323,8 +324,8 @@ class Variant:
             )
 
     def sink_logits(self, sinks: jax.Array) -> jax.Array:
-        """The sink logits as sinks_ref holds them: float32, in the log2 units
-        of the kernel's scores."""
+        """The sink logits as sinks_smem_ref holds them: float32, in the log2
+        units of the kernel's scores."""
         return sinks.astype(jnp.float32) * LOG2E
 
     def fold_sink(

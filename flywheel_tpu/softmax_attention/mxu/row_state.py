@@ -12,26 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Row-state blocks of a forward main loop on the explicit MXU pipeline.
+"""Row-state blocks of a forward main loop on the explicit MXU pipeline."""
 
-A build with traits.uses_mxu_pipeline runs its fragments through
-mxu/pipeline.py: a work item is FRAGMENT_ROWS q rows of one pipeline head
-against one kv tile of MXU_COLUMNS keys. Its loop (mxu/kernels/dense.py,
-mxu/kernels/varlen.py or mxu/kernels/paged.py) keeps fwd_blocks.RowStateRefs,
-with three differences from the dot_general pipeline while a row runs:
+# A build with traits.uses_mxu_pipeline runs its fragments through
+# mxu/pipeline.py: a work item is FRAGMENT_ROWS q rows of one pipeline head
+# against one kv tile of MXU_COLUMNS keys. Its loop (mxu/kernels/dense.py,
+# mxu/kernels/varlen.py or mxu/kernels/paged.py) keeps fwd_blocks.RowStateRefs,
+# with three differences from the dot_general pipeline while a row runs:
+#
+# - A row holds one parity of row_sum_vmem_ref and o_vmem_ref from its first
+#   tile to its finish.
+# - row_sum_vmem_ref holds lane partial sums: lane l of a row sums its
+#   probabilities at the keys l mod NUM_LANES of every tile. finish_row_sums
+#   reduces them once per row, before the row finish reads them.
+# - The overflow guard is checked once per row and once per check unit of the
+#   tiles before its final unit; a flagged unit is replayed from the checkpoint
+#   of its entry state with the exact rebasing softmax.
+#
+# MaskGeometry says which q rows see which keys. Under a left window bound a row
+# holds UNANCHORED_ROW_MAX until the tile of its first visible key, where it
+# takes its anchor.
 
-- A row holds one parity of row_sum and o from its first tile to its finish.
-- row_sum holds lane partial sums: lane l of a row sums its probabilities at
-  the keys l mod NUM_LANES of every tile. finish_row_sums reduces them once
-  per row, before the row finish reads them.
-- The overflow guard is checked once per row and once per check unit of the
-  tiles before its final unit; a flagged unit is replayed from the checkpoint
-  of its entry state with the exact rebasing softmax.
-
-MaskGeometry says which q rows see which keys. Under a left window bound a
-row holds UNANCHORED_ROW_MAX until the tile of its first visible key, where
-it takes its anchor.
-"""
+# Dimensions.
+#   L       lanes of a row-state row (NUM_LANES); every lane holds the row's
+#           value
+#   Dv      head_dim_v
+#   rows    rows of a pipeline head's row state
+#   states  row states of a loop's scratch
 
 import dataclasses
 import functools
@@ -45,18 +52,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tiling import round_up
-from flywheel_tpu.core.tpu import (
-    MXU_COLUMNS,
-    NUM_LANES,
-    NUM_SUBLANES,
-    is_mxu_head_dim,
-)
-from flywheel_tpu.softmax_attention.config import (
-    DEFAULT_MASK_VALUE,
-    BlockSizes,
-    QKVLayout,
-)
+from flywheel_tpu.core.tpu import MXU_COLUMNS, NUM_LANES, NUM_SUBLANES
+from flywheel_tpu.softmax_attention.config import DEFAULT_MASK_VALUE
 from flywheel_tpu.softmax_attention.fwd_blocks import (
     OutRefs,
     RowFinish,
@@ -67,23 +64,20 @@ from flywheel_tpu.softmax_attention.fwd_blocks import (
     stage_row_lse,
     stage_row_out,
 )
+from flywheel_tpu.softmax_attention.mxu.config import (
+    FINAL_UNIT_SPAN,
+    LOOP_BODY_TILES,
+    NUM_ROW_PARITIES,
+)
 from flywheel_tpu.softmax_attention.mxu.pipeline import (
     FRAGMENT_ROWS,
-    NUM_SLOTS,
     QK_MXU,
     STAGING_REGISTER,
     FragmentOps,
-    PipelineDelays,
-    PipelineShape,
     WorkItem,
     pad_to_mxu_width,
 )
-from flywheel_tpu.softmax_attention.schedule import (
-    FwdSchedule,
-    MxuRowTiles,
-    ScheduleRow,
-    mxu_row_tiles,
-)
+from flywheel_tpu.softmax_attention.schedule import FwdSchedule, ScheduleRow
 from flywheel_tpu.softmax_attention.softmax import (
     UNANCHORED_ROW_BOUND,
     UNANCHORED_ROW_MAX,
@@ -91,70 +85,21 @@ from flywheel_tpu.softmax_attention.softmax import (
 from flywheel_tpu.softmax_attention.traits import FwdTraits
 from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
 
-# The kv tiles of one rolled loop body: a loop back edge stalls the pipeline's
-# last latency chains, so a longer body spreads it thinner.
-LOOP_BODY_TILES = 2
-# A row's start segment holds its first tile and the next one: a loop body
-# finishes the items in flight as plain ones, so a plain tile precedes it.
-ROW_START_TILES = 2
-# The rows of a per-seq loop alternate between two row states: the previous
-# row finishes after the next one has started.
-NUM_ROW_PARITIES = 2
 # The first row takes parity 0; what runs before it takes the other one.
 ENTRY_PARITY = NUM_ROW_PARITIES - 1
-# The most rows of row state a row group of several rows holds.
-MAX_GROUP_STATE_ROWS = 4096
-# The row groups whose rows a loop's Q and output rings hold: the running
-# group's and the next one's.
-QUEUED_GROUPS = 2
 # The rows finish_row_sums reduces a step.
 ROW_SUM_CHUNK_ROWS = NUM_LANES
 # A replay between two segments pushes into the staging register the pipeline
 # leaves empty there.
 REPLAY_STAGING_REGISTER = 1 - STAGING_REGISTER
-# A replay's QK result slots: the scores, then probs @ V.
-REPLAY_RESULT_SLOTS = 2
 # The checkpoints of a unit and the unit after it.
 NUM_CHECKPOINTS = 2
-# The shallowest pipeline: a QK latency, a carried fragment and a PV latency
-# of one tick each.
-MIN_PV_POP = 3
 # A check unit: a first body, whose end checks the unit before, and a last
 # body. Its first body may be a row's start segment.
 UNIT_TILES = 2 * LOOP_BODY_TILES
-assert ROW_START_TILES == LOOP_BODY_TILES
-# The smaller slot rings pipeline_shape tries are the powers of two below it.
-assert NUM_SLOTS & (NUM_SLOTS - 1) == 0, NUM_SLOTS
-# A row's final unit holds its last FINAL_UNIT_SPAN whole check units and the
-# tiles after them.
-FINAL_UNIT_SPAN = 2
 # A row index past every q row a build addresses, and one before them all.
 HIDDEN_ROW = 1 << 30
 UNBOUNDED_ROW = -HIDDEN_ROW
-
-
-def mxu_pipeline_applies(
-    *,
-    block_sizes: BlockSizes,
-    head_dim: int,
-    head_dim_v: int,
-    transposed_pv: bool,
-) -> bool:
-    """Whether the chip and the shapes allow the explicit MXU pipeline: MXU
-    result accumulators, a tile of scores as wide as an MXU, K and V of one
-    head_dim the pipeline takes, and tokens on sublanes. A kernel adds its
-    own conditions."""
-    if jax.default_backend() != "tpu":
-        return False
-    tpu_info = pltpu.get_tpu_info()
-    if not tpu_info.num_accumulators or tpu_info.mxu_column_size != MXU_COLUMNS:
-        return False
-    return (
-        head_dim == head_dim_v
-        and is_mxu_head_dim(head_dim)
-        and block_sizes.qkv_layout == QKVLayout.HEAD_DIM_MINOR
-        and not transposed_pv
-    )
 
 
 def _maximum(a: jax.Array | int, b: jax.Array | int) -> jax.Array | int:
@@ -329,7 +274,8 @@ class TileBounds(NamedTuple):
     def visible_keys(self, first_row: jax.Array | int) -> jax.Array:
         """The (FRAGMENT_ROWS, MXU_COLUMNS) keys the fragment of rows from
         first_row sees."""
-        if self.lower.shape[0] == FRAGMENT_ROWS:
+        num_lower_rows, _ = self.lower.shape
+        if num_lower_rows == FRAGMENT_ROWS:
             rows = first_row
         else:
             rows = first_row + lax.broadcasted_iota(
@@ -349,16 +295,6 @@ class TileBounds(NamedTuple):
         return jnp.logical_and(
             rows >= self.anchor_first, rows <= self.anchor_last
         )
-
-
-def pivot_kept_rows(window: tuple[int | None, int | None]) -> int | None:
-    """The most q rows a per-seq block of an explicit build keeps under
-    window, so that every kept row sees the first key the last kept row
-    sees; None keeps whole blocks."""
-    left, right = window
-    if left is None or right is None:
-        return None
-    return left + right + 1
 
 
 def pivot_order(pivot: jax.Array | int, step: jax.Array | int) -> jax.Array:
@@ -456,115 +392,6 @@ def item_class(
     return ItemClass(any(sees), is_interior, has_anchor)
 
 
-def mxu_block_sizes(block_sizes: BlockSizes) -> BlockSizes:
-    """block_sizes as an explicit MXU build runs them: block_q padded to
-    whole fragments, block_kv to whole kv tiles, the kv compute tile one MXU
-    tile, and the q compute tile whole fragments that divide block_q."""
-    block_q = round_up(block_sizes.block_q, FRAGMENT_ROWS)
-    block_q_compute = round_up(block_sizes.block_q_compute, FRAGMENT_ROWS)
-    while block_q % block_q_compute:
-        block_q_compute -= FRAGMENT_ROWS
-    return BlockSizes(
-        block_q=block_q,
-        block_kv=round_up(block_sizes.block_kv, MXU_COLUMNS),
-        block_kv_compute=MXU_COLUMNS,
-        block_q_compute=block_q_compute,
-        num_stages=block_sizes.num_stages,
-        qkv_layout=block_sizes.qkv_layout,
-    )
-
-
-def row_tiles(
-    fragments_per_tile: int, shape: PipelineShape = PipelineShape()
-) -> MxuRowTiles:
-    """How a loop on a pipeline of shape groups the kv tiles of a row of
-    fragments_per_tile fragments a tile (schedule.mxu_row_tiles)."""
-    return mxu_row_tiles(
-        fragments_per_tile,
-        num_slots=shape.num_slots,
-        qk_pop=shape.delays.qk_pop,
-        pv_pop=shape.delays.pv_pop,
-        min_start_tiles=ROW_START_TILES,
-        min_body_tiles=LOOP_BODY_TILES,
-    )
-
-
-def _scaled_delays(pv_pop: int) -> PipelineDelays:
-    """The default delays scaled down to pv_pop: carried fragments in the
-    default ratio, at least one, equal QK and PV latencies around them, and
-    the default push leads, V's at most pv_issue."""
-    default = PipelineDelays()
-    num_carried = max(pv_pop * default.num_carried_probs // default.pv_pop, 1)
-    qk_pop = (pv_pop - num_carried) // 2
-    pv_issue = qk_pop + num_carried
-    return PipelineDelays(
-        qk_pop=qk_pop,
-        pv_issue=pv_issue,
-        pv_pop=pv_pop,
-        k_push_lead=default.k_push_lead,
-        v_push_lead=min(default.v_push_lead, pv_issue),
-    )
-
-
-def _fits_block(
-    shape: PipelineShape, fragments_per_tile: int, block_tiles: int
-) -> bool:
-    """Whether shape's ring holds every result plus a replay's, its start
-    segment fits in a block of block_tiles tiles and its bodies tile it."""
-    tiles = row_tiles(fragments_per_tile, shape)
-    return (
-        shape.has_enough_slots
-        and shape.delays.qk_pop + REPLAY_RESULT_SLOTS <= shape.num_slots
-        and tiles.start_tiles <= block_tiles
-        and block_tiles % tiles.body_tiles == 0
-    )
-
-
-@functools.cache
-def pipeline_shape(fragments_per_tile: int, block_tiles: int) -> PipelineShape:
-    """The pipeline of rows of fragments_per_tile fragments a tile whose
-    start segment runs inside one kv block of block_tiles tiles. A block of
-    at least default pv_pop items takes the default pipeline, and the caller
-    pads it to whole default bodies. A smaller block takes the deepest
-    shallower pipeline that fits it, on the smallest ring that holds it."""
-    default = PipelineShape()
-    if block_tiles * fragments_per_tile >= default.delays.pv_pop:
-        return default
-    ring_sizes = [1 << power for power in range(NUM_SLOTS.bit_length())]
-    for pv_pop in range(block_tiles * fragments_per_tile, MIN_PV_POP - 1, -1):
-        for num_slots in ring_sizes:
-            shape = PipelineShape(_scaled_delays(pv_pop), num_slots)
-            if _fits_block(shape, fragments_per_tile, block_tiles):
-                return shape
-    raise ValueError(
-        f"no explicit MXU pipeline runs {fragments_per_tile} fragments a tile"
-        f" in kv blocks of {block_tiles} tiles."
-    )
-
-
-def group_capacity(
-    fragments_per_tile: int, shape: PipelineShape = PipelineShape()
-) -> int:
-    """The most rows of a row group: one per tile of a start segment, or one
-    when their row states would hold more than MAX_GROUP_STATE_ROWS rows."""
-    start_tiles = row_tiles(fragments_per_tile, shape).start_tiles
-    if start_tiles * fragments_per_tile * FRAGMENT_ROWS > MAX_GROUP_STATE_ROWS:
-        return 1
-    return start_tiles
-
-
-def mxu_row_layout(fragments_per_tile: int) -> tuple[MxuRowTiles, int]:
-    """(row tiles, group capacity) of rows of fragments_per_tile fragments
-    a tile, as a schedule table groups them (schedule.mxu_row_groups)."""
-    return row_tiles(fragments_per_tile), group_capacity(fragments_per_tile)
-
-
-def num_row_states(fragments_per_tile: int) -> int:
-    """The row states of a loop whose row groups alternate between
-    NUM_ROW_PARITIES parities."""
-    return NUM_ROW_PARITIES * group_capacity(fragments_per_tile)
-
-
 def for_each_later_row(
     num_rows: jax.Array, row_fn: Callable[[jax.Array], None]
 ) -> None:
@@ -578,15 +405,6 @@ def for_each_later_row(
             return carry
 
         lax.fori_loop(1, num_rows, _row, None)
-
-
-def zeroes_row_start(
-    fragments_per_tile: int, shape: PipelineShape = PipelineShape()
-) -> bool:
-    """Whether a row starts its accumulator at zero: a tile of fewer items
-    than pv_pop leaves first-tile items in flight past the start segment,
-    where a loop body finishes them as later ones."""
-    return fragments_per_tile < shape.delays.pv_pop
 
 
 def aligned_rows(row: jax.Array | int) -> jax.Array | int:
@@ -611,15 +429,15 @@ def scaled_logits(variant: Variant, scores: jax.Array) -> jax.Array:
 def across_lanes(row_values: jax.Array) -> jax.Array:
     """row_values, one value a row, as a (rows, NUM_LANES) row state: every
     lane of a row holds the row's value."""
-    return lax.broadcast_in_dim(
-        row_values, (row_values.shape[0], NUM_LANES), (0,)
-    )
+    (num_rows,) = row_values.shape
+    return lax.broadcast_in_dim(row_values, (num_rows, NUM_LANES), (0,))
 
 
 def anchored_probs(scores: jax.Array, anchor: jax.Array) -> jax.Array:
     """The f32 probabilities of one fragment's log2-unit scores against
     anchor, the (FRAGMENT_ROWS, NUM_LANES) row maximum of its rows."""
-    num_lane_tiles = scores.shape[-1] // NUM_LANES
+    _, num_keys = scores.shape
+    num_lane_tiles = num_keys // NUM_LANES
     return jnp.exp2(scores - jnp.tile(anchor, (1, num_lane_tiles)))
 
 
@@ -642,7 +460,8 @@ def first_final_unit(num_units: jax.Array | int) -> jax.Array | int:
 def lane_partial_sums(probs: jax.Array) -> jax.Array:
     """The (rows, NUM_LANES) lane partial sums of (rows, keys)
     probabilities: lane l sums the keys l mod NUM_LANES."""
-    num_lane_tiles = probs.shape[-1] // NUM_LANES
+    _, num_keys = probs.shape
+    num_lane_tiles = num_keys // NUM_LANES
     return functools.reduce(
         operator.add,
         (
@@ -670,12 +489,12 @@ class LargestSums:
 class UnitCheckpoint(NamedTuple):
     """A check unit's last tile, tile key tile: its items also write the row
     sums and accumulator rows they leave, the next unit's entry state, into
-    the checkpoint buffers row_sum and o, and fold the row sums into largest
-    when given."""
+    the checkpoint buffers row_sum_vmem_ref and o_vmem_ref, and fold the row
+    sums into largest when given."""
 
     tile: int
-    row_sum: jax.Array
-    o: jax.Array
+    row_sum_vmem_ref: jax.Ref  # [rows, L] f32, one checkpoint slot
+    o_vmem_ref: jax.Ref  # [rows, Dv] f32, one checkpoint slot
     largest: LargestSums | None = None
 
 
@@ -692,7 +511,7 @@ def select_row_start(
 
 
 def fragment_anchor(
-    row_max_ref: jax.Array,
+    row_max_ref: jax.Ref,
     rows: pl.Slice,
     scores: jax.Array,
     *,
@@ -726,20 +545,20 @@ def fragment_anchor(
 
 
 def fold_fragment_scores(
-    row_max_ref: jax.Array,
-    row_sum_ref: jax.Array,
+    row_max_ref: jax.Ref,
+    row_sum_ref: jax.Ref,
     rows: pl.Slice,
     scores: jax.Array,
     *,
     is_row_start: bool | jax.Array,
     takes_anchor: jax.Array | None = None,
     largest: LargestSums | None = None,
-    checkpoint_sum: jax.Array | None = None,
+    checkpoint_sum_ref: jax.Ref | None = None,
 ) -> jax.Array:
     """Fold one fragment's masked (FRAGMENT_ROWS, MXU_COLUMNS) log2-unit
     scores into its rows of a pipeline head's anchor and lane partial sums;
     returns its bf16 probabilities. At a row start (static or traced) its
-    lane sums start the row sums. checkpoint_sum also takes the sums
+    lane sums start the row sums. checkpoint_sum_ref also takes the sums
     written, and largest collects them."""
     anchor = fragment_anchor(
         row_max_ref,
@@ -756,16 +575,16 @@ def fold_fragment_scores(
         lambda: row_sum_ref[rows, :] + lane_sums,
     )
     row_sum_ref[rows, :] = new_sums
-    if checkpoint_sum is not None:
-        checkpoint_sum[rows, :] = new_sums
+    if checkpoint_sum_ref is not None:
+        checkpoint_sum_ref[rows, :] = new_sums
     if largest is not None:
         largest.fold(new_sums)
     return probs.astype(jnp.bfloat16)
 
 
 def fold_unit_end_scores(
-    row_max_ref: jax.Array,
-    row_sum_ref: jax.Array,
+    row_max_ref: jax.Ref,
+    row_sum_ref: jax.Ref,
     rows: pl.Slice,
     scores: jax.Array,
     unit_end: UnitCheckpoint,
@@ -783,29 +602,29 @@ def fold_unit_end_scores(
     probs = anchored_probs(scores, anchor)
     sums = row_sum_ref[rows, :] + lane_partial_sums(probs)
     row_sum_ref[rows, :] = sums
-    unit_end.row_sum[rows, :] = sums
+    unit_end.row_sum_vmem_ref[rows, :] = sums
     unit_end.largest.fold(sums)
     return probs.astype(jnp.bfloat16)
 
 
 def accumulate_fragment(
-    o_ref: jax.Array,
+    o_ref: jax.Ref,
     rows: pl.Slice,
     weighted_values: jax.Array,
     *,
     is_row_start: bool | jax.Array,
-    checkpoint_o: jax.Array | None = None,
+    checkpoint_o_ref: jax.Ref | None = None,
 ) -> None:
     """Add one fragment's f32 probs @ V to its rows of a pipeline head's
-    accumulator; checkpoint_o also takes the rows written."""
+    accumulator; checkpoint_o_ref also takes the rows written."""
     values = select_row_start(
         is_row_start,
         lambda: weighted_values,
         lambda: o_ref[rows, :] + weighted_values,
     )
     o_ref[rows, :] = values
-    if checkpoint_o is not None:
-        checkpoint_o[rows, :] = values
+    if checkpoint_o_ref is not None:
+        checkpoint_o_ref[rows, :] = values
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -848,7 +667,7 @@ class FlaggedTailOps:
         self.zeroed.add((item.fragment, item.tile))
         ops, rows = self.ops, self.ops.rows(item)
         logits = ops.masked_scores(item, scores)
-        anchor = ops.row_max[rows, :]
+        anchor = ops.row_max_vmem_ref[rows, :]
         takes_anchor = ops.takes_anchor(item)
         if takes_anchor is not None:
             anchor = jnp.where(
@@ -856,9 +675,9 @@ class FlaggedTailOps:
                 across_lanes(logits.max(axis=-1)),
                 anchor,
             )
-            ops.row_max[rows, :] = anchor
+            ops.row_max_vmem_ref[rows, :] = anchor
         probs = anchored_probs(logits, anchor)
-        row_sum_ref = ops.row_sum
+        row_sum_ref = ops.row_sum_vmem_ref
         sums = row_sum_ref[rows, :]
         row_sum_ref[rows, :] = jnp.where(
             self.is_flagged, sums, sums + lane_partial_sums(probs)
@@ -907,8 +726,8 @@ def unanchored_rescale(
 
 
 def rebase_fragment(
-    row_max_ref: jax.Array,
-    row_sum_ref: jax.Array,
+    row_max_ref: jax.Ref,
+    row_sum_ref: jax.Ref,
     scores: jax.Array,
     is_row_start: jax.Array,
     takes_anchor: jax.Array | None = None,
@@ -943,14 +762,15 @@ def rebase_fragment(
 
 
 def accumulate_rebased(
-    o_ref: jax.Array,
+    o_ref: jax.Ref,
     weighted_values: jax.Array,
     rescale: jax.Array,
     starts: jax.Array,
 ) -> None:
     """Add a replayed fragment's f32 probs @ V to its rows of o_ref under
     rebase_fragment's rescale; a row whose state starts takes them alone."""
-    lane_tiles = weighted_values.shape[-1] // NUM_LANES
+    _, head_dim_v = weighted_values.shape
+    lane_tiles = head_dim_v // NUM_LANES
     o_ref[...] = jnp.where(
         jnp.tile(starts, (1, lane_tiles)),
         weighted_values,
@@ -959,9 +779,9 @@ def accumulate_rebased(
 
 
 def fold_replayed_fragment(
-    row_max_ref: jax.Array,
-    row_sum_ref: jax.Array,
-    o_ref: jax.Array,
+    row_max_ref: jax.Ref,
+    row_sum_ref: jax.Ref,
+    o_ref: jax.Ref,
     scores: jax.Array,
     is_row_start: jax.Array,
     value_slot: jax.Array,
@@ -977,27 +797,28 @@ def fold_replayed_fragment(
     weighted_values = replay_matmul(
         value_slot, probs.astype(jnp.bfloat16), v_tile()
     )
-    head_dim_v = o_ref.shape[-1]
+    _, head_dim_v = o_ref.shape
     accumulate_rebased(o_ref, weighted_values[:, :head_dim_v], rescale, starts)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class RowCheckpoints:
-    """The checkpoints of a row's check units: checkpoint_sum and
-    checkpoint_o, (NUM_CHECKPOINTS, rows, ...), hold the lane partial sums
-    and accumulator a unit enters with; row_sum and o hold the row's at
-    parity, and row_anchor loads the anchor of a fragment's rows."""
+    """The checkpoints of a row's check units: the checkpoint refs hold the
+    lane partial sums and accumulator a unit enters with; row_sum_vmem_ref
+    and o_vmem_ref hold the row's at parity, and row_anchor loads the anchor
+    of a fragment's rows."""
 
-    checkpoint_sum: jax.Array
-    checkpoint_o: jax.Array
-    row_sum: jax.Array
-    o: jax.Array
+    checkpoint_sum_vmem_ref: jax.Ref  # [NUM_CHECKPOINTS, rows, L] f32
+    checkpoint_o_vmem_ref: jax.Ref  # [NUM_CHECKPOINTS, rows, Dv] f32
+    row_sum_vmem_ref: jax.Ref  # [states, rows, L] f32
+    o_vmem_ref: jax.Ref  # [states, rows, Dv] f32
     parity: jax.Array | int
     row_anchor: Callable[[pl.Slice], jax.Array]
 
     @property
     def num_fragments(self) -> int:
-        return self.checkpoint_sum.shape[1] // FRAGMENT_ROWS
+        _, num_rows, _ = self.checkpoint_sum_vmem_ref.shape
+        return num_rows // FRAGMENT_ROWS
 
     def for_each_fragment(
         self, fragment_fn: Callable[[pl.Slice], None]
@@ -1017,8 +838,14 @@ class RowCheckpoints:
         unit's checkpoint, or back from it (is_restore)."""
         slot = lax.rem(unit, NUM_CHECKPOINTS)
         pairs = (
-            (self.row_sum.at[self.parity], self.checkpoint_sum.at[slot]),
-            (self.o.at[self.parity], self.checkpoint_o.at[slot]),
+            (
+                self.row_sum_vmem_ref.at[self.parity],
+                self.checkpoint_sum_vmem_ref.at[slot],
+            ),
+            (
+                self.o_vmem_ref.at[self.parity],
+                self.checkpoint_o_vmem_ref.at[slot],
+            ),
         )
 
         def _copy(rows):
@@ -1036,7 +863,7 @@ class RowCheckpoints:
         slot = lax.rem(unit, NUM_CHECKPOINTS)
 
         def _save(rows):
-            self.checkpoint_sum[slot, rows, :] = self.row_anchor(rows)
+            self.checkpoint_sum_vmem_ref[slot, rows, :] = self.row_anchor(rows)
 
         self.for_each_fragment(_save)
 
@@ -1048,13 +875,14 @@ class RowCheckpoints:
         anchor, which a replay may have raised since."""
         slot = lax.rem(unit, NUM_CHECKPOINTS)
         anchor_slot = lax.rem(anchor_unit, NUM_CHECKPOINTS)
-        lane_tiles = self.checkpoint_o.shape[-1] // NUM_LANES
+        _, _, head_dim_v = self.checkpoint_o_vmem_ref.shape
+        lane_tiles = head_dim_v // NUM_LANES
 
         def _rebase(rows):
-            saved_anchor = self.checkpoint_sum[anchor_slot, rows, :]
+            saved_anchor = self.checkpoint_sum_vmem_ref[anchor_slot, rows, :]
             rescale = unanchored_rescale(saved_anchor, self.row_anchor(rows))
-            self.checkpoint_sum[slot, rows, :] *= rescale
-            self.checkpoint_o[slot, rows, :] *= jnp.tile(
+            self.checkpoint_sum_vmem_ref[slot, rows, :] *= rescale
+            self.checkpoint_o_vmem_ref[slot, rows, :] *= jnp.tile(
                 rescale, (1, lane_tiles)
             )
 
@@ -1069,7 +897,9 @@ def finish_row_sums(
     the row's last softmax and before its finish."""
     group_bq = traits.group_bq
     for g in range(traits.head_fold):
-        row_sum_ref = state.row_sum.at[parity, pl.ds(g * group_bq, group_bq)]
+        row_sum_ref = state.row_sum_vmem_ref.at[
+            parity, pl.ds(g * group_bq, group_bq)
+        ]
         # Note (david): unrolled, with one vreg of running maxima, the chunks'
         # lane sums overlap on the XLUs.
         max_sum = jnp.zeros((NUM_SUBLANES, NUM_LANES), jnp.float32)
@@ -1083,26 +913,27 @@ def finish_row_sums(
                 max_sum,
                 row_sum.reshape(-1, NUM_SUBLANES, NUM_LANES).max(axis=0),
             )
-        state.guard[g] = guard_flag(traits, max_sum)
+        state.guard_smem_ref[g] = guard_flag(traits, max_sum)
 
 
 def row_finish_state(
-    row_max: jax.Array,
-    row_sum: jax.Array,
-    o: jax.Array,
-    guard: jax.Array,
+    row_max_vmem_ref: jax.Ref,
+    row_sum_vmem_ref: jax.Ref,
+    o_vmem_ref: jax.Ref,
+    guard_smem_ref: jax.Ref,
     parity: jax.Array | int,
 ) -> RowStateRefs:
     """The state of the row at parity as the row finish of fwd_blocks reads
-    it; row_max, row_sum and o lead with a NUM_ROW_PARITIES axis."""
+    it; row_max_vmem_ref, row_sum_vmem_ref and o_vmem_ref lead with a
+    NUM_ROW_PARITIES axis."""
     return RowStateRefs(
-        row_max=row_max.at[parity],
-        row_sum=row_sum,
-        o=o,
+        row_max_vmem_ref=row_max_vmem_ref.at[parity],
+        row_sum_vmem_ref=row_sum_vmem_ref,
+        o_vmem_ref=o_vmem_ref,
         # A row keeps one parity from start to finish, so the row finish
         # reads no block parity.
-        parity=None,
-        guard=guard,
+        parity_smem_ref=None,
+        guard_smem_ref=guard_smem_ref,
     )
 
 
@@ -1123,7 +954,7 @@ def stage_row_finish(
     if reduces_sums:
         finish_row_sums(traits, state, finish.parity)
     sinks = (
-        head_sinks(traits, operands.sinks_ref, None, finish.base_head)
+        head_sinks(traits, operands.sinks_smem_ref, None, finish.base_head)
         if variant.has_sinks
         else None
     )

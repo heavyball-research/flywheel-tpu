@@ -12,13 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The kv block stream of a dense or packed varlen forward main loop.
+"""The kv block stream of a dense or packed varlen forward main loop."""
 
-A loop stages its kv blocks two ahead of the one it runs, in the flattened
-order of its head groups' rows. A block's descriptor is the inputs of its
-staging DMAs, (kv head, first kv token), which DenseBlockStream and
-VarlenBlockStream read from their schedules.
-"""
+# A loop stages its kv blocks two ahead of the one it runs, in the flattened
+# order of its head groups' rows. A block's descriptor is the inputs of its
+# staging DMAs, (kv head, first kv token), which DenseBlockStream and
+# VarlenBlockStream read from their schedules.
 
 import dataclasses
 from collections.abc import Callable

@@ -83,17 +83,15 @@ from flywheel_tpu.softmax_attention.kernels.fwd_varlen import (
     flash_attn_forward_varlen,
 )
 from flywheel_tpu.softmax_attention.kv_layout import MIN_BLOCK_KV
-from flywheel_tpu.softmax_attention.mxu.kernels.dense import (
+from flywheel_tpu.softmax_attention.mxu.config import (
+    LOOP_BODY_TILES,
     MIN_BLOCK_BODIES,
     dense_body_tiles,
     dense_mxu_runs_blocks,
     dense_uses_mxu_pipeline,
-)
-from flywheel_tpu.softmax_attention.mxu.kernels.paged import (
+    mxu_block_sizes,
     paged_mxu_block_sizes,
     paged_uses_mxu_pipeline,
-)
-from flywheel_tpu.softmax_attention.mxu.kernels.varlen import (
     varlen_gqa_fold,
     varlen_mxu_block_sizes,
     varlen_uses_mxu_pipeline,
@@ -101,10 +99,6 @@ from flywheel_tpu.softmax_attention.mxu.kernels.varlen import (
 from flywheel_tpu.softmax_attention.mxu.pipeline import (
     FRAGMENT_ROWS,
     NUM_SLOTS,
-)
-from flywheel_tpu.softmax_attention.mxu.row_state import (
-    LOOP_BODY_TILES,
-    mxu_block_sizes,
 )
 from flywheel_tpu.softmax_attention.schedule import (
     VarlenSchedule,
@@ -870,7 +864,7 @@ def pow2_fragment_tokens(rows: int, gqa_fold: int, *, rounds_up: bool) -> int:
     """The tokens per head of an explicit varlen q block of about rows rows
     of all gqa_fold heads: a power of two of whole fragments, rounded up or
     down, so that a kv tile's items fill the most whole slot ring laps
-    (mxu.row_state.row_tiles)."""
+    (mxu.config.row_tiles)."""
     fragments = rows / (gqa_fold * FRAGMENT_ROWS)
     if rounds_up:
         return FRAGMENT_ROWS * next_pow2(math.ceil(fragments))

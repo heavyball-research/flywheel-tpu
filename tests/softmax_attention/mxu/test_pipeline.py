@@ -35,6 +35,7 @@ from flywheel_tpu.softmax_attention.config import (
     DEFAULT_MASK_VALUE,
     BlockSizes,
 )
+from flywheel_tpu.softmax_attention.mxu import config as mxu_config
 from flywheel_tpu.softmax_attention.mxu import pipeline as mxu_pipeline
 from flywheel_tpu.softmax_attention.mxu import row_state
 from flywheel_tpu.softmax_attention.mxu.kernels import dense as mxu_dense
@@ -133,8 +134,8 @@ def mxus_fixture(monkeypatch):
 def make_pipeline(shape=PipelineShape(), head_dim=HEAD_DIM):
     return MxuPipeline(
         delays=shape.delays,
-        qk_slots=tuple(Slot(0, index) for index in range(shape.num_slots)),
-        pv_slots=tuple(Slot(1, index) for index in range(shape.num_slots)),
+        qk_slot_refs=tuple(Slot(0, index) for index in range(shape.num_slots)),
+        pv_slot_refs=tuple(Slot(1, index) for index in range(shape.num_slots)),
         head_dim_v=head_dim,
     )
 
@@ -408,7 +409,7 @@ def test_static_row_plan_runs_the_masked_softmax(
                         # masked (DenseMxuLoop.run_row_start).
                         is_masked=bool(plan.left)
                         and block_index == 0
-                        and tile < row_state.LOOP_BODY_TILES,
+                        and tile < mxu_config.LOOP_BODY_TILES,
                     )
         if interior:
             run_segments(plan.right, starts=False)
@@ -536,12 +537,12 @@ def test_block_pipeline_runs_rows_inside_one_block(
     mxus, num_fragments, block_tiles
 ):
     """A kv block too short for the default depth takes a shallower
-    pipeline on a smaller ring (row_state.pipeline_shape): its start segment
+    pipeline on a smaller ring (mxu_config.pipeline_shape): its start segment
     fits in the block, its loop bodies tile the block and follow their own
     tail, a replay finds its slots free, and every pop meets its issue."""
-    shape = row_state.pipeline_shape(num_fragments, block_tiles)
+    shape = mxu_config.pipeline_shape(num_fragments, block_tiles)
     assert shape != PipelineShape()
-    tiles = row_state.row_tiles(num_fragments, shape)
+    tiles = mxu_config.row_tiles(num_fragments, shape)
     assert tiles.start_tiles <= block_tiles
     assert block_tiles % tiles.body_tiles == 0
     num_bodies = 3
@@ -558,7 +559,7 @@ def test_block_pipeline_runs_rows_inside_one_block(
     for first in range(tiles.start_tiles, num_tiles, tiles.body_tiles):
         in_flight = set(mxus.results)
         for slot in pipeline.free_slots(
-            state.tail, row_state.REPLAY_RESULT_SLOTS
+            state.tail, mxu_config.REPLAY_RESULT_SLOTS
         ):
             assert slot not in in_flight
         assumed = pipeline.tail_of(
@@ -586,7 +587,7 @@ def test_block_pipeline_runs_rows_inside_one_block(
 def test_block_of_default_depth_keeps_default_pipeline(
     num_fragments, block_tiles
 ):
-    assert row_state.pipeline_shape(num_fragments, block_tiles) == (
+    assert mxu_config.pipeline_shape(num_fragments, block_tiles) == (
         PipelineShape()
     )
 
