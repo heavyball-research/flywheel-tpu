@@ -51,14 +51,17 @@ Normalization, i.e. everything a pure code move can change:
 - Every symbol a Mosaic module defines (its kernel function, named after the
   pallas_call name or the Python kernel function, and its index-map functions)
   is renamed to @sym0, @sym1, ... in definition order, references included.
+  A module named after its kernel function shares that function's symbol.
   The wrapper's module and private functions (named after jitted Python
   functions) are renamed the same way; @main keeps its name.
+- The Mosaic ops' source locations that jax stores in the backend config
+  (debug_locations) are dropped.
 - kernel_name and the frontend attributes move from the IR files to
   index.json, so compare reports a relabeled kernel apart from a changed one.
 A module text that still holds a loc( or a .py path after this raises.
 Everything else is kept verbatim: op order, attributes and types, and per
 call the operand and result types, the custom call attributes (layouts,
-aliases, side effects) and the backend config without its body. The wrapper
+aliases, side effects) and the rest of the backend config. The wrapper
 is not inlined, so wrapping a helper in jax.jit (or unwrapping one) shows up
 as a wrapper difference.
 
@@ -1341,8 +1344,9 @@ def defined_symbols(op: ir.Operation) -> list[str]:
 def rename_symbols(text: str, symbols: list[str]) -> str:
     """text with every symbol in symbols renamed to @sym<index>, references
     included; raises if source information survives."""
-    if len(set(symbols)) != len(symbols):
-        raise ValueError(f"a module defines a symbol twice: {symbols}")
+    # Note: a Mosaic module may carry its kernel function's name; the two live
+    # in different symbol tables, so a repeated name is one symbol.
+    symbols = list(dict.fromkeys(symbols))
     renamed = {symbol: f"sym{index}" for index, symbol in enumerate(symbols)}
 
     def _rename(match: re.Match[str]) -> str:
@@ -1408,6 +1412,9 @@ def kernel_call(op: ir.Operation) -> KernelCall:
         ir.StringAttr(attributes["backend_config"]).value
     )
     body = base64.b64decode(backend_config["custom_call_config"].pop("body"))
+    # Note: newer jax records the Mosaic ops' source locations here; a code
+    # move changes them without changing the kernel.
+    backend_config["custom_call_config"].pop("debug_locations", None)
     lines.append(
         "// backend_config = " + json.dumps(backend_config, sort_keys=True)
     )
