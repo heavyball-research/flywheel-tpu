@@ -1678,8 +1678,8 @@ def mla_cases() -> list[Case]:
     decode_api = "flash_mla_decode"
     prefill_api = "flash_mla_prefill"
     write_api = "mla_cache_write"
-    decode = dict(sm_scale=MLA_SM_SCALE, return_lse=True)
-    prefill = dict(
+    decode_static = dict(sm_scale=MLA_SM_SCALE, return_lse=True)
+    prefill_static = dict(
         sm_scale=MLA_SM_SCALE,
         return_lse=True,
         max_seqlen_q=130,
@@ -1688,7 +1688,9 @@ def mla_cases() -> list[Case]:
     prefill_tokens = 173
 
     def _decode(name: str, arrays: dict[str, Any], **static: Any) -> Case:
-        return Case(name, decode_api, flash_mla_decode, arrays, decode | static)
+        return Case(
+            name, decode_api, flash_mla_decode, arrays, decode_static | static
+        )
 
     def _prefill(
         name: str,
@@ -1703,7 +1705,11 @@ def mla_cases() -> list[Case]:
             tokens, 4, heads, pages_per_seq, page_size, dtype
         )
         return Case(
-            name, prefill_api, flash_mla_prefill, arrays, prefill | static
+            name,
+            prefill_api,
+            flash_mla_prefill,
+            arrays,
+            prefill_static | static,
         )
 
     def _write(
