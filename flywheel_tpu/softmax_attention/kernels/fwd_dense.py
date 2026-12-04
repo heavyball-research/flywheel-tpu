@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dense (batch) forward kernels: the static schedule and the runtime causal
-offset one, and their main loop."""
+"""Dense forward kernels: static and runtime causal offset schedules."""
+
+# Both kernels run one main loop, dense_fwd_body.
 
 import dataclasses
 from collections.abc import Callable, Sequence
@@ -76,9 +77,9 @@ from flywheel_tpu.softmax_attention.fwd_call import (
     staged_shape,
 )
 from flywheel_tpu.softmax_attention.inputs import ROTARY_TOKEN_AXIS, pad_axis
+from flywheel_tpu.softmax_attention.mxu.config import dense_has_checked_units
 from flywheel_tpu.softmax_attention.mxu.kernels.dense import (
     CheckRefs,
-    dense_has_checked_units,
     make_dense_mxu_loop,
 )
 from flywheel_tpu.softmax_attention.mxu.pipeline import FRAGMENT_ROWS
@@ -95,26 +96,26 @@ from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
 
 
 def flash_fwd_kernel(
-    *refs: jax.Array,
+    *refs: jax.Ref,
     traits: FwdTraits,
     variant: Variant,
     dense_params: DenseFwdParams,
     num_valid_keys: int | None = None,
 ) -> None:
     if variant.has_sinks:
-        sinks_ref, q_hbm, k_hbm, v_hbm, *refs = refs
+        sinks_smem_ref, q_hbm_ref, k_hbm_ref, v_hbm_ref, *refs = refs
     else:
-        sinks_ref = None
-        q_hbm, k_hbm, v_hbm, *refs = refs
+        sinks_smem_ref = None
+        q_hbm_ref, k_hbm_ref, v_hbm_ref, *refs = refs
     dense_fwd_body(
         traits,
         variant,
         make_dense_fwd_schedule(dense_params),
-        q_hbm,
-        k_hbm,
-        v_hbm,
+        q_hbm_ref,
+        k_hbm_ref,
+        v_hbm_ref,
         refs,
-        operands=VariantOperands(sinks_ref=sinks_ref),
+        operands=VariantOperands(sinks_smem_ref=sinks_smem_ref),
         num_valid_keys=num_valid_keys,
     )
 
@@ -123,10 +124,10 @@ def dense_fwd_body(
     traits: FwdTraits,
     variant: Variant,
     schedule: FwdSchedule,
-    q_hbm: jax.Array,
-    k_hbm: jax.Array,
-    v_hbm: jax.Array,
-    refs: Sequence[jax.Array],
+    q_hbm_ref: jax.Ref,
+    k_hbm_ref: jax.Ref,
+    v_hbm_ref: jax.Ref,
+    refs: Sequence[jax.Ref],
     *,
     operands: VariantOperands,
     num_valid_keys: int | None = None,
@@ -141,10 +142,10 @@ def dense_fwd_body(
     mxu/kernels/dense.py's DenseMxuLoop instead. The varlen and paged
     builds run their own loops (kernels/fwd_varlen.py, kernels/fwd_paged.py).
 
-    operands.sinks_ref is None or an SMEM (nheads,) float32 of per-head sink
-    logits in log2 units, one per sequence head (flat q head f reads
-    f % nheads, or f // heads_outer_batch heads-outer), each added to its
-    head's softmax denominator. num_valid_keys is an explicit MXU build's kv
+    operands.sinks_smem_ref is None or an SMEM (nheads,) float32 of
+    per-head sink logits in log2 units, one per sequence head (flat q head f
+    reads f % nheads, or f // heads_outer_batch heads-outer), each added to
+    its head's softmax denominator. num_valid_keys is an explicit MXU build's kv
     keys before the padding to whole blocks; None when the mask shows no
     padded key to an unpadded q row (shows_padded_keys).
     """
@@ -168,79 +169,88 @@ def dense_fwd_body(
 
     remaining_refs = list(refs)
     if rotary_dim:
-        rotary_q_hbm = remaining_refs.pop(0)
-        rotary_k_hbm = remaining_refs.pop(0) if rotary_k else None
+        rotary_q_hbm_ref = remaining_refs.pop(0)
+        rotary_k_hbm_ref = remaining_refs.pop(0) if rotary_k else None
     else:
-        rotary_q_hbm = rotary_k_hbm = None
-    o_hbm = remaining_refs.pop(0)
-    lse_hbm = remaining_refs.pop(0) if return_lse else None
-    q_buf = remaining_refs.pop(0)
-    k_buf, v_buf = remaining_refs.pop(0), remaining_refs.pop(0)
+        rotary_q_hbm_ref = rotary_k_hbm_ref = None
+    o_hbm_ref = remaining_refs.pop(0)
+    lse_hbm_ref = remaining_refs.pop(0) if return_lse else None
+    q_vmem_ref = remaining_refs.pop(0)
+    k_vmem_ref, v_vmem_ref = remaining_refs.pop(0), remaining_refs.pop(0)
     if rotary_dim:
-        rotary_q_buf = remaining_refs.pop(0)
-        rotary_k_buf = remaining_refs.pop(0) if rotary_k else None
+        rotary_q_vmem_ref = remaining_refs.pop(0)
+        rotary_k_vmem_ref = remaining_refs.pop(0) if rotary_k else None
     else:
-        rotary_q_buf = rotary_k_buf = None
+        rotary_q_vmem_ref = rotary_k_vmem_ref = None
     if return_lse:
-        *pipeline_refs, lse_stage = remaining_refs
+        *pipeline_refs, lse_stage_vmem_ref = remaining_refs
     else:
-        pipeline_refs, lse_stage = remaining_refs, None
+        pipeline_refs, lse_stage_vmem_ref = remaining_refs, None
     if traits.uses_mxu_pipeline and dense_has_checked_units(
         schedule.num_kv_blocks, bq // FRAGMENT_ROWS
     ):
-        *pipeline_refs, checkpoint_sum, checkpoint_o, unit_guard = pipeline_refs
-        check_refs = CheckRefs(checkpoint_sum, checkpoint_o, unit_guard)
+        (
+            *pipeline_refs,
+            checkpoint_sum_vmem_ref,
+            checkpoint_o_vmem_ref,
+            unit_guard_smem_ref,
+        ) = pipeline_refs
+        check_refs = CheckRefs(
+            checkpoint_sum_vmem_ref, checkpoint_o_vmem_ref, unit_guard_smem_ref
+        )
     else:
         check_refs = None
     if traits.uses_mxu_pipeline:
-        *pipeline_refs, row_end_sum = pipeline_refs
+        *pipeline_refs, row_end_sum_vmem_ref = pipeline_refs
     # Note (david): the exact unpack pins this variable-arity tail against
     # dense_scratch_shapes's scratch list; a silent mismatch would shift every
     # ref.
     (
-        o_stage,
-        row_max_scratch,
-        row_sum_scratch,
-        o_scratch,
-        pending_probs,
-        pending_v,
-        guard_smem,
-        parity_smem,
-        pending_smem,
-        sems,
+        o_stage_vmem_ref,
+        row_max_vmem_ref,
+        row_sum_vmem_ref,
+        o_vmem_ref,
+        pending_probs_vmem_ref,
+        pending_v_vmem_ref,
+        guard_smem_ref,
+        parity_smem_ref,
+        pending_fields_smem_ref,
+        dma_sems,
     ) = pipeline_refs
     state = RowStateRefs(
-        row_max=row_max_scratch,
-        row_sum=row_sum_scratch,
-        o=o_scratch,
-        parity=parity_smem,
-        guard=guard_smem,
+        row_max_vmem_ref=row_max_vmem_ref,
+        row_sum_vmem_ref=row_sum_vmem_ref,
+        o_vmem_ref=o_vmem_ref,
+        parity_smem_ref=parity_smem_ref,
+        guard_smem_ref=guard_smem_ref,
     )
     pending = PendingPVRefs(
-        probs=pending_probs, v=pending_v, fields=pending_smem
+        probs_vmem_ref=pending_probs_vmem_ref,
+        v_vmem_ref=pending_v_vmem_ref,
+        fields_smem_ref=pending_fields_smem_ref,
     )
     out_refs = OutRefs(
-        o_hbm=o_hbm,
-        o_stage=o_stage,
-        lse_hbm=lse_hbm,
-        lse_stage=lse_stage,
-        sems=sems,
+        o_hbm_ref=o_hbm_ref,
+        o_stage_vmem_ref=o_stage_vmem_ref,
+        lse_hbm_ref=lse_hbm_ref,
+        lse_stage_vmem_ref=lse_stage_vmem_ref,
+        dma_sems=dma_sems,
     )
     q_refs = QRefs(
-        hbm=q_hbm,
-        buf=q_buf,
-        rotary_hbm=rotary_q_hbm,
-        rotary_buf=rotary_q_buf,
-        sems=sems,
+        hbm_ref=q_hbm_ref,
+        vmem_ref=q_vmem_ref,
+        rotary_hbm_ref=rotary_q_hbm_ref,
+        rotary_vmem_ref=rotary_q_vmem_ref,
+        dma_sems=dma_sems,
     )
     kv_refs = KVRefs(
-        k_hbm=k_hbm,
-        v_hbm=v_hbm,
-        k_buf=k_buf,
-        v_buf=v_buf,
-        rotary_hbm=rotary_k_hbm,
-        rotary_buf=rotary_k_buf,
-        sems=sems,
+        k_hbm_ref=k_hbm_ref,
+        v_hbm_ref=v_hbm_ref,
+        k_vmem_ref=k_vmem_ref,
+        v_vmem_ref=v_vmem_ref,
+        rotary_hbm_ref=rotary_k_hbm_ref,
+        rotary_vmem_ref=rotary_k_vmem_ref,
+        dma_sems=dma_sems,
     )
 
     has_static_mask = window != (None, None)
@@ -274,7 +284,7 @@ def dense_fwd_body(
     # A dense build has no per-seq bounds rows.
     mask = ScoreMask(
         causal_offset=causal_offset,
-        bounds=None,
+        bounds_vmem_ref=None,
         has_q_span=False,
         defers_row_start=defers_row_start,
     )
@@ -294,7 +304,13 @@ def dense_fwd_body(
             operands=operands,
             schedule=schedule,
             kv_refs=kv_refs,
-            loop_refs=(q_refs, out_refs, state, row_end_sum, check_refs),
+            loop_refs=(
+                q_refs,
+                out_refs,
+                state,
+                row_end_sum_vmem_ref,
+                check_refs,
+            ),
             num_valid_keys=num_valid_keys,
         )
     else:
@@ -335,7 +351,7 @@ def dense_fwd_body(
         # never replays another. The parity is re-read from SMEM at every use:
         # held as a loop value it lengthened every copy's schedule by about 30%
         # (v6e, 512 x 512 paged: 3537 against 2872 bundles).
-        parity_smem[0] = lax.rem(row_parity + kv - lo, 2)
+        parity_smem_ref[0] = lax.rem(row_parity + kv - lo, 2)
 
         first_next_row_desc, second_ahead_desc = ahead
         ahead_desc = select_desc(
@@ -350,7 +366,7 @@ def dense_fwd_body(
             is_ahead_fresh > 0, lax.rem(next_slot + 1, NUM_KV_STAGES), next_slot
         )
         for g in range(head_fold):
-            guard_smem[g] = 0
+            guard_smem_ref[g] = 0
 
         @pl.when(is_fresh > 0)
         def _wait_fresh_block():
@@ -515,7 +531,11 @@ def dense_fwd_body(
             # reads only scratch.
             if rotary_dim and rotary_k:
                 rotate_staged(
-                    traits, kv_refs.k_buf, kv_refs.rotary_buf, kv_slot, bkv
+                    traits,
+                    kv_refs.k_vmem_ref,
+                    kv_refs.rotary_vmem_ref,
+                    kv_slot,
+                    bkv,
                 )
             # Note (david): a path that loads every block starts the block two
             # ahead inside the copy, where the page DMAs' scalar work rides the
@@ -549,7 +569,7 @@ def dense_fwd_body(
 
             for g in range(head_fold):
 
-                @pl.when(guard_smem[g] > 0)
+                @pl.when(guard_smem_ref[g] > 0)
                 def _recover(g=g):
                     _run_schedule(
                         is_causal,
@@ -667,7 +687,7 @@ def dense_fwd_body(
             traits, variant, operands, schedule, state, out_refs, g, finish
         )
 
-        @pl.when(pending_smem[PENDING_WRITE_PARITY] != TRASH_PARITY)
+        @pl.when(pending_fields_smem_ref[PENDING_WRITE_PARITY] != TRASH_PARITY)
         def _drain_pending_pv():
             issue_pending_pv(traits, state, pending)
 
@@ -984,11 +1004,10 @@ def check_dense_sinks(
     elif heads_outer_batch is not None:
         is_valid = sinks.shape == (num_flat_heads // heads_outer_batch,)
     else:
-        is_valid = (
-            sinks.ndim == 1
-            and sinks.shape[0] > 0
-            and num_flat_heads % sinks.shape[0] == 0
-        )
+        is_valid = sinks.ndim == 1
+        if is_valid:
+            (num_sinks,) = sinks.shape
+            is_valid = num_sinks > 0 and num_flat_heads % num_sinks == 0
     if not is_valid:
         raise ValueError(
             "sinks must be (nheads,), one logit per sequence head, for"
@@ -1011,9 +1030,10 @@ def flash_attn_forward(
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     variant.check_sinks_operand(sinks)
     if sinks is not None:
+        num_flat_heads, *_ = q.shape
         check_dense_sinks(
             sinks,
-            q.shape[0],
+            num_flat_heads,
             dense_params.heads_outer_batch,
             traits.token_major,
         )
@@ -1110,24 +1130,26 @@ def run_dense_call(
 
 
 def flash_fwd_runtime_offset_kernel(
-    offset_ref: jax.Array,
-    q_hbm: jax.Array,
-    k_hbm: jax.Array,
-    v_hbm: jax.Array,
-    *refs: jax.Array,
+    # Inputs.
+    offset_smem_ref: jax.Ref,  # [1] i32 runtime causal offset
+    q_hbm_ref: jax.Ref,  # Q operand, full array, pl.ANY
+    k_hbm_ref: jax.Ref,  # K operand, full array, pl.ANY
+    v_hbm_ref: jax.Ref,  # V operand, full array, pl.ANY
+    # Rotary operands, outputs and scratch, in dense_scratch_shapes's order.
+    *refs: jax.Ref,
     traits: FwdTraits,
     variant: Variant,
     dense_params: DenseFwdParams,
     num_valid_keys: int | None = None,
 ) -> None:
-    runtime_offset = offset_ref[0]
+    runtime_offset = offset_smem_ref[0]
     dense_fwd_body(
         traits,
         variant,
         make_runtime_offset_dense_fwd_schedule(dense_params, runtime_offset),
-        q_hbm,
-        k_hbm,
-        v_hbm,
+        q_hbm_ref,
+        k_hbm_ref,
+        v_hbm_ref,
         refs,
         operands=VariantOperands(causal_offset=runtime_offset),
         num_valid_keys=num_valid_keys,

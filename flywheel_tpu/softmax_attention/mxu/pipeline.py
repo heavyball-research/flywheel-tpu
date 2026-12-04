@@ -12,26 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tick schedule of the forward fragment pipeline on explicit MXU ops.
+"""Tick schedule of the forward fragment pipeline on explicit MXU ops."""
 
-On a chip whose MXUs have result accumulators (TPU v7x) a forward main loop
-issues its matmuls itself: MXU 0 runs QK and MXU 1 runs PV. A work item is one
-q fragment (FRAGMENT_ROWS rows of one pipeline head) against one kv tile.
-Tick t issues the QK of item t and runs one later stage of three older items:
-
-    PV issue of item t - pv_issue
-    PV pop and accumulate of item t - pv_pop
-    QK pop and softmax of item t - qk_pop
-
-Item t takes result slot t mod num_slots of each MXU. A loop emits its items
-in segments, one straight-line run of ticks each; the items still in flight
-at a segment's end are its tail. Nothing here knows attention: a FragmentOps
-object reads the operands and folds the results.
-
-An MXU op takes operands MXU_COLUMNS lanes wide. A narrower head_dim is
-zero-padded to that width at issue, and a PV result keeps its first
-head_dim_v columns.
-"""
+# On a chip whose MXUs have result accumulators (TPU v7x) a forward main loop
+# issues its matmuls itself: MXU 0 runs QK and MXU 1 runs PV. A work item is one
+# q fragment (FRAGMENT_ROWS rows of one pipeline head) against one kv tile. Tick
+# t issues the QK of item t and runs one later stage of three older items:
+#
+#     PV issue of item t - pv_issue
+#     PV pop and accumulate of item t - pv_pop
+#     QK pop and softmax of item t - qk_pop
+#
+# Item t takes result slot t mod num_slots of each MXU. A loop emits its items
+# in segments, one straight-line run of ticks each; the items still in flight at
+# a segment's end are its tail. Nothing here knows attention: a FragmentOps
+# object reads the operands and folds the results.
+#
+# An MXU op takes operands MXU_COLUMNS lanes wide. A narrower head_dim is
+# zero-padded to that width at issue, and a PV result keeps its first
+# head_dim_v columns.
 
 import dataclasses
 from collections.abc import Callable, Hashable, Sequence
@@ -56,10 +55,11 @@ STAGING_REGISTER = 0
 
 def pad_to_mxu_width(operand: jax.Array) -> jax.Array:
     """operand with zero lanes appended up to MXU_COLUMNS."""
-    missing_lanes = MXU_COLUMNS - operand.shape[-1]
+    num_rows, width = operand.shape
+    missing_lanes = MXU_COLUMNS - width
     if not missing_lanes:
         return operand
-    zeros = jnp.zeros((operand.shape[0], missing_lanes), operand.dtype)
+    zeros = jnp.zeros((num_rows, missing_lanes), operand.dtype)
     return jnp.concatenate([operand, zeros], axis=-1)
 
 
@@ -439,19 +439,21 @@ class MxuPipeline:
     the kernel body."""
 
     delays: PipelineDelays
-    qk_slots: tuple[jax.Array, ...]
-    pv_slots: tuple[jax.Array, ...]
+    # num_slots result slots of [FRAGMENT_ROWS, MXU_COLUMNS] f32 each, in the
+    # accumulators of QK_MXU and of PV_MXU.
+    qk_slot_refs: tuple[jax.Ref, ...]
+    pv_slot_refs: tuple[jax.Ref, ...]
     head_dim_v: int
     has_mode_free_accumulate: bool = False
 
     def __post_init__(self) -> None:
-        assert len(self.qk_slots) == len(self.pv_slots)
+        assert len(self.qk_slot_refs) == len(self.pv_slot_refs)
         assert is_mxu_head_dim(self.head_dim_v), self.head_dim_v
         assert PipelineShape(self.delays, self.num_slots).has_enough_slots
 
     @property
     def num_slots(self) -> int:
-        return len(self.qk_slots)
+        return len(self.qk_slot_refs)
 
     @classmethod
     def allocate(
@@ -473,11 +475,11 @@ class MxuPipeline:
             delays=shape.delays,
             head_dim_v=head_dim_v,
             has_mode_free_accumulate=has_mode_free_accumulate,
-            qk_slots=tuple(
+            qk_slot_refs=tuple(
                 jax.empty_ref(slot_type, memory_space=pltpu.ACC(QK_MXU))
                 for _ in range(shape.num_slots)
             ),
-            pv_slots=tuple(
+            pv_slot_refs=tuple(
                 jax.empty_ref(slot_type, memory_space=pltpu.ACC(PV_MXU))
                 for _ in range(shape.num_slots)
             ),
@@ -485,7 +487,7 @@ class MxuPipeline:
 
     def idle_state(self) -> PipelineState:
         """The state with nothing in flight."""
-        empty_probs = jnp.zeros(self.qk_slots[0].shape, jnp.bfloat16)
+        empty_probs = jnp.zeros(self.qk_slot_refs[0].shape, jnp.bfloat16)
         return PipelineState(
             probs=(empty_probs,) * self.delays.num_carried_probs, tail=None
         )
@@ -565,7 +567,7 @@ class MxuPipeline:
         assert count <= self.num_slots - self.delays.qk_pop, count
         first = tail.end_slot(self.num_slots)
         return tuple(
-            self.qk_slots[(first + offset) % self.num_slots]
+            self.qk_slot_refs[(first + offset) % self.num_slots]
             for offset in range(count)
         )
 
@@ -646,7 +648,7 @@ class MxuPipeline:
         """The probabilities a segment of num_ticks ticks leaves between
         softmax and PV issue; a tick that holds no item carries zeros."""
         delays = self.delays
-        empty_probs = jnp.zeros(self.qk_slots[0].shape, jnp.bfloat16)
+        empty_probs = jnp.zeros(self.qk_slot_refs[0].shape, jnp.bfloat16)
         return tuple(
             probs[tick] if tick in by_tick else empty_probs
             for tick in range(
@@ -676,27 +678,27 @@ class MxuPipeline:
         issued = by_tick.get(tick)
         if issued is not None:
             pltpu.matmul_acc_lhs(
-                self.qk_slots[issued.slot],
+                self.qk_slot_refs[issued.slot],
                 pad_to_mxu_width(issued.ops.q_fragment(issued.item)),
                 _load_register(issued),
             )
         weighted = by_tick.get(tick - delays.pv_issue)
         if weighted is not None:
             pltpu.matmul_acc_lhs(
-                self.pv_slots[weighted.slot],
+                self.pv_slot_refs[weighted.slot],
                 probs.pop(weighted.tick),
                 _load_register(weighted),
             )
         finished = by_tick.get(tick - delays.pv_pop)
         if finished is not None:
-            weighted_values = pltpu.matmul_pop(self.pv_slots[finished.slot])
+            weighted_values = pltpu.matmul_pop(self.pv_slot_refs[finished.slot])
             finished.ops.accumulate(
                 finished.item, weighted_values[:, : self.head_dim_v]
             )
         scored = by_tick.get(tick - delays.qk_pop)
         if scored is not None:
             probs[scored.tick] = scored.ops.softmax(
-                scored.item, pltpu.matmul_pop(self.qk_slots[scored.slot])
+                scored.item, pltpu.matmul_pop(self.qk_slot_refs[scored.slot])
             )
 
     def _check_slots(self, timeline: Sequence[TimedItem]) -> None:

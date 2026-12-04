@@ -12,18 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read-only varlen forward kernel over a paged KV cache.
+"""Read-only varlen forward kernel over a paged KV cache."""
 
-Each sequence attends its own cache prefix [0, seqused_k[r]), staged page by
-page through its block table row. The cache is one merged (num_pages,
-page_size, cache_heads, head_dim) pool whose token rows interleave the kv
-heads' K and V rows in kv_layout's merged order. Every head group is one kv
-head, which stages only the u32 word rows of each page that hold its K and
-V, and whose q heads are stacked over the rows of every score fragment.
-
-On a chip with MXU accumulators a head_dim 128 or 256 build runs its
-fragments on the explicit MXU pipeline instead (mxu/kernels/paged.py).
-"""
+# Each sequence attends its own cache prefix [0, seqused_k[r]), staged page by
+# page through its block table row. The cache is one merged (num_pages,
+# page_size, cache_heads, head_dim) pool whose token rows interleave the kv
+# heads' K and V rows in kv_layout's merged order. Every head group is one kv
+# head, which stages only the u32 word rows of each page that hold its K and V,
+# and whose q heads are stacked over the rows of every score fragment.
+#
+# On a chip with MXU accumulators a head_dim 128 or 256 build runs its fragments
+# on the explicit MXU pipeline instead (mxu/kernels/paged.py).
 
 from collections.abc import Sequence
 from functools import partial
@@ -99,19 +98,20 @@ from flywheel_tpu.softmax_attention.kv_layout import (
     resolve_merged_kv_heads,
     staged_words,
 )
-from flywheel_tpu.softmax_attention.mxu.kernels.paged import (
+from flywheel_tpu.softmax_attention.mxu.config import (
     block_ring,
-    paged_mxu_block_sizes,
-    paged_mxu_fwd_body,
-    paged_uses_mxu_pipeline,
-)
-from flywheel_tpu.softmax_attention.mxu.pipeline import FRAGMENT_ROWS
-from flywheel_tpu.softmax_attention.mxu.row_state import (
-    NUM_CHECKPOINTS,
     mxu_row_layout,
     num_row_states,
+    paged_mxu_block_sizes,
+    paged_uses_mxu_pipeline,
     pivot_kept_rows,
 )
+from flywheel_tpu.softmax_attention.mxu.kernels.paged import (
+    paged_mxu_fwd_body,
+    stream_state_words,
+)
+from flywheel_tpu.softmax_attention.mxu.pipeline import FRAGMENT_ROWS
+from flywheel_tpu.softmax_attention.mxu.row_state import NUM_CHECKPOINTS
 from flywheel_tpu.softmax_attention.schedule import (
     FwdSchedule,
     ScheduleTableLayout,
@@ -134,23 +134,25 @@ PAGED_HEAD_FOLD = 1
 
 
 def flash_fwd_varlen_paged_kernel(
-    table_ref: jax.Array,
-    block_table_ref: jax.Array,
-    kv_scales_ref: jax.Array,
-    *refs: jax.Array,
+    # Inputs.
+    table_smem_ref: jax.Ref,  # [layout.size] i32 schedule table
+    block_table_smem_ref: jax.Ref,  # flattened block table, i32
+    kv_scales_smem_ref: jax.Ref,  # [2] f32 K and V descales
+    # The sinks (with sinks), Q and cache operands, outputs and scratch.
+    *refs: jax.Ref,
     traits: PagedFwdTraits,
     variant: Variant,
     layout: ScheduleTableLayout,
 ) -> None:
     if variant.has_sinks:
-        sinks_ref, q_hbm, kv_hbm, *refs = refs
+        sinks_smem_ref, q_hbm_ref, kv_hbm_ref, *refs = refs
     else:
-        sinks_ref = None
-        q_hbm, kv_hbm, *refs = refs
+        sinks_smem_ref = None
+        q_hbm_ref, kv_hbm_ref, *refs = refs
     window_left, window_right = variant.window
     schedule = make_paged_fwd_schedule(
-        table_ref,
-        block_table_ref,
+        table_smem_ref,
+        block_table_smem_ref,
         layout=layout,
         num_head_groups=traits.num_head_groups,
         q_heads_per_kv_head=traits.q_heads_per_kv_head,
@@ -164,10 +166,10 @@ def flash_fwd_varlen_paged_kernel(
     )
     # Note (david): K and V share the one merged cache operand. The K and V
     # descales arrive in SMEM, so a new descale value compiles no new kernel.
-    q_scale = variant.descaled_q_scale(kv_scales_ref[0])
-    v_scale = kv_scales_ref[1]
+    q_scale = variant.descaled_q_scale(kv_scales_smem_ref[0])
+    v_scale = kv_scales_smem_ref[1]
     operands = VariantOperands(
-        q_scale=q_scale, v_scale=v_scale, sinks_ref=sinks_ref
+        q_scale=q_scale, v_scale=v_scale, sinks_smem_ref=sinks_smem_ref
     )
     body = paged_mxu_fwd_body if traits.uses_mxu_pipeline else paged_fwd_body
     # The schedule masks each sequence around its own diagonal, so the loop
@@ -176,7 +178,9 @@ def flash_fwd_varlen_paged_kernel(
         traits,
         variant.without_mask(),
         schedule,
-        split_paged_refs(traits, variant.return_lse, q_hbm, kv_hbm, refs),
+        split_paged_refs(
+            traits, variant.return_lse, q_hbm_ref, kv_hbm_ref, refs
+        ),
         operands=operands,
     )
 
@@ -226,7 +230,7 @@ def start_paged_kv_block(
         pltpu.make_async_copy(
             paged_kv_source(kv_refs, physical_page, num_rows, kv_head),
             paged_buffer_tile(kv_refs, slot, page * page_size, num_rows),
-            kv_refs.sems.at[SEM_K, slot],
+            kv_refs.dma_sems.at[SEM_K, slot],
         ).start()
 
 
@@ -247,7 +251,7 @@ def wait_paged_kv_block(
     )
     staged_window = paged_buffer_tile(kv_refs, slot, 0, num_rows)
     pltpu.make_async_copy(
-        staged_window, staged_window, kv_refs.sems.at[SEM_K, slot]
+        staged_window, staged_window, kv_refs.dma_sems.at[SEM_K, slot]
     ).wait()
 
 
@@ -264,7 +268,10 @@ def unpack_paged_block(
     into the K and V planes; V rows from kv_used_end (or past the load extent
     kv_load_end) on unpack as zero."""
     bkv, bkv_compute = traits.bkv, traits.bkv_compute
-    pair_buf, planes = kv_refs.pair_buf, kv_refs.planes
+    pair_vmem_ref, planes_vmem_ref = (
+        kv_refs.pair_vmem_ref,
+        kv_refs.planes_vmem_ref,
+    )
     heads_per_word = kv_refs.heads_per_word
     valid_rows = jnp.clip(
         jnp.minimum(
@@ -292,18 +299,18 @@ def unpack_paged_block(
 
         if traits.paged.is_bitcast_load:
             words = load_staged_words(
-                staged_words(pair_buf, kv_slot),
+                staged_words(pair_vmem_ref, kv_slot),
                 tile * bkv_compute,
                 bkv_compute,
                 1,
             )
-            k_rows, _ = kv_word_halves(words, kv_head, pair_buf.dtype)
+            k_rows, _ = kv_word_halves(words, kv_head, pair_vmem_ref.dtype)
             _, v_rows = kv_word_halves(
-                _valid_only(words), kv_head, pair_buf.dtype
+                _valid_only(words), kv_head, pair_vmem_ref.dtype
             )
         else:
             k_rows, v_rows = (
-                pair_buf[
+                pair_vmem_ref[
                     kv_slot,
                     tile_rows,
                     0,
@@ -319,57 +326,59 @@ def unpack_paged_block(
         # e4m3fn's bias (v6e: 0.356 against 0.349 ms a 1024-token
         # chunk).
         for kv_part, plane_rows in enumerate((k_rows, v_rows)):
-            planes[kv_part, tile_rows, :] = plane_rows.astype(planes.dtype)
+            planes_vmem_ref[kv_part, tile_rows, :] = plane_rows.astype(
+                planes_vmem_ref.dtype
+            )
 
 
 def split_paged_refs(
     traits: PagedFwdTraits,
     return_lse: bool,
-    q_hbm: jax.Array,
-    cache_hbm: jax.Array,
-    refs: Sequence[jax.Array],
+    q_hbm_ref: jax.Ref,
+    cache_hbm_ref: jax.Ref,
+    refs: Sequence[jax.Ref],
 ) -> PagedRefs:
     """Split a paged body's refs: the rotary Q operand, the outputs and the
     scratch, in paged_scratch_shapes's order."""
     rotary_dim = traits.rotary_dim
     remaining_refs = list(refs)
-    rotary_q_hbm = remaining_refs.pop(0) if rotary_dim else None
-    o_hbm = remaining_refs.pop(0)
-    lse_hbm = remaining_refs.pop(0) if return_lse else None
-    q_buf, kv_pair_buf, *remaining_refs = remaining_refs
+    rotary_q_hbm_ref = remaining_refs.pop(0) if rotary_dim else None
+    o_hbm_ref = remaining_refs.pop(0)
+    lse_hbm_ref = remaining_refs.pop(0) if return_lse else None
+    q_vmem_ref, pair_vmem_ref, *remaining_refs = remaining_refs
     if traits.uses_mxu_pipeline:
-        kv_planes = bounds_buf = None
+        planes_vmem_ref = bounds_vmem_ref = None
     else:
         # Note (david): a paged block stages its kv head's K and V rows as a
         # (bkv, 1, kv_word_rows, head_dim) block and unpacks it once into
         # dense K and V planes, so every q tile of the block reads plain
         # tiles.
-        kv_planes, bounds_buf, *remaining_refs = remaining_refs
-    rotary_q_buf = remaining_refs.pop(0) if rotary_dim else None
-    lse_stage = remaining_refs.pop() if return_lse else None
-    o_stage, *row_refs, sems = remaining_refs
+        planes_vmem_ref, bounds_vmem_ref, *remaining_refs = remaining_refs
+    rotary_q_vmem_ref = remaining_refs.pop(0) if rotary_dim else None
+    lse_stage_vmem_ref = remaining_refs.pop() if return_lse else None
+    o_stage_vmem_ref, *row_refs, dma_sems = remaining_refs
     return PagedRefs(
         q_refs=QRefs(
-            hbm=q_hbm,
-            buf=q_buf,
-            rotary_hbm=rotary_q_hbm,
-            rotary_buf=rotary_q_buf,
-            sems=sems,
+            hbm_ref=q_hbm_ref,
+            vmem_ref=q_vmem_ref,
+            rotary_hbm_ref=rotary_q_hbm_ref,
+            rotary_vmem_ref=rotary_q_vmem_ref,
+            dma_sems=dma_sems,
         ),
         kv_refs=PagedKVRefs(
-            cache_hbm=cache_hbm,
-            pair_buf=kv_pair_buf,
-            planes=kv_planes,
-            sems=sems,
+            cache_hbm_ref=cache_hbm_ref,
+            pair_vmem_ref=pair_vmem_ref,
+            planes_vmem_ref=planes_vmem_ref,
+            dma_sems=dma_sems,
         ),
         out_refs=OutRefs(
-            o_hbm=o_hbm,
-            o_stage=o_stage,
-            lse_hbm=lse_hbm,
-            lse_stage=lse_stage,
-            sems=sems,
+            o_hbm_ref=o_hbm_ref,
+            o_stage_vmem_ref=o_stage_vmem_ref,
+            lse_hbm_ref=lse_hbm_ref,
+            lse_stage_vmem_ref=lse_stage_vmem_ref,
+            dma_sems=dma_sems,
         ),
-        bounds_buf=bounds_buf,
+        bounds_vmem_ref=bounds_vmem_ref,
         row_refs=row_refs,
     )
 
@@ -400,9 +409,9 @@ def paged_fwd_body(
     count tokens per head. A paged fp8 cache is widened to bf16 K and V
     planes, and V's descale multiplies the output.
 
-    operands.sinks_ref is None or an SMEM (nheads,) float32 of per-head sink
-    logits in log2 units, one per sequence head (flat q head f reads
-    f % nheads), each added to its head's softmax denominator.
+    operands.sinks_smem_ref is None or an SMEM (nheads,) float32 of
+    per-head sink logits in log2 units, one per sequence head (flat q head f
+    reads f % nheads), each added to its head's softmax denominator.
     """
     assert schedule.q_token is not None and schedule.kv_page is not None
     assert schedule.heads_outer_batch is None, schedule.heads_outer_batch
@@ -420,35 +429,39 @@ def paged_fwd_body(
     assert not (rotary_dim and traits.rotary_k), traits
     variant.check_operands(operands)
     return_lse = variant.return_lse
-    sinks_ref = operands.sinks_ref
+    sinks_smem_ref = operands.sinks_smem_ref
 
     q_refs, kv_refs = paged_refs.q_refs, paged_refs.kv_refs
-    out_refs, bounds_buf = paged_refs.out_refs, paged_refs.bounds_buf
+    out_refs, bounds_vmem_ref = paged_refs.out_refs, paged_refs.bounds_vmem_ref
     if return_lse:
-        lse_stage = out_refs.lse_stage
-        lse_stage[...] = jnp.zeros(lse_stage.shape, jnp.float32)
+        lse_stage_vmem_ref = out_refs.lse_stage_vmem_ref
+        lse_stage_vmem_ref[...] = jnp.zeros(
+            lse_stage_vmem_ref.shape, jnp.float32
+        )
     # Note (david): the exact unpack pins this variable-arity tail against
     # paged_scratch_shapes's scratch list; a silent mismatch would shift every
     # ref.
     (
-        row_max_scratch,
-        row_sum_scratch,
-        o_scratch,
-        pending_probs,
-        pending_v,
-        guard_smem,
-        parity_smem,
-        pending_smem,
+        row_max_vmem_ref,
+        row_sum_vmem_ref,
+        o_vmem_ref,
+        pending_probs_vmem_ref,
+        pending_v_vmem_ref,
+        guard_smem_ref,
+        parity_smem_ref,
+        pending_fields_smem_ref,
     ) = paged_refs.row_refs
     state = RowStateRefs(
-        row_max=row_max_scratch,
-        row_sum=row_sum_scratch,
-        o=o_scratch,
-        parity=parity_smem,
-        guard=guard_smem,
+        row_max_vmem_ref=row_max_vmem_ref,
+        row_sum_vmem_ref=row_sum_vmem_ref,
+        o_vmem_ref=o_vmem_ref,
+        parity_smem_ref=parity_smem_ref,
+        guard_smem_ref=guard_smem_ref,
     )
     pending = PendingPVRefs(
-        probs=pending_probs, v=pending_v, fields=pending_smem
+        probs_vmem_ref=pending_probs_vmem_ref,
+        v_vmem_ref=pending_v_vmem_ref,
+        fields_smem_ref=pending_fields_smem_ref,
     )
 
     num_head_groups = schedule.num_head_groups
@@ -460,7 +473,7 @@ def paged_fwd_body(
     defers_row_start = schedule.has_q_span
     mask = ScoreMask(
         causal_offset=variant.mask_offset(operands),
-        bounds=bounds_buf,
+        bounds_vmem_ref=bounds_vmem_ref,
         has_q_span=schedule.has_q_span,
         defers_row_start=defers_row_start,
     )
@@ -532,7 +545,7 @@ def paged_fwd_body(
         # never replays another. The parity is re-read from SMEM at every use:
         # held as a loop value it lengthened every copy's schedule by about 30%
         # (v6e, 512 x 512 paged: 3537 against 2872 bundles).
-        parity_smem[0] = lax.rem(row_parity + kv - lo, 2)
+        parity_smem_ref[0] = lax.rem(row_parity + kv - lo, 2)
 
         first_next_row_desc, second_ahead_desc = ahead
         ahead_desc = _select_desc(
@@ -542,7 +555,7 @@ def paged_fwd_body(
         )
         ahead_slot = lax.rem(next_slot + 1, NUM_KV_STAGES)
         for g in range(head_fold):
-            guard_smem[g] = 0
+            guard_smem_ref[g] = 0
 
         _wait_block_data(block_desc, kv_slot)
 
@@ -675,7 +688,7 @@ def paged_fwd_body(
                             traits,
                             state,
                             g,
-                            row_sum_scratch[
+                            row_sum_vmem_ref[
                                 new_parity, pl.ds(g * group_bq, group_bq), :
                             ],
                             True,
@@ -779,7 +792,7 @@ def paged_fwd_body(
             _run_schedule(apply_bounds, skips_dead_tiles)
             for g in range(head_fold):
 
-                @pl.when(guard_smem[g] > 0)
+                @pl.when(guard_smem_ref[g] > 0)
                 def _recover(g=g):
                     _run_schedule(apply_bounds, skips_dead_tiles, static_g=g)
                     if g == pending_frag.g:
@@ -815,7 +828,7 @@ def paged_fwd_body(
 
             @pl.when(jnp.logical_and(needs_any_mask, skips_dead_tiles))
             def _run_live_tile_block():
-                stage_bounds(traits, schedule, bounds_buf, ctx, kv, kv_tok)
+                stage_bounds(traits, schedule, bounds_vmem_ref, ctx, kv, kv_tok)
                 _run_group(apply_bounds=True, skips_dead_tiles=True)
 
         else:
@@ -823,7 +836,7 @@ def paged_fwd_body(
 
         @pl.when(runs_every_tile)
         def _run_masked_block():
-            stage_bounds(traits, schedule, bounds_buf, ctx, kv, kv_tok)
+            stage_bounds(traits, schedule, bounds_vmem_ref, ctx, kv, kv_tok)
             _run_group(apply_bounds=True)
 
         # Note (david): the previous row's last PV ran inside this block's
@@ -941,7 +954,7 @@ def paged_fwd_body(
             parity=lax.rem(row_parity + hi - lo, 2),
         )
         sinks = (
-            head_sinks(traits, sinks_ref, None, base_head)
+            head_sinks(traits, sinks_smem_ref, None, base_head)
             if variant.has_sinks
             else None
         )
@@ -1003,7 +1016,7 @@ def paged_fwd_body(
     # finish its output.
     _, last_row_finish = _carried_finish(row_state)
 
-    @pl.when(pending_smem[PENDING_WRITE_PARITY] != TRASH_PARITY)
+    @pl.when(pending_fields_smem_ref[PENDING_WRITE_PARITY] != TRASH_PARITY)
     def _drain_last_pending_pv():
         issue_pending_pv(traits, state, pending)
 
@@ -1137,7 +1150,11 @@ def paged_row_state_buffers(
             vmem((NUM_CHECKPOINTS, group_bq, NUM_LANES), f32),
             vmem((NUM_CHECKPOINTS, group_bq, head_dim), f32),
             smem(
-                (block_ring(group_bq, block_sizes.block_kv).num_state_words,),
+                (
+                    stream_state_words(
+                        block_ring(group_bq, block_sizes.block_kv)
+                    ),
+                ),
                 jnp.int32,
             ),
             smem((PAGED_HEAD_FOLD,), jnp.int32),
@@ -1251,7 +1268,8 @@ def check_paged_inputs(
     cu_seqlens_q = jnp.asarray(cu_seqlens_q)
     seqused_k = jnp.asarray(seqused_k)
     block_table = jnp.asarray(block_table)
-    batch = cu_seqlens_q.shape[0] - 1
+    num_cu_entries, *_ = cu_seqlens_q.shape
+    batch = num_cu_entries - 1
     if seqused_k.shape != (batch,) or not jnp.issubdtype(
         seqused_k.dtype, jnp.integer
     ):
@@ -1259,12 +1277,15 @@ def check_paged_inputs(
             f"seqused_k must be a ({batch},) integer array; got"
             f" {seqused_k.shape} {seqused_k.dtype}."
         )
-    if (
-        block_table.ndim != 2
-        or block_table.shape[0] != batch
-        or block_table.shape[1] == 0
-        or not jnp.issubdtype(block_table.dtype, jnp.integer)
-    ):
+    is_block_table_valid = block_table.ndim == 2
+    if is_block_table_valid:
+        table_batch, max_pages_per_seq = block_table.shape
+        is_block_table_valid = (
+            table_batch == batch
+            and max_pages_per_seq > 0
+            and jnp.issubdtype(block_table.dtype, jnp.integer)
+        )
+    if not is_block_table_valid:
         raise ValueError(
             f"block_table must be a (batch={batch}, max_pages_per_seq >= 1)"
             f" integer array; got {block_table.shape} {block_table.dtype}."
@@ -1452,7 +1473,7 @@ def flash_attn_varlen_paged(
     cu_seqlens_q = jnp.asarray(cu_seqlens_q)
     seqused_k = jnp.asarray(seqused_k)
     block_table = jnp.asarray(block_table)
-    pages_per_seq = block_table.shape[1]
+    _, pages_per_seq, *_ = block_table.shape
     capacity = pages_per_seq * page_size
     gqa_fold = num_q_heads // num_kv_heads
     bq = block_sizes.block_q

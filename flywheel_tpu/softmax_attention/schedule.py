@@ -12,13 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Block schedules driving the kernels' nested loops.
+"""Block schedules driving the kernels' nested loops."""
 
-The dense schedules derive block coordinates, bounds and flags from loop
-indices by scalar arithmetic. The per-seq (varlen) schedules read them from an
-SMEM table the wrapper builds from the cu_seqlens, one row per q block.
-In-kernel integer division uses jnp's floor semantics.
-"""
+# The dense schedules derive block coordinates, bounds and flags from loop
+# indices by scalar arithmetic. The per-seq (varlen) schedules read them from an
+# SMEM table the wrapper builds from the cu_seqlens, one row per q block.
+# In-kernel integer division uses jnp's floor semantics.
 
 import dataclasses
 import math
@@ -542,7 +541,8 @@ def per_seq_schedule_rows(
     cu_q = jnp.asarray(cu_seqlens_q, jnp.int32)
     kv_start = jnp.asarray(kv_start, jnp.int32)
     kv_end = jnp.asarray(kv_end, jnp.int32)
-    batch = cu_q.shape[0] - 1
+    num_cu_entries, *_ = cu_q.shape
+    batch = num_cu_entries - 1
     q_lens = jnp.diff(cu_q)
     splits_rows = max_kept_rows is not None and max_kept_rows < bq
     if splits_rows:
@@ -720,7 +720,7 @@ def mxu_row_groups(
     """
     num_slots, unit = tiles.start_tiles, tiles.unit_tiles
     assert 1 <= group_rows <= num_slots, (group_rows, num_slots)
-    size = row_tiles.shape[0]
+    size, *_ = row_tiles.shape
     rows = jnp.arange(size, dtype=jnp.int32)
     is_real = rows < num_rows
     is_short = jnp.logical_and(row_tiles == 1, is_real)
@@ -836,9 +836,10 @@ def pack_per_seq_table(
         num_groups = groups.pop("num_groups")
         row_fields += MXU_ROW_FIELDS + MXU_GROUP_FIELDS
         fields = dict(fields, **groups)
+    num_table_rows, *_ = rows.seq_idx.shape
     layout = ScheduleTableLayout(
         fields=row_fields,
-        num_rows=rows.seq_idx.shape[0],
+        num_rows=num_table_rows,
         constants=constants,
     )
     table = pack_schedule_table(
@@ -920,7 +921,7 @@ def paged_schedule_table(
 
 
 def make_per_seq_fwd_schedule(
-    table_ref: jax.Array,
+    table_ref: jax.Ref,
     *,
     layout: ScheduleTableLayout,
     num_head_groups: int,
@@ -1024,8 +1025,8 @@ def make_per_seq_fwd_schedule(
 
 
 def make_paged_fwd_schedule(
-    table_ref: jax.Array,
-    block_table_ref: jax.Array,
+    table_ref: jax.Ref,
+    block_table_ref: jax.Ref,
     *,
     layout: ScheduleTableLayout,
     num_head_groups: int,

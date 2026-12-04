@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Merged KV-cache word layout: packing K and V rows into u32 words and
-reading them back."""
+"""Merged KV-cache word layout: K and V rows packed into u32 words."""
+
+# The helpers here pack the rows and read them back.
 
 import jax
 import jax.numpy as jnp
@@ -140,7 +141,7 @@ def kv_word_halves(
 
 
 def load_kv_fragment(
-    kv_stage: jax.Array,
+    kv_stage_ref: jax.Ref,
     slot: jax.Array,
     head_group: int,
     kv_compute_index: int,
@@ -151,29 +152,29 @@ def load_kv_fragment(
     is_bitcast_load: bool,
 ) -> jax.Array:
     """(kv_heads_per_fragment * block_kv_compute, head_dim) bf16 rows of one
-    head group, read from a slot of kv_stage: keys from the K staging buffer,
-    values from the V staging buffer."""
-    head_dim = kv_stage.shape[-1]
+    head group, read from a slot of kv_stage_ref: keys from the K staging
+    buffer, values from the V staging buffer."""
+    *_, head_dim = kv_stage_ref.shape
     compute_start = pl.multiple_of(
         kv_compute_index * block_kv_compute, MIN_BLOCK_KV
     )
     if is_cache_head_major:
-        return kv_stage[
+        return kv_stage_ref[
             slot,
             pl.ds(head_group, 1),
             pl.ds(compute_start, block_kv_compute),
             :,
         ].reshape(block_kv_compute, head_dim)
     elif not is_bitcast_load:
-        return kv_stage[
+        return kv_stage_ref[
             slot,
             pl.ds(compute_start, block_kv_compute),
             pl.ds(head_group, 1),
             :,
         ].reshape(block_kv_compute, head_dim)
     else:
-        word_stride = kv_stage.shape[2]
-        words_ref = staged_words(kv_stage, slot)
+        _, _, word_stride, *_ = kv_stage_ref.shape
+        words_ref = staged_words(kv_stage_ref, slot)
         pair_index = (
             head_group if kv_heads_per_fragment == 2 else head_group // 2
         )
@@ -200,20 +201,20 @@ def bank_safe_word_stride(head_pairs: int) -> int:
     return head_pairs + 1 if head_pairs % 2 == 0 else head_pairs
 
 
-def staged_words(kv_stage: jax.Array, slot: jax.Array) -> jax.Array:
+def staged_words(kv_stage_ref: jax.Ref, slot: jax.Array) -> jax.Ref:
     """A (block_kv * word_stride, head_dim) u32 view of one pair-packed staging
     slot of (stages, block_kv, word_stride, 2, head_dim) bf16; word row
     token * word_stride + pair holds that pair's two heads."""
-    _, block_kv, word_stride, _, head_dim = kv_stage.shape
+    _, block_kv, word_stride, _, head_dim = kv_stage_ref.shape
     return (
-        kv_stage.bitcast(jnp.uint32)
+        kv_stage_ref.bitcast(jnp.uint32)
         .at[slot]
         .reshape(block_kv * word_stride, head_dim)
     )
 
 
 def load_staged_words(
-    words_ref: jax.Array,
+    words_ref: jax.Ref,
     word_start: jax.Array | int,
     num_rows: int,
     stride: int,

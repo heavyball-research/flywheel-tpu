@@ -12,15 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Varlen forward kernel driven by a schedule table built from the cu_seqlens.
+"""Varlen forward kernel driven by a schedule table built from cu_seqlens."""
 
-The per-seq schedule cuts each sequence into its own q blocks, one SMEM table
-row each, and synthesizes its masks in-kernel: the sequence bounds plus the
-causal or window edges around each sequence's own bottom-right diagonal.
-
-On a chip with MXU accumulators a head_dim 256 build runs its fragments on
-the explicit MXU pipeline instead (mxu/kernels/varlen.py).
-"""
+# The per-seq schedule cuts each sequence into its own q blocks, one SMEM table
+# row each, and synthesizes its masks in-kernel: the sequence bounds plus the
+# causal or window edges around each sequence's own bottom-right diagonal.
+#
+# On a chip with MXU accumulators a head_dim 256 build runs its fragments on the
+# explicit MXU pipeline instead (mxu/kernels/varlen.py).
 
 import dataclasses
 from collections.abc import Sequence
@@ -79,13 +78,15 @@ from flywheel_tpu.softmax_attention.fwd_call import (
     rotary_fields,
     staged_shape,
 )
+from flywheel_tpu.softmax_attention.mxu.config import (
+    pivot_kept_rows,
+    varlen_mxu_groups,
+)
 from flywheel_tpu.softmax_attention.mxu.kernels.varlen import (
     run_padded_to_blocks,
     varlen_mxu_fwd_body,
-    varlen_mxu_groups,
     varlen_mxu_scratch_shapes,
 )
-from flywheel_tpu.softmax_attention.mxu.row_state import pivot_kept_rows
 from flywheel_tpu.softmax_attention.schedule import (
     FwdSchedule,
     ScheduleTableLayout,
@@ -99,21 +100,23 @@ from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
 
 
 def flash_fwd_varlen_kernel(
-    table_ref: jax.Array,
-    *refs: jax.Array,
+    # Inputs.
+    table_smem_ref: jax.Ref,  # [layout.size] i32 schedule table
+    # The sinks (with sinks), Q, K and V operands, outputs and scratch.
+    *refs: jax.Ref,
     traits: FwdTraits,
     variant: Variant,
     varlen_sched: VarlenSchedule,
     layout: ScheduleTableLayout,
 ) -> None:
     if variant.has_sinks:
-        sinks_ref, q_hbm, k_hbm, v_hbm, *refs = refs
+        sinks_smem_ref, q_hbm_ref, k_hbm_ref, v_hbm_ref, *refs = refs
     else:
-        sinks_ref = None
-        q_hbm, k_hbm, v_hbm, *refs = refs
+        sinks_smem_ref = None
+        q_hbm_ref, k_hbm_ref, v_hbm_ref, *refs = refs
     left, right = variant.window
     schedule = make_per_seq_fwd_schedule(
-        table_ref,
+        table_smem_ref,
         layout=layout,
         num_head_groups=traits.num_head_groups,
         q_heads_per_kv_head=traits.q_heads_per_kv_head,
@@ -131,11 +134,11 @@ def flash_fwd_varlen_kernel(
         traits,
         variant.without_mask(),
         schedule,
-        q_hbm,
-        k_hbm,
-        v_hbm,
+        q_hbm_ref,
+        k_hbm_ref,
+        v_hbm_ref,
         refs,
-        operands=VariantOperands(sinks_ref=sinks_ref),
+        operands=VariantOperands(sinks_smem_ref=sinks_smem_ref),
     )
 
 
@@ -143,10 +146,10 @@ def varlen_fwd_body(
     traits: FwdTraits,
     variant: Variant,
     schedule: FwdSchedule,
-    q_hbm: jax.Array,
-    k_hbm: jax.Array,
-    v_hbm: jax.Array,
-    refs: Sequence[jax.Array],
+    q_hbm_ref: jax.Ref,
+    k_hbm_ref: jax.Ref,
+    v_hbm_ref: jax.Ref,
+    refs: Sequence[jax.Ref],
     *,
     operands: VariantOperands,
 ) -> None:
@@ -162,9 +165,9 @@ def varlen_fwd_body(
     schedule.packed_q_end as out = 0, lse = -inf, and applies the mask
     itself, so its variant has none.
 
-    operands.sinks_ref is None or an SMEM (nheads,) float32 of per-head sink
-    logits in log2 units, one per sequence head (flat q head f reads
-    f % nheads), each added to its head's softmax denominator.
+    operands.sinks_smem_ref is None or an SMEM (nheads,) float32 of
+    per-head sink logits in log2 units, one per sequence head (flat q head f
+    reads f % nheads), each added to its head's softmax denominator.
     """
     assert traits.is_per_seq and not traits.is_paged, traits
     assert schedule.q_token is not None and schedule.kv_page is None
@@ -186,78 +189,82 @@ def varlen_fwd_body(
     rotary_dim, rotary_k = traits.rotary_dim, traits.rotary_k
     variant.check_operands(operands)
     return_lse = variant.return_lse
-    sinks_ref = operands.sinks_ref
+    sinks_smem_ref = operands.sinks_smem_ref
 
     remaining_refs = list(refs)
     if rotary_dim:
-        rotary_q_hbm = remaining_refs.pop(0)
-        rotary_k_hbm = remaining_refs.pop(0) if rotary_k else None
+        rotary_q_hbm_ref = remaining_refs.pop(0)
+        rotary_k_hbm_ref = remaining_refs.pop(0) if rotary_k else None
     else:
-        rotary_q_hbm = rotary_k_hbm = None
-    o_hbm = remaining_refs.pop(0)
-    lse_hbm = remaining_refs.pop(0) if return_lse else None
-    q_buf = remaining_refs.pop(0)
-    k_buf, v_buf = remaining_refs.pop(0), remaining_refs.pop(0)
-    bounds_buf = remaining_refs.pop(0)
+        rotary_q_hbm_ref = rotary_k_hbm_ref = None
+    o_hbm_ref = remaining_refs.pop(0)
+    lse_hbm_ref = remaining_refs.pop(0) if return_lse else None
+    q_vmem_ref = remaining_refs.pop(0)
+    k_vmem_ref, v_vmem_ref = remaining_refs.pop(0), remaining_refs.pop(0)
+    bounds_vmem_ref = remaining_refs.pop(0)
     if rotary_dim:
-        rotary_q_buf = remaining_refs.pop(0)
-        rotary_k_buf = remaining_refs.pop(0) if rotary_k else None
+        rotary_q_vmem_ref = remaining_refs.pop(0)
+        rotary_k_vmem_ref = remaining_refs.pop(0) if rotary_k else None
     else:
-        rotary_q_buf = rotary_k_buf = None
+        rotary_q_vmem_ref = rotary_k_vmem_ref = None
     if return_lse:
-        *pipeline_refs, lse_stage = remaining_refs
+        *pipeline_refs, lse_stage_vmem_ref = remaining_refs
     else:
-        pipeline_refs, lse_stage = remaining_refs, None
+        pipeline_refs, lse_stage_vmem_ref = remaining_refs, None
     # Note (david): the exact unpack pins this variable-arity tail against
     # varlen_scratch_shapes's scratch list; a silent mismatch would shift every
     # ref.
     (
-        o_stage,
-        row_max_scratch,
-        row_sum_scratch,
-        o_scratch,
-        pending_probs,
-        pending_v,
-        guard_smem,
-        parity_smem,
-        pending_smem,
-        sems,
+        o_stage_vmem_ref,
+        row_max_vmem_ref,
+        row_sum_vmem_ref,
+        o_vmem_ref,
+        pending_probs_vmem_ref,
+        pending_v_vmem_ref,
+        guard_smem_ref,
+        parity_smem_ref,
+        pending_fields_smem_ref,
+        dma_sems,
     ) = pipeline_refs
     state = RowStateRefs(
-        row_max=row_max_scratch,
-        row_sum=row_sum_scratch,
-        o=o_scratch,
-        parity=parity_smem,
-        guard=guard_smem,
+        row_max_vmem_ref=row_max_vmem_ref,
+        row_sum_vmem_ref=row_sum_vmem_ref,
+        o_vmem_ref=o_vmem_ref,
+        parity_smem_ref=parity_smem_ref,
+        guard_smem_ref=guard_smem_ref,
     )
     pending = PendingPVRefs(
-        probs=pending_probs, v=pending_v, fields=pending_smem
+        probs_vmem_ref=pending_probs_vmem_ref,
+        v_vmem_ref=pending_v_vmem_ref,
+        fields_smem_ref=pending_fields_smem_ref,
     )
     out_refs = OutRefs(
-        o_hbm=o_hbm,
-        o_stage=o_stage,
-        lse_hbm=lse_hbm,
-        lse_stage=lse_stage,
-        sems=sems,
+        o_hbm_ref=o_hbm_ref,
+        o_stage_vmem_ref=o_stage_vmem_ref,
+        lse_hbm_ref=lse_hbm_ref,
+        lse_stage_vmem_ref=lse_stage_vmem_ref,
+        dma_sems=dma_sems,
     )
     q_refs = QRefs(
-        hbm=q_hbm,
-        buf=q_buf,
-        rotary_hbm=rotary_q_hbm,
-        rotary_buf=rotary_q_buf,
-        sems=sems,
+        hbm_ref=q_hbm_ref,
+        vmem_ref=q_vmem_ref,
+        rotary_hbm_ref=rotary_q_hbm_ref,
+        rotary_vmem_ref=rotary_q_vmem_ref,
+        dma_sems=dma_sems,
     )
     kv_refs = KVRefs(
-        k_hbm=k_hbm,
-        v_hbm=v_hbm,
-        k_buf=k_buf,
-        v_buf=v_buf,
-        rotary_hbm=rotary_k_hbm,
-        rotary_buf=rotary_k_buf,
-        sems=sems,
+        k_hbm_ref=k_hbm_ref,
+        v_hbm_ref=v_hbm_ref,
+        k_vmem_ref=k_vmem_ref,
+        v_vmem_ref=v_vmem_ref,
+        rotary_hbm_ref=rotary_k_hbm_ref,
+        rotary_vmem_ref=rotary_k_vmem_ref,
+        dma_sems=dma_sems,
     )
     if return_lse:
-        lse_stage[...] = jnp.zeros(lse_stage.shape, jnp.float32)
+        lse_stage_vmem_ref[...] = jnp.zeros(
+            lse_stage_vmem_ref.shape, jnp.float32
+        )
 
     num_head_groups = schedule.num_head_groups
     num_rows = schedule.num_rows
@@ -267,7 +274,7 @@ def varlen_fwd_body(
     defers_row_start = schedule.has_q_span
     mask = ScoreMask(
         causal_offset=variant.mask_offset(operands),
-        bounds=bounds_buf,
+        bounds_vmem_ref=bounds_vmem_ref,
         has_q_span=schedule.has_q_span,
         defers_row_start=defers_row_start,
     )
@@ -318,7 +325,7 @@ def varlen_fwd_body(
         # never replays another. The parity is re-read from SMEM at every use:
         # held as a loop value it lengthened every copy's schedule by about 30%
         # (v6e, 512 x 512 paged: 3537 against 2872 bundles).
-        parity_smem[0] = lax.rem(row_parity + kv - lo, 2)
+        parity_smem_ref[0] = lax.rem(row_parity + kv - lo, 2)
 
         ahead_desc = blocks.ahead_desc(base_head, kv, hi, ctx, ahead)
         is_ahead_fresh = blocks.is_fresh(ahead_desc, next_block_desc).astype(
@@ -328,7 +335,7 @@ def varlen_fwd_body(
             is_ahead_fresh > 0, lax.rem(next_slot + 1, NUM_KV_STAGES), next_slot
         )
         for g in range(head_fold):
-            guard_smem[g] = 0
+            guard_smem_ref[g] = 0
 
         @pl.when(is_fresh > 0)
         def _wait_fresh_block():
@@ -494,7 +501,7 @@ def varlen_fwd_body(
                             traits,
                             state,
                             g,
-                            row_sum_scratch[
+                            row_sum_vmem_ref[
                                 new_parity, pl.ds(g * group_bq, group_bq), :
                             ],
                             True,
@@ -588,7 +595,11 @@ def varlen_fwd_body(
             # reads only scratch.
             if rotary_dim and rotary_k:
                 rotate_staged(
-                    traits, kv_refs.k_buf, kv_refs.rotary_buf, kv_slot, bkv
+                    traits,
+                    kv_refs.k_vmem_ref,
+                    kv_refs.rotary_vmem_ref,
+                    kv_slot,
+                    bkv,
                 )
             # Note (david): a path that loads every block starts the block two
             # ahead inside the copy, where the page DMAs' scalar work rides the
@@ -622,7 +633,7 @@ def varlen_fwd_body(
 
             for g in range(head_fold):
 
-                @pl.when(guard_smem[g] > 0)
+                @pl.when(guard_smem_ref[g] > 0)
                 def _recover(g=g):
                     _run_schedule(
                         guard_recovery=True,
@@ -665,7 +676,7 @@ def varlen_fwd_body(
 
             @pl.when(jnp.logical_and(needs_any_mask, skips_dead_tiles))
             def _run_live_tile_block():
-                stage_bounds(traits, schedule, bounds_buf, ctx, kv, kv_tok)
+                stage_bounds(traits, schedule, bounds_vmem_ref, ctx, kv, kv_tok)
                 _run_group(apply_bounds=True, skips_dead_tiles=True)
 
         else:
@@ -673,7 +684,7 @@ def varlen_fwd_body(
 
         @pl.when(runs_every_tile)
         def _run_masked_block():
-            stage_bounds(traits, schedule, bounds_buf, ctx, kv, kv_tok)
+            stage_bounds(traits, schedule, bounds_vmem_ref, ctx, kv, kv_tok)
             _run_group(apply_bounds=True)
 
         # Note (david): the previous row's last PV ran inside this block's
@@ -773,7 +784,7 @@ def varlen_fwd_body(
             parity=lax.rem(row_parity + hi - lo, 2),
         )
         sinks = (
-            head_sinks(traits, sinks_ref, None, base_head)
+            head_sinks(traits, sinks_smem_ref, None, base_head)
             if variant.has_sinks
             else None
         )
@@ -855,7 +866,7 @@ def varlen_fwd_body(
     # finish its output.
     _, last_row_finish = _carried_finish(row_state)
 
-    @pl.when(pending_smem[PENDING_WRITE_PARITY] != TRASH_PARITY)
+    @pl.when(pending_fields_smem_ref[PENDING_WRITE_PARITY] != TRASH_PARITY)
     def _drain_last_pending_pv():
         issue_pending_pv(traits, state, pending)
 
@@ -1113,11 +1124,10 @@ def check_varlen_sinks(
     """Raise unless sinks is (nheads,), one logit per q head."""
     # Note (deepolar): packed rows carry no batch, so the flat q head is the
     # sequence head itself.
-    num_seq_heads = (
-        q.shape[0]
-        if traits.token_major is None
-        else traits.token_major.num_q_heads
-    )
+    if traits.token_major is None:
+        num_seq_heads, *_ = q.shape
+    else:
+        num_seq_heads = traits.token_major.num_q_heads
     if sinks.shape != (num_seq_heads,):
         raise ValueError(
             f"sinks must be ({num_seq_heads},), one per q head; got"

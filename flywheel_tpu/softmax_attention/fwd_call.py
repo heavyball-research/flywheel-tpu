@@ -12,20 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Wrapper-side pieces the forward kernels share around their pallas_call.
+"""Wrapper-side pieces the forward kernels share around their pallas_call."""
 
-rotary_fields turns prepare_rotary's packed coefficient pair into the
-FwdTraits rotary fields of a dense, varlen or paged build. The dense and
-varlen kernels, which read q, k and v as their own contiguous arrays, also
-share the operand checks against their traits and the shape of a staged q,
-k, v or out scratch buffer.
-"""
+# rotary_fields turns prepare_rotary's packed coefficient pair into the
+# FwdTraits rotary fields of a dense, varlen or paged build. The dense and
+# varlen kernels, which read q, k and v as their own contiguous arrays, also
+# share the operand checks against their traits and the shape of a staged q, k,
+# v or out scratch buffer.
 
 import jax
 import jax.numpy as jnp
 
 from flywheel_tpu.softmax_attention.config import QKVLayout, from_head_minor
 from flywheel_tpu.softmax_attention.traits import FwdTraits
+
+ROTARY_SHAPE_ERROR = "rotary coefficients must be (batch, tokens, head_dim)."
 
 
 def rotary_fields(
@@ -41,28 +42,26 @@ def rotary_fields(
         raise ValueError("rotary must contain Q and K coefficient arrays.")
     rotary_q_coeff, rotary_k_coeff = rotary
     rotary_k = rotary_k_coeff is not None
-    if (
-        rotary_q_coeff.ndim != 3
-        or rotary_q_coeff.shape[0] == 0
-        or (
-            rotary_k
-            and (
-                rotary_k_coeff.ndim != 3
-                or rotary_q_coeff.shape[0] != rotary_k_coeff.shape[0]
-                or rotary_q_coeff.shape[2] != rotary_k_coeff.shape[2]
-            )
+    if rotary_q_coeff.ndim != 3 or (rotary_k and rotary_k_coeff.ndim != 3):
+        raise ValueError(ROTARY_SHAPE_ERROR)
+    rotary_batch, _, rotary_dim = rotary_q_coeff.shape
+    if rotary_k:
+        k_rotary_batch, _, k_rotary_dim = rotary_k_coeff.shape
+        is_k_mismatched = (k_rotary_batch, k_rotary_dim) != (
+            rotary_batch,
+            rotary_dim,
         )
-    ):
-        raise ValueError(
-            "rotary coefficients must be (batch, tokens, head_dim)."
-        )
-    if rotary_q_coeff.shape[2] <= 0 or (
+    else:
+        is_k_mismatched = False
+    if rotary_batch == 0 or is_k_mismatched:
+        raise ValueError(ROTARY_SHAPE_ERROR)
+    if rotary_dim <= 0 or (
         rotary_k and rotary_k_coeff.dtype != rotary_q_coeff.dtype
     ):
         raise ValueError("Invalid rotary dimension or coefficient dtype.")
     return {
-        "rotary_dim": rotary_q_coeff.shape[2],
-        "rotary_batch": rotary_q_coeff.shape[0],
+        "rotary_dim": rotary_dim,
+        "rotary_batch": rotary_batch,
         "rotary_interleaved": rotary_interleaved,
         "rotary_k": rotary_k,
     }
@@ -97,60 +96,62 @@ def check_qkv_operands(
                 f"token-major with batch={batch} expects rank-{expected_rank}"
                 f" q/k/v; got {q.shape=}, {k.shape=}, {v.shape=}."
             )
-        if batch is not None and (q.shape[0] != batch or k.shape[0] != batch):
+        *q_batch, q_seq_len, q_width = q.shape
+        *k_batch, kv_seq_len, k_width = k.shape
+        *_, v_width = v.shape
+        if batch is not None and (q_batch != [batch] or k_batch != [batch]):
             raise ValueError(
                 f"q/k lead with batch={batch}; got {q.shape=}, {k.shape=}."
             )
-        if q.shape[-1] != q_heads_per_row * head_dim_qk:
+        if q_width != q_heads_per_row * head_dim_qk:
             raise ValueError(
-                f"q's fused width {q.shape[-1]} != num_heads {q_heads_per_row}"
+                f"q's fused width {q_width} != num_heads {q_heads_per_row}"
                 f" * head_dim {head_dim_qk}."
             )
-        if k.shape[-1] != kv_heads_per_row * head_dim_qk:
+        if k_width != kv_heads_per_row * head_dim_qk:
             raise ValueError(
-                f"k's fused width {k.shape[-1]} != num_kv_heads"
+                f"k's fused width {k_width} != num_kv_heads"
                 f" {kv_heads_per_row} * head_dim {head_dim_qk}."
             )
-        if v.shape[-1] != kv_heads_per_row * head_dim_v:
+        if v_width != kv_heads_per_row * head_dim_v:
             raise ValueError(
-                f"v's fused width {v.shape[-1]} != num_kv_heads"
+                f"v's fused width {v_width} != num_kv_heads"
                 f" {kv_heads_per_row} * head_dim_v {head_dim_v}."
             )
-        q_seq_len = q.shape[-2]
-        kv_seq_len = k.shape[-2]
     else:
-        q_seq_len = q.shape[1]
-
-        if (
-            q.ndim != 3
-            or q.shape[0] != num_q_heads
-            or q.shape[2] != head_dim_qk
-        ):
-            raise ValueError(
-                f"'query' {q.shape} must be (num_q_heads={num_q_heads}, seq,"
-                f" head_dim={head_dim_qk})."
-            )
-        if v.ndim != 3 or v.shape[2] != head_dim_v:
-            raise ValueError(
-                f"'value' {v.shape} must be (num_kv_heads, seq,"
-                f" head_dim_v={head_dim_v})."
-            )
+        query_error = (
+            f"'query' {q.shape} must be (num_q_heads={num_q_heads}, seq,"
+            f" head_dim={head_dim_qk})."
+        )
+        if q.ndim != 3:
+            raise ValueError(query_error)
+        q_heads, q_seq_len, q_head_dim = q.shape
+        if q_heads != num_q_heads or q_head_dim != head_dim_qk:
+            raise ValueError(query_error)
+        value_error = (
+            f"'value' {v.shape} must be (num_kv_heads, seq,"
+            f" head_dim_v={head_dim_v})."
+        )
+        if v.ndim != 3:
+            raise ValueError(value_error)
+        _, _, v_head_dim = v.shape
+        if v_head_dim != head_dim_v:
+            raise ValueError(value_error)
         if k.ndim != 3:
             raise ValueError(
                 f"Expected 3-dim 'key' tensor. Instead got a {k.ndim}-dim one."
             )
-        if k.shape[2] != head_dim_qk:
+        k_heads, kv_seq_len, k_head_dim = k.shape
+        if k_head_dim != head_dim_qk:
             raise ValueError(
                 f"Expected 'key' head dimension to be: {head_dim_qk}. Instead"
-                f" got: {k.shape[2]}."
+                f" got: {k_head_dim}."
             )
-        if k.shape[0] != num_kv_heads:
+        if k_heads != num_kv_heads:
             raise ValueError(
-                f"'key' has {k.shape[0]} heads but the schedule was built for"
+                f"'key' has {k_heads} heads but the schedule was built for"
                 f" {num_kv_heads} kv heads."
             )
-
-        kv_seq_len = k.shape[1]
     return q_seq_len, kv_seq_len
 
 
@@ -168,12 +169,13 @@ def check_rotary_operands(
     if rotary is None:
         return None, []
     rotary_q_coeff, rotary_k_coeff = rotary
-    if rotary_q_coeff.shape[1] != q_seq_len or (
-        traits.rotary_k and rotary_k_coeff.shape[1] != kv_seq_len
-    ):
-        raise ValueError(
-            "rotary coefficients must be (batch, tokens, head_dim)."
-        )
+    _, num_q_coeff_tokens, _ = rotary_q_coeff.shape
+    covers_k = True
+    if traits.rotary_k:
+        _, num_k_coeff_tokens, _ = rotary_k_coeff.shape
+        covers_k = num_k_coeff_tokens == kv_seq_len
+    if num_q_coeff_tokens != q_seq_len or not covers_k:
+        raise ValueError(ROTARY_SHAPE_ERROR)
     # Note (david): float32 coefficients keep the in-kernel f32 rotation
     # identical to an f32 RoPE computed outside the kernel.
     rotary_dtype = rotary_q_coeff.dtype

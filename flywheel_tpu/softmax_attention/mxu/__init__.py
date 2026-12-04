@@ -12,5 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Explicit MXU pipeline forward path: the tick schedule, its row state and
-the dense, paged and varlen main loops."""
+"""Explicit MXU forward path: tick schedule, row state and main loops."""

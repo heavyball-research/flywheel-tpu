@@ -12,36 +12,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Building blocks of the forward fragment pipeline.
+"""Building blocks of the forward fragment pipeline."""
 
-A forward main loop (kernels/fwd_dense.py's dense_fwd_body,
-kernels/fwd_varlen.py's varlen_fwd_body or kernels/fwd_paged.py's
-paged_fwd_body) runs these at fixed points: the Q and rotary staging copies
-and their in-place rotation, the K and V staging copies, the QK fragment and
-its masks, the online softmax, the PV with its pending-PV hand-off across
-blocks, and a row's output and lse finish. Each takes the build's FwdTraits
-(and Variant, where it calls a hook) plus a small frozen group of the refs it
-reads, so a loop hands over its scratch rather than a helper closing over it:
+# A forward main loop (kernels/fwd_dense.py's dense_fwd_body,
+# kernels/fwd_varlen.py's varlen_fwd_body or kernels/fwd_paged.py's
+# paged_fwd_body) runs these at fixed points: the Q and rotary staging copies
+# and their in-place rotation, the K and V staging copies, the QK fragment and
+# its masks, the online softmax, the PV with its pending-PV hand-off across
+# blocks, and a row's output and lse finish. Each takes the build's FwdTraits
+# (and Variant, where it calls a hook) plus a small frozen group of the refs it
+# reads, so a loop hands over its scratch rather than a helper closing over it:
+#
+# - QRefs: the Q operand, its staging ring and the rotary Q coefficients.
+# - KVRefs / PagedKVRefs: the contiguous K and V streams, or the paged merged
+#   cache with its word staging ring and unpacked K and V planes. Both give a
+#   fragment its V operand through v_tile.
+# - RotaryStream: a Q or K coefficient stream, as QRefs and KVRefs build it.
+# - RowStateRefs: row max, row sum, o accumulator, block parity, guard flags.
+# - PendingPVRefs: the PV a block leaves to the next one.
+# - OutRefs: the o and lse operands, their stages and the DMA semaphores.
+# - PagedRefs: the groups of a paged body, with its row-state refs.
+#
+# More frozen groups carry values rather than refs: ScoreMask, how a build masks
+# its scores, KVBlock, the kv block a fragment belongs to, and SoftmaxPass, how
+# online_softmax treats a copy's fragments. A fragment travels through a
+# pipeline as a Fragment (its coordinates) and a FragmentPV (what its PV needs),
+# both NamedTuples a loop can carry. The loop itself (block descriptors and
+# prefetch, the fragment pipeline copies, the overflow replay, row parity and
+# the deferred row finish) stays with each kernel's driver.
 
-- QRefs: the Q operand, its staging ring and the rotary Q coefficients.
-- KVRefs / PagedKVRefs: the contiguous K and V streams, or the paged merged
-  cache with its word staging ring and unpacked K and V planes. Both give a
-  fragment its V operand through v_tile.
-- RotaryStream: a Q or K coefficient stream, as QRefs and KVRefs build it.
-- RowStateRefs: row max, row sum, o accumulator, block parity, guard flags.
-- PendingPVRefs: the PV a block leaves to the next one.
-- OutRefs: the o and lse operands, their stages and the DMA semaphores.
-- PagedRefs: the groups of a paged body, with its row-state refs.
-
-More frozen groups carry values rather than refs: ScoreMask, how a build
-masks its scores, KVBlock, the kv block a fragment belongs to, and
-SoftmaxPass, how online_softmax treats a copy's fragments. A fragment
-travels through a pipeline as a Fragment (its coordinates) and a FragmentPV
-(what its PV needs), both NamedTuples a loop can carry. The loop
-itself (block descriptors and prefetch, the fragment pipeline copies, the
-overflow replay, row parity and the deferred row finish) stays with each
-kernel's driver.
-"""
+# Dimensions of the ref comments below.
+#   D, Dv      head_dim_qk and head_dim_v
+#   bq, bkv    q rows and kv keys of a block (traits.bq, traits.bkv)
+#   folded_bq  row-state rows of a q block: group_heads * bq
+#   frag_rows, bkv_compute
+#              q rows and kv keys of a compute fragment (traits.frag_rows,
+#              traits.bkv_compute)
+#   *G         a head-group axis, present when group_heads > 1
+#   L          lanes of a row-state row (NUM_LANES): every lane holds the
+#              row's value
+#   slots      the slots of a staging ring, per build (num_stages for Q and
+#              out, NUM_KV_STAGES for contiguous K and V)
+# A staged shape lists the head-dim-minor order; QKVLayout.SEQ_MINOR swaps
+# its last two axes.
 
 import dataclasses
 from collections.abc import Callable
@@ -134,12 +147,12 @@ def carried_finish(finish: RowFinish) -> RowFinish:
 
 def fold_lane(
     traits: FwdTraits,
-    ref: jax.Array,
+    stage_ref: jax.Ref,
     g: jax.Array | int,
     block: int,
     width: int | None,
     layout: QKVLayout,
-) -> tuple[jax.Array, jax.Array | int | None]:
+) -> tuple[jax.Ref, jax.Array | int | None]:
     """Pipeline head g's window of a per-slot staging ref, and the half of its
     lane pair's tile the head holds (None unless the fold is lane-paired).
 
@@ -149,11 +162,14 @@ def fold_lane(
     if traits.is_lane_paired:
         tile_start = (g // traits.heads_per_lane_tile) * NUM_LANES
         return (
-            ref.at[:, pl.ds(tile_start, NUM_LANES)],
+            stage_ref.at[:, pl.ds(tile_start, NUM_LANES)],
             g % traits.heads_per_lane_tile,
         )
     else:
-        return fold_row(ref, g, block, traits.head_fold, layout, width), None
+        return (
+            fold_row(stage_ref, g, block, traits.head_fold, layout, width),
+            None,
+        )
 
 
 def take_half(
@@ -172,9 +188,10 @@ def set_half(
     """value with its lane half half of width lanes replaced by new_half."""
     # Note (david): jnp .at[].set lowers to scatter, which Pallas TPU lacks,
     # so replace the half with a static split + concatenate.
+    *_, value_width = value.shape
     halves = [
         value[..., i * width : (i + 1) * width]
-        for i in range(value.shape[-1] // width)
+        for i in range(value_width // width)
     ]
     halves[half] = new_half
     return jnp.concatenate(halves, axis=-1)
@@ -186,11 +203,11 @@ class RotaryStream:
     ring, the rows a block stages, the heads that share one coefficient
     batch, and the kernel's DMA semaphores with the plane its DMAs signal."""
 
-    hbm: jax.Array
-    buf: jax.Array
+    hbm_ref: jax.Ref  # coefficient operand, full array, pl.ANY
+    vmem_ref: jax.Ref  # [slots, rotary_groups, block, rotary_dim]
     block: int
     heads_per_batch: int
-    sems: jax.Array
+    dma_sems: jax.Ref  # [NUM_SEMS + rotary streams, slots] DMA
     sem_plane: int
 
 
@@ -200,20 +217,20 @@ class QRefs:
     Q coefficient operand and its staging ring (else None), plus the kernel's
     DMA semaphores."""
 
-    hbm: jax.Array
-    buf: jax.Array
-    rotary_hbm: jax.Array | None
-    rotary_buf: jax.Array | None
-    sems: jax.Array
+    hbm_ref: jax.Ref  # Q operand, full array, pl.ANY
+    vmem_ref: jax.Ref  # [slots, *G, bq, D] q dtype
+    rotary_hbm_ref: jax.Ref | None  # Q coefficients, full array, pl.ANY
+    rotary_vmem_ref: jax.Ref | None  # [slots, rotary_groups, bq, rotary_dim]
+    dma_sems: jax.Ref  # [NUM_SEMS + rotary streams, slots] DMA
 
     def rotary_stream(self, traits: FwdTraits) -> RotaryStream:
         """The Q coefficient stream, one bq-row block per q block."""
         return RotaryStream(
-            hbm=self.rotary_hbm,
-            buf=self.rotary_buf,
+            hbm_ref=self.rotary_hbm_ref,
+            vmem_ref=self.rotary_vmem_ref,
             block=traits.bq,
             heads_per_batch=traits.rotary_q_heads,
-            sems=self.sems,
+            dma_sems=self.dma_sems,
             sem_plane=SEM_ROTARY_Q,
         )
 
@@ -228,7 +245,7 @@ def q_copy(
     """The DMA of the q block at (head, tok) into Q staging slot slot."""
     return pltpu.make_async_copy(
         hbm_window(
-            q_refs.hbm,
+            q_refs.hbm_ref,
             head,
             tok,
             traits.bq,
@@ -238,8 +255,8 @@ def q_copy(
             token_major=traits.token_major,
             fold=traits.group_heads,
         ),
-        q_refs.buf.at[slot],
-        q_refs.sems.at[SEM_Q, slot],
+        q_refs.vmem_ref.at[slot],
+        q_refs.dma_sems.at[SEM_Q, slot],
     )
 
 
@@ -259,22 +276,22 @@ def rotary_copies(
             else (head + g) // stream.heads_per_batch
         )
         rows = pl.ds(tok, stream.block)
-        coeff_window = (
-            stream.hbm.at[batch_idx, rows, :]
+        coeff_hbm_ref = (
+            stream.hbm_ref.at[batch_idx, rows, :]
             if traits.is_head_dim_minor
-            else stream.hbm.at[batch_idx, :, rows]
+            else stream.hbm_ref.at[batch_idx, :, rows]
         )
         yield pltpu.make_async_copy(
-            coeff_window,
-            stream.buf.at[slot, g],
-            stream.sems.at[stream.sem_plane, slot],
+            coeff_hbm_ref,
+            stream.vmem_ref.at[slot, g],
+            stream.dma_sems.at[stream.sem_plane, slot],
         )
 
 
 def rotate_token_rows(
     traits: FwdTraits,
-    head_ref: jax.Array,
-    coeff_ref: jax.Array,
+    head_ref: jax.Ref,
+    coeff_ref: jax.Ref,
     num_tokens: int,
 ) -> None:
     """Rotate the num_tokens token rows of head_ref, an explicit MXU build's
@@ -305,28 +322,34 @@ def rotate_token_rows(
 
 def rotate_staged(
     traits: FwdTraits,
-    buf: jax.Array,
-    coeff_buf: jax.Array,
+    stage_vmem_ref: jax.Ref,
+    coeff_vmem_ref: jax.Ref,
     slot: jax.Array | int,
     block: int,
 ) -> None:
-    """Rotate every folded head of staging slot slot of buf in place."""
+    """Rotate every folded head of staging slot slot of stage_vmem_ref in
+    place by the coefficients of coeff_vmem_ref."""
     lane_width_qk = traits.lane_width_qk
     for g in range(traits.head_fold):
         head_ref, half = fold_lane(
-            traits, buf.at[slot], g, block, lane_width_qk, traits.qkv_layout
+            traits,
+            stage_vmem_ref.at[slot],
+            g,
+            block,
+            lane_width_qk,
+            traits.qkv_layout,
         )
         coeff_group = 0 if traits.rotary_groups == 1 else g
         if traits.uses_mxu_pipeline:
             rotate_token_rows(
-                traits, head_ref, coeff_buf.at[slot, coeff_group], block
+                traits, head_ref, coeff_vmem_ref.at[slot, coeff_group], block
             )
             continue
         staged = head_ref[...]
         head_value = take_half(staged, half, lane_width_qk)
         rotated = rotate_tile(
             head_value,
-            coeff_buf[slot, coeff_group],
+            coeff_vmem_ref[slot, coeff_group],
             interleaved=traits.rotary_interleaved,
             head_dim_minor=traits.is_head_dim_minor,
         )
@@ -345,10 +368,10 @@ def rotate_gqa_folded_q(
     # Note (david): the gqa-folded heads share the paged build's one Q
     # coefficient plane, and a rolled loop keeps one copy of the rotation.
     def _rotate_head(h, carry):
-        head_ref = q_refs.buf.at[slot, h]
+        head_ref = q_refs.vmem_ref.at[slot, h]
         head_ref[...] = rotate_tile(
             head_ref[...],
-            q_refs.rotary_buf[slot, 0],
+            q_refs.rotary_vmem_ref[slot, 0],
             interleaved=traits.rotary_interleaved,
             head_dim_minor=traits.is_head_dim_minor,
         )
@@ -387,7 +410,7 @@ def wait_rotated_q_row(
             rotate_gqa_folded_q(traits, q_refs, slot)
         else:
             rotate_staged(
-                traits, q_refs.buf, q_refs.rotary_buf, slot, traits.bq
+                traits, q_refs.vmem_ref, q_refs.rotary_vmem_ref, slot, traits.bq
             )
 
 
@@ -405,7 +428,7 @@ def wait_q_row(
     # row, so scaling it here replaces an HBM pre-scaled Q copy with the
     # same f32 multiply and cast, leaving the logits unchanged.
     if variant.scales_q(operands):
-        q_ref = q_refs.buf.at[slot]
+        q_ref = q_refs.vmem_ref.at[slot]
         q_ref[...] = variant.transform_q(q_ref[...], operands)
 
 
@@ -446,22 +469,22 @@ class KVRefs:
     and, under a rotary K, the K coefficient operand and its staging ring
     (else None), plus the kernel's DMA semaphores."""
 
-    k_hbm: jax.Array
-    v_hbm: jax.Array
-    k_buf: jax.Array
-    v_buf: jax.Array
-    rotary_hbm: jax.Array | None
-    rotary_buf: jax.Array | None
-    sems: jax.Array
+    k_hbm_ref: jax.Ref  # K operand, full array, pl.ANY
+    v_hbm_ref: jax.Ref  # V operand, full array, pl.ANY
+    k_vmem_ref: jax.Ref  # [slots, *G, bkv, D] k dtype
+    v_vmem_ref: jax.Ref  # [slots, *G, bkv, Dv] v dtype
+    rotary_hbm_ref: jax.Ref | None  # K coefficients, full array, pl.ANY
+    rotary_vmem_ref: jax.Ref | None  # [slots, rotary_groups, bkv, rotary_dim]
+    dma_sems: jax.Ref  # [NUM_SEMS + rotary streams, slots] DMA
 
     def rotary_stream(self, traits: FwdTraits) -> RotaryStream:
         """The K coefficient stream, one bkv-row block per kv block."""
         return RotaryStream(
-            hbm=self.rotary_hbm,
-            buf=self.rotary_buf,
+            hbm_ref=self.rotary_hbm_ref,
+            vmem_ref=self.rotary_vmem_ref,
             block=traits.bkv,
             heads_per_batch=traits.rotary_k_heads,
-            sems=self.sems,
+            dma_sems=self.dma_sems,
             sem_plane=SEM_ROTARY_K,
         )
 
@@ -476,7 +499,7 @@ class KVRefs:
         picked."""
         v_ref, _ = fold_lane(
             traits,
-            self.v_buf.at[kv_slot],
+            self.v_vmem_ref.at[kv_slot],
             g,
             traits.bkv,
             traits.lane_width_v,
@@ -501,7 +524,7 @@ def kv_copies(
     return [
         pltpu.make_async_copy(
             hbm_window(
-                kv_refs.k_hbm,
+                kv_refs.k_hbm_ref,
                 kv_head,
                 tok,
                 traits.bkv,
@@ -511,12 +534,12 @@ def kv_copies(
                 token_major=traits.token_major,
                 fold=traits.head_fold,
             ),
-            kv_refs.k_buf.at[slot],
-            kv_refs.sems.at[SEM_K, slot],
+            kv_refs.k_vmem_ref.at[slot],
+            kv_refs.dma_sems.at[SEM_K, slot],
         ),
         pltpu.make_async_copy(
             hbm_window(
-                kv_refs.v_hbm,
+                kv_refs.v_hbm_ref,
                 kv_head,
                 tok,
                 traits.bkv,
@@ -526,8 +549,8 @@ def kv_copies(
                 token_major=traits.token_major,
                 fold=traits.head_fold,
             ),
-            kv_refs.v_buf.at[slot],
-            kv_refs.sems.at[SEM_V, slot],
+            kv_refs.v_vmem_ref.at[slot],
+            kv_refs.dma_sems.at[SEM_V, slot],
         ),
     ]
 
@@ -571,7 +594,11 @@ def wait_rotated_kv_block(
     wait_kv_block(traits, kv_refs, slot)
     if traits.rotary_dim and traits.rotary_k:
         rotate_staged(
-            traits, kv_refs.k_buf, kv_refs.rotary_buf, slot, traits.bkv
+            traits,
+            kv_refs.k_vmem_ref,
+            kv_refs.rotary_vmem_ref,
+            slot,
+            traits.bkv,
         )
 
 
@@ -581,28 +608,29 @@ def wait_rotated_kv_block(
 # [2 * kv_head, 2 * kv_head + 2), an fp8 head pair's 4 rows [k, v, k', v'].
 @dataclasses.dataclass(frozen=True, eq=False)
 class PagedKVRefs:
-    """The paged K and V stream: the merged interleaved cache (num_pages,
-    page_size, cache_heads, head_dim), the ring staging one kv head's word
-    rows of a block as (NUM_KV_STAGES, bkv, 1, kv_word_rows, head_dim), the
-    (2, bkv, head_dim) K and V planes a staged block unpacks into, and the
-    kernel's DMA semaphores."""
+    """The paged K and V stream: the merged interleaved cache, the ring
+    staging one kv head's word rows of a block, the K and V planes a staged
+    block unpacks into (None on an explicit MXU build), and the kernel's DMA
+    semaphores."""
 
-    cache_hbm: jax.Array
-    pair_buf: jax.Array
-    planes: jax.Array
-    sems: jax.Array
+    # [num_pages, page_size, cache_heads, D] cache dtype, full array, pl.ANY
+    cache_hbm_ref: jax.Ref
+    pair_vmem_ref: jax.Ref  # [slots, bkv, 1, kv_word_rows, D] cache dtype
+    planes_vmem_ref: jax.Ref | None  # [2, bkv, D] bf16
+    dma_sems: jax.Ref  # [NUM_SEMS + rotary streams, slots] DMA
 
     @property
     def word_rows(self) -> int:
-        return kv_word_rows(self.pair_buf.dtype)
+        return kv_word_rows(self.pair_vmem_ref.dtype)
 
     @property
     def heads_per_word(self) -> int:
-        return kv_heads_per_word(self.pair_buf.dtype)
+        return kv_heads_per_word(self.pair_vmem_ref.dtype)
 
     @property
     def num_cache_pages(self) -> int:
-        return self.cache_hbm.shape[0]
+        num_pages, *_ = self.cache_hbm_ref.shape
+        return num_pages
 
     def v_tile(
         self,
@@ -627,7 +655,7 @@ def paged_fragment(
     of the unpacked paged block."""
     bkv_compute = traits.bkv_compute
     tile_start = pl.multiple_of(kv_compute_index * bkv_compute, NUM_LANES)
-    return kv_refs.planes[kv_part, pl.ds(tile_start, bkv_compute), :]
+    return kv_refs.planes_vmem_ref[kv_part, pl.ds(tile_start, bkv_compute), :]
 
 
 def paged_buffer_tile(
@@ -637,7 +665,9 @@ def paged_buffer_tile(
     num_tokens: jax.Array | int,
 ) -> jax.Array:
     """Rows [token_start, token_start + num_tokens) of staging slot slot."""
-    return kv_refs.pair_buf.at[slot, pl.ds(token_start, num_tokens), 0, :, :]
+    return kv_refs.pair_vmem_ref.at[
+        slot, pl.ds(token_start, num_tokens), 0, :, :
+    ]
 
 
 def paged_kv_source(
@@ -653,7 +683,7 @@ def paged_kv_source(
     head_row = pl.multiple_of(
         kv_head // kv_refs.heads_per_word * word_rows, word_rows
     )
-    return kv_refs.cache_hbm.at[
+    return kv_refs.cache_hbm_ref.at[
         physical_page,
         pl.ds(first_token, num_tokens),
         pl.ds(head_row, word_rows),
@@ -665,24 +695,26 @@ def paged_kv_source(
 class RowStateRefs:
     """The softmax and output state of the q block row running.
 
-    row_max holds each row's anchor and row_sum its (2, ...) parity pair of
-    sums, every lane a row's value; o is the f32 output accumulator's
-    NUM_O_SLOTS slots, the parity pair plus TRASH_PARITY. A pipeline head g
-    owns rows [g * group_bq, (g + 1) * group_bq). parity is the SMEM (1,)
-    new parity of the block running and guard the SMEM (head_fold,) overflow
-    flags of its pipeline heads.
+    row_max_vmem_ref holds each row's anchor and row_sum_vmem_ref its parity
+    pair of sums; o_vmem_ref is the f32 output accumulator's NUM_O_SLOTS
+    slots, the parity pair plus TRASH_PARITY. A pipeline head g owns rows
+    [g * group_bq, (g + 1) * group_bq). parity_smem_ref is the new parity of
+    the block running (None on an explicit MXU row, which keeps one parity),
+    and guard_smem_ref the overflow flags of its pipeline heads. The shapes
+    below are a dot_general build's; an explicit MXU build hands in one row
+    state of its own scratch (mxu.row_state.row_finish_state).
     """
 
-    row_max: jax.Array
-    row_sum: jax.Array
-    o: jax.Array
-    parity: jax.Array
-    guard: jax.Array
+    row_max_vmem_ref: jax.Ref  # [folded_bq, L] f32
+    row_sum_vmem_ref: jax.Ref  # [2, folded_bq, L] f32
+    o_vmem_ref: jax.Ref  # [NUM_O_SLOTS, folded_bq, Dv] f32, traits.o_layout
+    parity_smem_ref: jax.Ref | None  # [1] i32
+    guard_smem_ref: jax.Ref  # [head_fold] i32
 
     def block_parities(self) -> tuple[jax.Array, jax.Array]:
         """The (new, old) row-state parity of the block running, read from
         SMEM at every use."""
-        new_parity = self.parity[0]
+        new_parity = self.parity_smem_ref[0]
         return new_parity, 1 - new_parity
 
 
@@ -707,15 +739,16 @@ class ScoreMask:
     """How a build masks its score fragments.
 
     causal_offset shifts the query positions of the variant's static window
-    (Variant.mask_offset). bounds is a per-seq build's (num_k_compute_tiles,
-    2, bkv_compute) int32 bounds rows (None on a dense build), whose second
-    row is a span row when has_q_span. defers_row_start: a row may score
-    masked fragments before its first visible key, so it anchors on that key
-    rather than on its first fragment.
+    (Variant.mask_offset). bounds_vmem_ref is a per-seq build's bounds rows
+    (None on a dense build), whose second row is a span row when
+    has_q_span. defers_row_start: a row may score masked fragments before its
+    first visible key, so it anchors on that key rather than on its first
+    fragment.
     """
 
     causal_offset: int | jax.Array
-    bounds: jax.Array | None
+    # [num_k_compute_tiles, 2, bkv_compute] i32
+    bounds_vmem_ref: jax.Ref | None
     has_q_span: bool
     defers_row_start: bool
 
@@ -775,7 +808,7 @@ def qk(
     bq_compute, bkv_compute = traits.bq_compute, traits.bkv_compute
     lane_width_qk = traits.lane_width_qk
     frag_rows = traits.frag_rows
-    q_buf = q_refs.buf
+    q_vmem_ref = q_refs.vmem_ref
     g, kv_compute_index, q_compute_index = frag
     q_slot, kv_slot = block.q_slot, block.kv_slot
     slice_q = pl.ds(q_compute_index * bq_compute, bq_compute)
@@ -784,11 +817,12 @@ def qk(
             # Note (david): the q tile's tokens of every folded head,
             # stacked head-major over the fragment rows; bq_compute is
             # whole bf16 tiles, so the reshape moves no data.
-            q = q_buf[q_slot, :, slice_q, :].reshape(frag_rows, q_buf.shape[-1])
+            *_, q_width = q_vmem_ref.shape
+            q = q_vmem_ref[q_slot, :, slice_q, :].reshape(frag_rows, q_width)
         else:
             q_ref, _ = fold_lane(
                 traits,
-                q_buf.at[q_slot],
+                q_vmem_ref.at[q_slot],
                 g,
                 traits.bq,
                 lane_width_qk,
@@ -800,7 +834,7 @@ def qk(
     else:
         q_ref, q_half = fold_lane(
             traits,
-            q_buf.at[q_slot],
+            q_vmem_ref.at[q_slot],
             g,
             traits.bq,
             lane_width_qk,
@@ -808,7 +842,7 @@ def qk(
         )
         k_ref, k_half = fold_lane(
             traits,
-            kv_refs.k_buf.at[kv_slot],
+            kv_refs.k_vmem_ref.at[kv_slot],
             g,
             traits.bkv,
             lane_width_qk,
@@ -884,18 +918,18 @@ def masked_scores(
         q_ids = q_unshifted + lax.broadcasted_iota(
             jnp.int32, token_tile_shape, 0
         )
-        staged_bounds = mask.bounds.at[kv_compute_index]
+        tile_bounds_vmem_ref = mask.bounds_vmem_ref.at[kv_compute_index]
         if mask.has_q_span:
             scores = apply_packed_bounds_mask(
                 window_masked,
                 DEFAULT_MASK_VALUE,
                 q_ids,
-                staged_bounds[0:1, :],
-                staged_bounds[1:2, :],
+                tile_bounds_vmem_ref[0:1, :],
+                tile_bounds_vmem_ref[1:2, :],
             )
         else:
             scores = jnp.where(
-                q_ids >= staged_bounds[0:1, :],
+                q_ids >= tile_bounds_vmem_ref[0:1, :],
                 window_masked,
                 DEFAULT_MASK_VALUE,
             )
@@ -935,8 +969,8 @@ def flag_overflow_risk(
     has_overflow_risk = jnp.any(
         jnp.logical_not(row_sum <= traits.guard_detect_bound)
     )
-    state.guard[g] = jnp.maximum(
-        state.guard[g],
+    state.guard_smem_ref[g] = jnp.maximum(
+        state.guard_smem_ref[g],
         jnp.where(is_checked, has_overflow_risk.astype(jnp.int32), 0),
     )
 
@@ -967,8 +1001,8 @@ def online_softmax(
     defers_row_start = mask.defers_row_start
     head_rows = pl.ds(g * group_bq, group_bq)
     new_parity, old_parity = state.block_parities()
-    row_sum_new_ref = state.row_sum.at[new_parity, head_rows]
-    row_max_scratch_g = state.row_max.at[head_rows]
+    row_sum_new_ref = state.row_sum_vmem_ref.at[new_parity, head_rows]
+    head_row_max_vmem_ref = state.row_max_vmem_ref.at[head_rows]
 
     slice_q = pl.ds(q_compute_index * frag_rows, frag_rows)
     scores = masked_scores(
@@ -978,9 +1012,9 @@ def online_softmax(
     read_parity = tile_parity(
         kv_compute_index, is_tile_zero, new_parity, old_parity
     )
-    row_sum_read_ref = state.row_sum.at[read_parity, head_rows]
+    row_sum_read_ref = state.row_sum_vmem_ref.at[read_parity, head_rows]
 
-    state_shape = row_max_scratch_g[slice_q, :].shape
+    state_shape = head_row_max_vmem_ref[slice_q, :].shape
     frag_row_max = lax.broadcast_in_dim(scores.max(axis=-1), state_shape, (0,))
     if window_fragment is None:
         is_row_start = jnp.logical_and(
@@ -994,7 +1028,7 @@ def online_softmax(
             window_fragment.starts_band,
             jnp.logical_and(is_first, kv_compute_index == 0),
         )
-    row_max_prev = row_max_scratch_g[slice_q, :]
+    row_max_prev = head_row_max_vmem_ref[slice_q, :]
     if defers_row_start:
         # Note (david): a row whose fragments so far all lay before its
         # window holds UNANCHORED_ROW_MAX, which zeroes every
@@ -1048,7 +1082,7 @@ def online_softmax(
         is_row_start, frag_row_sum, row_sum_prev + frag_row_sum
     )
     row_sum_new_ref[slice_q, :] = row_sum_new
-    row_max_scratch_g[slice_q, :] = row_max
+    head_row_max_vmem_ref[slice_q, :] = row_max
     if guard_recovery:
         # Note (david): the rescale rides the pipeline carry to this
         # fragment's PV. A per-q-tile scratch would race: once skipped
@@ -1093,7 +1127,8 @@ def pv(
     """
     group_bq, frag_rows = traits.group_bq, traits.frag_rows
     transposed_pv = traits.transposed_pv
-    o_scratch = state.o
+    o_vmem_ref = state.o_vmem_ref
+    *_, o_width = o_vmem_ref.shape
     head_rows = pl.ds(g * group_bq, group_bq)
     v_half = g % traits.heads_per_lane_tile if traits.is_lane_paired else None
 
@@ -1127,12 +1162,12 @@ def pv(
         # Note (david): q is the lane axis of the transposed o scratch, and
         # Mosaic only slices lanes dynamically at an offset that is static
         # per unrolled copy, as q_compute_index is.
-        o_new_ref = o_scratch.at[write_parity, :, head_rows]
-        o_read_ref = o_scratch.at[read_parity, :, head_rows]
+        o_new_ref = o_vmem_ref.at[write_parity, :, head_rows]
+        o_read_ref = o_vmem_ref.at[read_parity, :, head_rows]
         tile_index = (slice(None), slice_q)
     else:
-        o_new_ref = o_scratch.at[write_parity, head_rows]
-        o_read_ref = o_scratch.at[read_parity, head_rows]
+        o_new_ref = o_vmem_ref.at[write_parity, head_rows]
+        o_read_ref = o_vmem_ref.at[read_parity, head_rows]
         tile_index = (slice_q, slice(None))
     o_read = o_read_ref[tile_index]
     if rescale is None:
@@ -1144,9 +1179,7 @@ def pv(
         o_prev = rescale[:, 0:1].T * o_read
     else:
         o_prev = (
-            jnp.tile(rescale, (1, traits.head_dim_v_repeats))[
-                ..., : o_scratch.shape[-1]
-            ]
+            jnp.tile(rescale, (1, traits.head_dim_v_repeats))[..., :o_width]
             * o_read
         )
     o_new_ref[tile_index] = jnp.where(is_row_start, o_curr, o_prev + o_curr)
@@ -1183,14 +1216,14 @@ def fragment_pv(
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class PendingPVRefs:
-    """The PV a block leaves to the next one: its (frag_rows, bkv_compute)
-    f32 probs, its V tile and the SMEM (NUM_PENDING_FIELDS,) int32 fields
-    (write parity, read parity, row start), whose parities are TRASH_PARITY
-    when no PV is pending."""
+    """The PV a block leaves to the next one: its probs, its V tile (a
+    lane-paired fold's is its pair's NUM_LANES lanes) and its fields (write
+    parity, read parity, row start), whose parities are TRASH_PARITY when no
+    PV is pending."""
 
-    probs: jax.Array
-    v: jax.Array
-    fields: jax.Array
+    probs_vmem_ref: jax.Ref  # [frag_rows, bkv_compute] f32
+    v_vmem_ref: jax.Ref  # [bkv_compute, Dv] v dtype, traits.qkv_layout
+    fields_smem_ref: jax.Ref  # [NUM_PENDING_FIELDS] i32
 
 
 # Note (david): the mask-free copy leaves its last fragment's PV pending in
@@ -1217,25 +1250,25 @@ def issue_pending_pv(
 ) -> None:
     """Run the pending PV; an empty one reads and writes the trash o slot."""
     pending_g, _, pending_q = pending_fragment(traits)
-    fields = pending.fields
+    fields_smem_ref = pending.fields_smem_ref
     pv(
         traits,
         state,
         pending_g,
         pending_q,
-        pending.probs[...],
-        pending.v[...],
-        fields[PENDING_ROW_START] > 0,
+        pending.probs_vmem_ref[...],
+        pending.v_vmem_ref[...],
+        fields_smem_ref[PENDING_ROW_START] > 0,
         None,
-        write_parity=fields[PENDING_WRITE_PARITY],
-        read_parity=fields[PENDING_READ_PARITY],
+        write_parity=fields_smem_ref[PENDING_WRITE_PARITY],
+        read_parity=fields_smem_ref[PENDING_READ_PARITY],
     )
 
 
 def cancel_pending_pv(pending: PendingPVRefs) -> None:
     """Empty the pending PV: point both of its parities at the trash slot."""
-    pending.fields[PENDING_WRITE_PARITY] = TRASH_PARITY
-    pending.fields[PENDING_READ_PARITY] = TRASH_PARITY
+    pending.fields_smem_ref[PENDING_WRITE_PARITY] = TRASH_PARITY
+    pending.fields_smem_ref[PENDING_READ_PARITY] = TRASH_PARITY
 
 
 def carry_out_pv(
@@ -1256,29 +1289,31 @@ def carry_out_pv(
     # Only the ordinary pass carries its last PV out, so it has no rescale.
     assert frag_pv.rescale is None, frag_pv.rescale
     kv_compute_index = frag.kv_tile
-    fields = pending.fields
+    fields_smem_ref = pending.fields_smem_ref
     new_parity, old_parity = state.block_parities()
-    pending.probs[...] = frag_pv.probs
-    pending.v[...] = kv_refs.v_tile(
+    pending.probs_vmem_ref[...] = frag_pv.probs
+    pending.v_vmem_ref[...] = kv_refs.v_tile(
         traits, pending_g, kv_compute_index, block.kv_slot
     )
-    fields[PENDING_WRITE_PARITY] = new_parity
-    fields[PENDING_READ_PARITY] = tile_parity(
+    fields_smem_ref[PENDING_WRITE_PARITY] = new_parity
+    fields_smem_ref[PENDING_READ_PARITY] = tile_parity(
         kv_compute_index, is_tile_zero, new_parity, old_parity
     )
-    fields[PENDING_ROW_START] = jnp.asarray(frag_pv.is_row_start, jnp.int32)
+    fields_smem_ref[PENDING_ROW_START] = jnp.asarray(
+        frag_pv.is_row_start, jnp.int32
+    )
 
 
 def stage_bounds(
     traits: FwdTraits,
     schedule: FwdSchedule,
-    bounds_buf: jax.Array,
+    bounds_vmem_ref: jax.Ref,
     ctx: ScheduleRow,
     kv: jax.Array,
     kv_tok: jax.Array,
 ) -> None:
     """Per-seq: write the bounds rows of kv block kv, whose first token is
-    kv_tok, into bounds_buf, one slot per kv compute tile."""
+    kv_tok, into bounds_vmem_ref, one slot per kv compute tile."""
     bkv, bkv_compute = traits.bkv, traits.bkv_compute
     # Note (david): synthesize the bounds rows once for the whole (1,
     # bkv) kv window; evaluated per fragment they spilled vector
@@ -1287,9 +1322,9 @@ def stage_bounds(
     q_lower, q_span = schedule.q_bounds(ctx, kv, k_ids)
     for tile in range(traits.num_k_compute_tiles):
         tile_lanes = slice(tile * bkv_compute, (tile + 1) * bkv_compute)
-        bounds_buf[tile, 0:1, :] = q_lower[:, tile_lanes]
+        bounds_vmem_ref[tile, 0:1, :] = q_lower[:, tile_lanes]
         if schedule.has_q_span:
-            bounds_buf[tile, 1:2, :] = q_span[:, tile_lanes]
+            bounds_vmem_ref[tile, 1:2, :] = q_span[:, tile_lanes]
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -1298,11 +1333,11 @@ class OutRefs:
     operand and its stage when the variant returns lse (else None), and the
     kernel's DMA semaphores."""
 
-    o_hbm: jax.Array
-    o_stage: jax.Array
-    lse_hbm: jax.Array | None
-    lse_stage: jax.Array | None
-    sems: jax.Array
+    o_hbm_ref: jax.Ref  # o operand, full array, pl.ANY
+    o_stage_vmem_ref: jax.Ref  # [slots, *G, bq, Dv] q dtype, traits.o_layout
+    lse_hbm_ref: jax.Ref | None  # lse operand, f32, full array, pl.ANY
+    lse_stage_vmem_ref: jax.Ref | None  # lse stage, f32, shaped per build
+    dma_sems: jax.Ref  # [NUM_SEMS + rotary streams, slots] DMA
 
 
 class PagedRefs(NamedTuple):
@@ -1315,8 +1350,8 @@ class PagedRefs(NamedTuple):
     q_refs: QRefs
     kv_refs: PagedKVRefs
     out_refs: OutRefs
-    bounds_buf: jax.Array | None
-    row_refs: list[jax.Array]
+    bounds_vmem_ref: jax.Ref | None  # [bkv // bkv_compute, 2, bkv_compute] i32
+    row_refs: list[jax.Ref]
 
 
 def o_copy(
@@ -1328,9 +1363,9 @@ def o_copy(
 ):
     """The DMA of output staging slot slot to the o block at (head, tok)."""
     return pltpu.make_async_copy(
-        out_refs.o_stage.at[slot],
+        out_refs.o_stage_vmem_ref.at[slot],
         hbm_window(
-            out_refs.o_hbm,
+            out_refs.o_hbm_ref,
             head,
             tok,
             traits.bq,
@@ -1340,16 +1375,17 @@ def o_copy(
             token_major=traits.token_major,
             fold=traits.group_heads,
         ),
-        out_refs.sems.at[SEM_OUT, slot],
+        out_refs.dma_sems.at[SEM_OUT, slot],
     )
 
 
 def blend_stage_rows(
-    traits: FwdTraits, stage_ref: jax.Array, finish: RowFinish
+    traits: FwdTraits, stage_ref: jax.Ref, finish: RowFinish
 ) -> None:
     """Per-seq: copy the rows of the row's stage slot that the previous
     output block owns from that block's slot."""
     num_stages = traits.num_stages
+    *_, num_stage_rows, _ = stage_ref.shape
     # Note (david): a per-seq window sits on the hbm_bf16_tile_rows() grid
     # and may reach below blend_start into rows the previous output block
     # computed correctly. That stage is still resident (num_stages >= 2 and
@@ -1396,7 +1432,7 @@ def blend_stage_rows(
             # unused read in bounds otherwise.
             src_upper_start = jnp.minimum(
                 src_lower_start + BF16_TILE_ROWS,
-                stage_ref.shape[-2] - BF16_TILE_ROWS,
+                num_stage_rows - BF16_TILE_ROWS,
             )
             src_lower = stage_ref[
                 _tile_index(prev_slot, src_lower_start)
@@ -1444,7 +1480,7 @@ def blend_stage_rows(
 def fill_packed_padding(
     traits: FwdTraits,
     packed_q_end: jax.Array,
-    stage_ref: jax.Array,
+    stage_ref: jax.Ref,
     finish: RowFinish,
     fill_value: float,
 ) -> None:
@@ -1503,7 +1539,7 @@ def wait_row_out_slot(
     """Wait out the previous write of the row's output stage slot out_slot
     (row_out_slot)."""
 
-    # Note (david): o_stage is one output ring shared by the whole fold
+    # Note (david): the output stage is one ring shared by the whole fold
     # group, so wait out the slot's previous DMA before any head writes into
     # it.
     @pl.when(finish.out_count >= traits.num_stages)
@@ -1526,26 +1562,27 @@ def stage_row_out(
     bq_compute, gqa_fold = traits.bq_compute, traits.gqa_fold
     transposed_pv = traits.transposed_pv
     lane_width_v = traits.lane_width_v
-    o_scratch, o_stage = state.o, out_refs.o_stage
+    o_vmem_ref, o_stage_vmem_ref = state.o_vmem_ref, out_refs.o_stage_vmem_ref
+    *_, o_width = o_vmem_ref.shape
 
     def _finalize_head(g):
         head_rows = pl.ds(g * group_bq, group_bq)
-        row_sum_ref = state.row_sum.at[finish.parity, head_rows]
-        # Note (david): o_stage keeps an explicit fold axis (leading on
-        # head-major, lanes on token-major) while o_scratch stays flat-row
-        # addressed, so only o_stage goes through fold_lane. A gqa fold
-        # writes all of its heads at once.
+        row_sum_ref = state.row_sum_vmem_ref.at[finish.parity, head_rows]
+        # Note (david): the output stage keeps an explicit fold axis
+        # (leading on head-major, lanes on token-major) while the
+        # accumulator stays flat-row addressed, so only the stage goes
+        # through fold_lane. A gqa fold writes all of its heads at once.
         o_ref = (
-            o_scratch.at[finish.parity, :, head_rows]
+            o_vmem_ref.at[finish.parity, :, head_rows]
             if transposed_pv
-            else o_scratch.at[finish.parity, head_rows]
+            else o_vmem_ref.at[finish.parity, head_rows]
         )
         if gqa_fold > 1:
-            o_stage_g, o_half = o_stage.at[out_slot], None
+            head_o_stage_vmem_ref, o_half = o_stage_vmem_ref.at[out_slot], None
         else:
-            o_stage_g, o_half = fold_lane(
+            head_o_stage_vmem_ref, o_half = fold_lane(
                 traits,
-                o_stage.at[out_slot],
+                o_stage_vmem_ref.at[out_slot],
                 g,
                 traits.bq,
                 lane_width_v,
@@ -1565,24 +1602,23 @@ def stage_row_out(
                 inverse_row_sum = jnp.tile(
                     variant.output_scale(row_sum, operands),
                     (1, traits.head_dim_v_repeats),
-                )[..., : o_scratch.shape[-1]]
+                )[..., :o_width]
             o_normalized = (o_ref[tile_index] * inverse_row_sum).astype(
-                o_stage.dtype
+                o_stage_vmem_ref.dtype
             )
             if gqa_fold > 1:
-                o_stage_g[
+                *_, normalized_width = o_normalized.shape
+                head_o_stage_vmem_ref[
                     :, pl.ds(q_compute_index * bq_compute, bq_compute), :
-                ] = o_normalized.reshape(
-                    gqa_fold, bq_compute, o_normalized.shape[-1]
-                )
+                ] = o_normalized.reshape(gqa_fold, bq_compute, normalized_width)
             elif o_half is None:
-                o_stage_g[tile_index] = o_normalized
+                head_o_stage_vmem_ref[tile_index] = o_normalized
             else:
                 # Note (david): the stage tile holds both heads of the pair,
                 # and the head loop is sequential, so the other half is
                 # either untouched or already this step's final value.
-                o_stage_g[tile_index] = set_half(
-                    o_stage_g[tile_index],
+                head_o_stage_vmem_ref[tile_index] = set_half(
+                    head_o_stage_vmem_ref[tile_index],
                     o_half,
                     lane_width_v,
                     o_normalized,
@@ -1612,10 +1648,10 @@ def copy_row_out(
     """Start the write of the row's output staged in slot out_slot;
     packed_q_end as in finish_row_out. fill_padding takes
     fill_packed_padding's arguments."""
-    o_stage = out_refs.o_stage
+    o_stage_vmem_ref = out_refs.o_stage_vmem_ref
     if traits.is_per_seq:
-        blend_stage_rows(traits, o_stage, finish)
-        fill_padding(traits, packed_q_end, o_stage, finish, 0.0)
+        blend_stage_rows(traits, o_stage_vmem_ref, finish)
+        fill_padding(traits, packed_q_end, o_stage_vmem_ref, finish, 0.0)
     # Note (david): the output copy starts only after the boundary blend has
     # repaired the rows shared with the previous block.
     o_copy(traits, out_refs, finish.base_head, finish.q_tok, out_slot).start()
@@ -1623,7 +1659,7 @@ def copy_row_out(
 
 def head_sinks(
     traits: FwdTraits,
-    sinks_ref: jax.Array,
+    sinks_ref: jax.Ref,
     heads_outer_batch: int | None,
     base_head: jax.Array,
 ) -> list[jax.Array]:
@@ -1637,7 +1673,8 @@ def head_sinks(
     # gives each folded head's rows its own sink.
     def sink_of(flat_head):
         if heads_outer_batch is None:
-            return sinks_ref[lax.rem(flat_head, sinks_ref.shape[0])]
+            (num_sinks,) = sinks_ref.shape
+            return sinks_ref[lax.rem(flat_head, num_sinks)]
         return sinks_ref[flat_head // heads_outer_batch]
 
     def head_sink(g):
@@ -1669,16 +1706,16 @@ def fold_out_sinks(
     # Note (david): the row state stays sink-free while the row runs, as FA4
     # folds into its register row state only at the end. A deferred output
     # finish runs after the next row's first block has re-anchored
-    # row_max_scratch, so the fold that needs this row's row_max runs at its
+    # row_max_vmem_ref, so the fold that needs this row's row_max runs at its
     # row end. The slot takes 1 / out_scale: an overflowed sink term gives
     # inf, the output's limit 0, and so does a row with no key.
     for g in range(traits.head_fold):
         head_rows = pl.ds(g * group_bq, group_bq)
-        row_sum_ref = state.row_sum.at[finish.parity, head_rows]
+        row_sum_ref = state.row_sum_vmem_ref.at[finish.parity, head_rows]
         for q_compute_index in range(traits.num_q_compute_tiles):
             tile_rows = pl.ds(q_compute_index * frag_rows, frag_rows)
             _, _, out_scale = variant.fold_sink(
-                state.row_max.at[head_rows][tile_rows, :],
+                state.row_max_vmem_ref.at[head_rows][tile_rows, :],
                 row_sum_ref[tile_rows, :],
                 sinks[g],
             )
@@ -1718,7 +1755,7 @@ def finish_row_lse_and_sinks(
     sinks = (
         head_sinks(
             traits,
-            operands.sinks_ref,
+            operands.sinks_smem_ref,
             schedule.heads_outer_batch,
             finish.base_head,
         )
@@ -1744,8 +1781,9 @@ def select_head_lanes(tile_lse: jax.Array, lane_ids: jax.Array) -> jax.Array:
     """The (rows, NUM_LANES) tile whose lane h holds folded head h's rows of
     tile_lse, a (gqa_fold, rows, NUM_LANES) tile; lane_ids is each element's
     lane."""
+    num_heads, *_ = tile_lse.shape
     head_lanes = tile_lse[0]
-    for h in range(1, tile_lse.shape[0]):
+    for h in range(1, num_heads):
         head_lanes = jnp.where(lane_ids == h, tile_lse[h], head_lanes)
     return head_lanes
 
@@ -1765,11 +1803,11 @@ def stage_row_lse(
     head_fold, gqa_fold = traits.head_fold, traits.gqa_fold
     group_bq, frag_rows = traits.group_bq, traits.frag_rows
     is_per_seq = traits.is_per_seq
-    row_max_scratch = state.row_max
-    lse_stage = out_refs.lse_stage
+    row_max_vmem_ref = state.row_max_vmem_ref
+    lse_stage_vmem_ref = out_refs.lse_stage_vmem_ref
     for g in range(head_fold):
         head_rows = pl.ds(g * group_bq, group_bq)
-        row_sum_ref = state.row_sum.at[finish.parity, head_rows]
+        row_sum_ref = state.row_sum_vmem_ref.at[finish.parity, head_rows]
         sink = None if sinks is None else sinks[g]
         if gqa_fold > 1:
             # Note (david): every lane of a row state holds the row's value,
@@ -1781,24 +1819,24 @@ def stage_row_lse(
             )
             for q_compute_index in range(traits.num_q_compute_tiles):
                 tile_rows = pl.ds(q_compute_index * frag_rows, frag_rows)
-                row_max = row_max_scratch[tile_rows, :]
+                row_max = row_max_vmem_ref[tile_rows, :]
                 row_sum = row_sum_ref[tile_rows, :]
                 tile_lse = variant.lse(row_max, row_sum, sink).reshape(
                     gqa_fold, bq_compute, NUM_LANES
                 )
-                lse_stage[
+                lse_stage_vmem_ref[
                     out_slot,
                     pl.ds(q_compute_index * bq_compute, bq_compute),
                     :,
                 ] = select_head_lanes(tile_lse, lane_ids)
         else:
-            row_max = row_max_scratch.at[head_rows][:, 0:1]
+            row_max = row_max_vmem_ref.at[head_rows][:, 0:1]
             row_sum = row_sum_ref[:, 0:1]
             lse_row = variant.lse(row_max, row_sum, sink)
             if is_per_seq:
-                lse_stage[out_slot, :, g] = lse_row[:, 0]
+                lse_stage_vmem_ref[out_slot, :, g] = lse_row[:, 0]
             else:
-                lse_stage[g, :] = lse_row[:, 0]
+                lse_stage_vmem_ref[g, :] = lse_row[:, 0]
 
 
 def copy_row_lse(
@@ -1813,16 +1851,19 @@ def copy_row_lse(
     """Write the row's lse staged in slot out_slot; the other arguments are
     finish_row_lse's, and fill_padding copy_row_out's."""
     bq, head_fold = traits.bq, traits.head_fold
-    lse_hbm, lse_stage = out_refs.lse_hbm, out_refs.lse_stage
+    lse_hbm_ref, lse_stage_vmem_ref = (
+        out_refs.lse_hbm_ref,
+        out_refs.lse_stage_vmem_ref,
+    )
     if traits.is_per_seq:
-        blend_stage_rows(traits, lse_stage, finish)
-        fill_padding(traits, packed_q_end, lse_stage, finish, -jnp.inf)
+        blend_stage_rows(traits, lse_stage_vmem_ref, finish)
+        fill_padding(traits, packed_q_end, lse_stage_vmem_ref, finish, -jnp.inf)
         # Note (david): the head group is a leading untiled axis and its
         # 128-lane minor axis is copied whole, avoiding the rejected dynamic
         # minor-axis slice at the head offset.
         lse_copies = [(
-            lse_stage.at[out_slot],
-            lse_hbm.at[group, pl.ds(finish.q_tok, bq), :],
+            lse_stage_vmem_ref.at[out_slot],
+            lse_hbm_ref.at[group, pl.ds(finish.q_tok, bq), :],
         )]
     elif head_fold % NUM_SUBLANES == 0:
         # Note (david): HBM's leading f32 tile is 8 rows, so an 8-aligned
@@ -1830,16 +1871,16 @@ def copy_row_lse(
         # since later groups start at h = 2 or 4 and would break tile
         # alignment.
         lse_copies = [(
-            lse_stage,
-            lse_hbm.at[
+            lse_stage_vmem_ref,
+            lse_hbm_ref.at[
                 pl.ds(finish.base_head, head_fold), pl.ds(finish.q_tok, bq)
             ],
         )]
     else:
         lse_copies = [
             (
-                lse_stage.at[pl.ds(local_head, 1), :],
-                lse_hbm.at[
+                lse_stage_vmem_ref.at[pl.ds(local_head, 1), :],
+                lse_hbm_ref.at[
                     pl.ds(finish.base_head + local_head, 1),
                     pl.ds(finish.q_tok, bq),
                 ],
@@ -1848,7 +1889,7 @@ def copy_row_lse(
         ]
     for lse_src, lse_dst in lse_copies:
         lse_copy = pltpu.make_async_copy(
-            lse_src, lse_dst, out_refs.sems.at[SEM_LSE, 0]
+            lse_src, lse_dst, out_refs.dma_sems.at[SEM_LSE, 0]
         )
         lse_copy.start()
         lse_copy.wait()
@@ -1866,24 +1907,31 @@ def fill_packed_tail(
     head group."""
     bq = traits.bq
     token_major, group_heads = traits.token_major, traits.group_heads
-    o_hbm, o_stage = out_refs.o_hbm, out_refs.o_stage
-    lse_hbm, lse_stage = out_refs.lse_hbm, out_refs.lse_stage
+    o_hbm_ref, o_stage_vmem_ref = out_refs.o_hbm_ref, out_refs.o_stage_vmem_ref
+    lse_hbm_ref, lse_stage_vmem_ref = (
+        out_refs.lse_hbm_ref,
+        out_refs.lse_stage_vmem_ref,
+    )
     return_lse = variant.return_lse
     # Note (david): packed padding rows own no q block, so once every output
     # DMA has landed they are written from a cleared stage. The last block
     # already zeroed its window's padding rows, so the fill starts at the
     # next HBM tile; with no block at all, cu_seqlens_q is all 0 and so is
     # that tile.
-    padded_total_q = o_hbm.shape[-2]
+    *_, padded_total_q, _ = o_hbm_ref.shape
     tile_rows = hbm_bf16_tile_rows()
     fill_start = (packed_q_end + tile_rows - 1) // tile_rows * tile_rows
     num_fills = pl.cdiv(jnp.maximum(padded_total_q - fill_start, 0), bq)
 
     @pl.when(num_fills > 0)
     def _clear_fill_stage():
-        o_stage[0] = jnp.zeros(o_stage.shape[1:], o_stage.dtype)
+        o_stage_vmem_ref[0] = jnp.zeros(
+            o_stage_vmem_ref.shape[1:], o_stage_vmem_ref.dtype
+        )
         if return_lse:
-            lse_stage[0] = jnp.full(lse_stage.shape[1:], -jnp.inf, jnp.float32)
+            lse_stage_vmem_ref[0] = jnp.full(
+                lse_stage_vmem_ref.shape[1:], -jnp.inf, jnp.float32
+            )
 
     def _fill_rows(fill_index, carry):
         row_start = pl.multiple_of(fill_start + fill_index * bq, tile_rows)
@@ -1894,14 +1942,14 @@ def fill_packed_tail(
         # Note (david): only a head-major fold stages a leading fold axis; a
         # token-major fold rides the lanes.
         if token_major is None and group_heads > 1:
-            o_fill = o_stage.at[0, :, fill_rows, :]
+            o_fill_vmem_ref = o_stage_vmem_ref.at[0, :, fill_rows, :]
         else:
-            o_fill = o_stage.at[0, fill_rows, :]
+            o_fill_vmem_ref = o_stage_vmem_ref.at[0, fill_rows, :]
         for group in range(num_head_groups):
             o_fill_copy = (
-                o_fill,
+                o_fill_vmem_ref,
                 hbm_window(
-                    o_hbm,
+                    o_hbm_ref,
                     group * group_heads,
                     row_start,
                     num_fill_rows,
@@ -1917,8 +1965,10 @@ def fill_packed_tail(
                 fill_copies = [
                     o_fill_copy,
                     (
-                        lse_stage.at[0, fill_rows, :],
-                        lse_hbm.at[group, pl.ds(row_start, num_fill_rows), :],
+                        lse_stage_vmem_ref.at[0, fill_rows, :],
+                        lse_hbm_ref.at[
+                            group, pl.ds(row_start, num_fill_rows), :
+                        ],
                         SEM_LSE,
                     ),
                 ]
@@ -1926,7 +1976,7 @@ def fill_packed_tail(
                 fill_copies = [o_fill_copy]
             for fill_src, fill_dst, sem_index in fill_copies:
                 fill_copy = pltpu.make_async_copy(
-                    fill_src, fill_dst, out_refs.sems.at[sem_index, 0]
+                    fill_src, fill_dst, out_refs.dma_sems.at[sem_index, 0]
                 )
                 fill_copy.start()
                 fill_copy.wait()
