@@ -128,11 +128,9 @@ from flywheel_tpu.softmax_attention.mla.kernels.cache_write import (
 from flywheel_tpu.softmax_attention.mla.kernels.decode import (
     LATENT_DIM as MLA_LATENT_DIM,
     ROPE_DIM as MLA_ROPE_DIM,
-    MlaDecodeConfig,
     mla_decode_pallas,
 )
 from flywheel_tpu.softmax_attention.mla.kernels.prefill import (
-    MlaPrefillConfig,
     mla_prefill_pallas,
 )
 from flywheel_tpu.softmax_attention.mla.prefill import flash_mla_prefill
@@ -1773,7 +1771,8 @@ def mla_cases() -> list[Case]:
                 causal=True,
                 return_lse=True,
                 interpret=False,
-                config=MlaDecodeConfig(block_kv=640, items_per_step=2),
+                block_kv=640,
+                items_per_step=2,
             ),
         ),
         _prefill("mla_prefill", 16, 64, 20),
@@ -1800,7 +1799,9 @@ def mla_cases() -> list[Case]:
                 return_lse=True,
                 max_seqlen_q=37,
                 interpret=False,
-                config=MlaPrefillConfig(block_q=4, block_kv=128, row_groups=1),
+                block_q=4,
+                block_kv=128,
+                row_groups=1,
             ),
         ),
         # Note: 137 tokens, no whole tile, so the wrapper pads them.

@@ -12,5 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Multi-head latent attention (MLA): decode, prefill and the latent cache
-write."""
+"""MLA (multi-head latent attention): decode, prefill and cache write."""

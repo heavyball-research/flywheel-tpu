@@ -28,9 +28,11 @@ from flywheel_tpu.softmax_attention.mla.decode import (
     mla_cache_shape,
 )
 from flywheel_tpu.softmax_attention.mla.kernels.prefill import (
-    MlaPrefillConfig,
     mla_prefill_pallas,
     mla_prefill_schedule,
+)
+from flywheel_tpu.softmax_attention.mla.kernels.prefill_config import (
+    MlaPrefillConfig,
 )
 from flywheel_tpu.softmax_attention.mla.prefill import flash_mla_prefill
 from tests.softmax_attention.mla.reference import (
@@ -128,7 +130,9 @@ def check_cell(
                 return_lse=return_lse,
                 max_seqlen_q=max_seqlen_q,
                 interpret=INTERPRET,
-                config=config,
+                block_q=config.block_q,
+                block_kv=config.block_kv,
+                row_groups=config.row_groups,
             )
         if return_lse:
             out, lse = result
@@ -250,7 +254,7 @@ STRADDLE_CELLS = [
             is_fp8=is_fp8,
             padded_tokens=3,
         ),
-        MlaPrefillConfig(4, block_kv, 1),
+        MlaPrefillConfig(block_q=4, block_kv=block_kv, row_groups=1),
     )
     for h_q in (16, 128)
     for is_fp8 in (False, True)
@@ -261,7 +265,7 @@ STRADDLE_CELLS = [
         MlaPrefillParam(
             STRADDLE_Q_LENS, STRADDLE_PREFIX_LENS, h_q=16, is_fp8=is_fp8
         ),
-        MlaPrefillConfig(32, 256, row_groups),
+        MlaPrefillConfig(block_q=32, block_kv=256, row_groups=row_groups),
     )
     for is_fp8 in (False, True)
     for row_groups in (2, 16)
@@ -360,9 +364,9 @@ REPLAY_CELLS = [
         config,
     )
     for page_size, config in (
-        (64, MlaPrefillConfig(4, 128, 1)),
-        (96, MlaPrefillConfig(4, 384, 1)),
-        (512, MlaPrefillConfig(32, 256, 16)),
+        (64, MlaPrefillConfig(block_q=4, block_kv=128, row_groups=1)),
+        (96, MlaPrefillConfig(block_q=4, block_kv=384, row_groups=1)),
+        (512, MlaPrefillConfig(block_q=32, block_kv=256, row_groups=16)),
     )
 ]
 

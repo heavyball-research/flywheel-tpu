@@ -14,6 +14,20 @@
 
 """Absorbed MLA decode: append new latent tokens, then attend as MQA."""
 
+# Dimensions.
+#   B               requests
+#   S               query tokens of a request (s_q)
+#   H               query heads
+#   R               query rows of a request: S * H, token-major (row s * H + h)
+#   N               pages of the cache pool
+#   page_size       tokens of a page
+#   packing         tokens of a 32-bit cache word
+#   W               words of a page: page_size // packing
+#   pages_per_seq   pages of a request's block_table row
+#   block_kv        tokens of an item: one kv block of one request
+#   items_per_step  items one loop step computes
+#   max_items       schedule entries: every request's items, in whole steps
+
 import enum
 import functools
 import math
@@ -25,55 +39,28 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tpu import (
-    BF16_BYTES,
-    BF16_TILE_ROWS,
-    F32_BYTES,
-    NUM_LANES,
-    NUM_SUBLANES,
-)
+from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.softmax_attention.config import (
     LOG2E,
     NT_DIM_NUMBERS,
-    next_pow2,
     vmem_limit_bytes,
-)
-from flywheel_tpu.softmax_attention.dispatch import (
-    get_device_variant_name,
-    get_tuned_mla_config,
 )
 from flywheel_tpu.softmax_attention.kernels.decode import lane_broadcast
 from flywheel_tpu.softmax_attention.softmax import overflow_guard_threshold
 
 LATENT_DIM = 512
 ROPE_DIM = 64
-# Note (david): MLA v2's cache row, so both kernels read one cache: the latent,
-# the rope, then zeros that pad the row to whole lane tiles.
+# Note (david): the latent, the rope, then zeros that pad the row to whole lane
+# tiles.
 CACHE_ROW_DIM = 640
-# Note (david): an item computes all its block_kv columns whatever its
-# request's length and pays a fixed cost of its own, so a block longer than
-# most requests wastes columns and a short one multiplies the items. A batch
-# whose max_seqlen_k fits WHOLE_REQUEST_TOKENS takes one item a request. Past
-# it the bound sits past most of the batch's requests, so the block takes a
-# BOUND_DIVISOR-th of it. A batch of fewer than MIN_ITEMS items takes shorter
-# blocks, so that its steps' copies and compute still overlap.
-WHOLE_REQUEST_TOKENS = 2048
-BOUND_DIVISOR = 4
-MIN_BLOCK_KV = 512
-MIN_ITEMS = 64
-# Note (david): v7x keeps longer blocks than v6e, as shorter ones slow down the
-# long requests that take most of a batch's time there.
-MAX_BLOCK_KV = {"TPU v6e": 1024, "TPU v7": 2048}
-# Note (david): the Pallas interpreter has no chip to ask, so it takes v6e's
-# blocks, as vmem_limit_bytes takes v6e's limit.
-INTERPRET_CHIP = "TPU v6e"
-# Note (david): longer steps and more items a step stopped paying off.
-TARGET_STEP_TOKENS = 16384
-MAX_ITEMS_PER_STEP = 8
+WORD_BYTES = 4
 # Note (david): a third ring slot gained nothing, and a step of one group loses
 # the overlap of one group's PV with the next group's softmax.
 NUM_STAGES = 2
 NUM_GROUPS = 2
+# Note (david): the output ring holds two steps' finishes, so a finish waits
+# only on an output copy that started two or more steps before.
+OUTPUT_RING_STEPS = 2
 # Note (david): the replay attends an item a chunk at a time, the largest whole
 # fraction of block_kv up to REPLAY_CHUNK_TILES lane tiles, so its code is one
 # chunk's.
@@ -82,9 +69,6 @@ REPLAY_CHUNK_TILES = 4
 # so its VMEM does not grow with the batch.
 APPEND_CHUNK_REQUESTS = 64
 NUM_APPEND_BUFFERS = 3
-# Note (david): the rest of the VMEM limit is Mosaic's room for a step's score
-# temporaries.
-VMEM_BUDGET_FRACTION = 0.75
 # Note (david): finite, not -inf, so an item that sees no key (an inactive
 # request's or a padding item's) leaves every running value finite.
 MASKED_SCORE = -1e30
@@ -98,13 +82,6 @@ SEM_NEW_TOKENS = 3
 SEM_APPEND_READ = 4
 SEM_APPEND_WRITE = 5
 NUM_SEM_ROWS = 6
-
-
-class MlaDecodeConfig(NamedTuple):
-    """Tokens an item and items a step."""
-
-    block_kv: int
-    items_per_step: int
 
 
 class KvSource(enum.Enum):
@@ -133,7 +110,7 @@ class ScheduleItem(NamedTuple):
 
 def cache_packing(dtype: jnp.dtype) -> int:
     """Tokens a 32-bit cache word holds."""
-    return 4 // jnp.dtype(dtype).itemsize
+    return WORD_BYTES // jnp.dtype(dtype).itemsize
 
 
 def cache_tile_rows(dtype: jnp.dtype) -> int:
@@ -141,20 +118,48 @@ def cache_tile_rows(dtype: jnp.dtype) -> int:
     return NUM_SUBLANES * cache_packing(dtype)
 
 
-def mla_block_kv(
-    page_size: int, pages_per_seq: int, target_block_kv: int
-) -> int:
-    """Tokens of one item: a whole fraction of a page when a page holds
-    target_block_kv tokens whole, else whole pages and whole lane tiles about
-    target_block_kv long, no more than a request's pages hold."""
-    if page_size >= target_block_kv and page_size % target_block_kv == 0:
-        return target_block_kv
+def kernel_cache_operand(kv_cache: jax.Array, *, interpret: bool) -> jax.Array:
+    """The cache as a kernel takes it: the word layout, or [N, page_size,
+    CACHE_ROW_DIM] token rows for the Pallas interpreter, which takes no ref
+    reshape."""
+    if interpret:
+        num_pages, page_words, packing, row_dim = kv_cache.shape
+        return kv_cache.reshape(num_pages, page_words * packing, row_dim)
     else:
-        block_unit = math.lcm(page_size, NUM_LANES)
-        max_units = pl.cdiv(pages_per_seq * page_size, block_unit)
-        return block_unit * max(
-            1, min(target_block_kv // block_unit, max_units)
-        )
+        return kv_cache
+
+
+def cache_token_rows(cache_hbm_ref, page_size: int):
+    """The cache ref as [N, page_size, CACHE_ROW_DIM] token rows.
+
+    The word layout is a row-major reshape of the token rows, and a copy into
+    a VMEM stage's own tiles converts the tiling at full bandwidth, so every
+    copy addresses token rows. The interpreter's operand is token rows
+    already.
+    """
+    if len(cache_hbm_ref.shape) == 3:
+        return cache_hbm_ref
+    else:
+        num_pages, _, _, row_dim = cache_hbm_ref.shape
+        return cache_hbm_ref.reshape(num_pages, page_size, row_dim)
+
+
+def physical_page(
+    block_table_smem_ref,
+    request: jax.Array,
+    page_index: jax.Array,
+    num_tokens: jax.Array,
+    *,
+    pages_per_seq: int,
+) -> jax.Array:
+    """The cache page of a request's page_index-th page, for a copy of
+    num_tokens tokens."""
+    # Note (david): a copy of no tokens still forms its address, so it reads
+    # page 0, never a block_table entry past the request's pages.
+    table_index = request * pages_per_seq + jnp.minimum(
+        page_index, pages_per_seq - 1
+    )
+    return jnp.where(num_tokens > 0, block_table_smem_ref[table_index], 0)
 
 
 def mla_append_chunk(batch: int, items_per_step: int) -> int:
@@ -176,164 +181,6 @@ def max_append_tokens(query_tokens: int, cache_dtype: jnp.dtype) -> int:
     return (pl.cdiv(query_tokens - 1, tile_rows) + 1) * tile_rows
 
 
-def mla_vmem_bytes(
-    config: MlaDecodeConfig,
-    *,
-    batch: int,
-    num_query_rows: int,
-    query_tokens: int,
-    cache_dtype: jnp.dtype,
-    return_lse: bool,
-) -> int:
-    """VMEM bytes of mla_decode_pallas's scratch at config, plus a step's
-    score temporaries."""
-    block_kv, items_per_step = config
-    num_groups = min(NUM_GROUPS, items_per_step)
-    itemsize = jnp.dtype(cache_dtype).itemsize
-    tile_rows = cache_tile_rows(cache_dtype)
-    padded_rows = pl.cdiv(num_query_rows, BF16_TILE_ROWS) * BF16_TILE_ROWS
-    padded_tokens = pl.cdiv(query_tokens, tile_rows) * tile_rows
-    append_rows = NUM_APPEND_BUFFERS * mla_append_chunk(batch, items_per_step)
-    kv_ring_bytes = (
-        NUM_STAGES * items_per_step * block_kv * CACHE_ROW_DIM * itemsize
-    )
-    query_ring_bytes = (
-        NUM_STAGES
-        * items_per_step
-        * padded_rows
-        * (CACHE_ROW_DIM + NUM_LANES)
-        * BF16_BYTES
-    )
-    new_token_bytes = (
-        (append_rows + 1) * padded_tokens * (LATENT_DIM + NUM_LANES) * itemsize
-    )
-    append_tile_bytes = (
-        append_rows
-        * max_append_tokens(query_tokens, cache_dtype)
-        * CACHE_ROW_DIM
-        * itemsize
-    )
-    output_ring_bytes = (
-        2 * items_per_step * padded_rows * LATENT_DIM * BF16_BYTES
-    )
-    softmax_state_bytes = padded_rows * (3 * NUM_LANES + LATENT_DIM) * F32_BYTES
-    if return_lse:
-        lse_bytes = (
-            2 * pl.cdiv(batch, NUM_LANES) * padded_rows * NUM_LANES * F32_BYTES
-        )
-    else:
-        lse_bytes = 0
-    # Note (david): a group's f32 scores and its probabilities are live at
-    # once, and with more than one group the next group's too.
-    live_items = pl.cdiv(items_per_step, num_groups) + int(num_groups > 1)
-    score_bytes = live_items * padded_rows * block_kv * (F32_BYTES + itemsize)
-    return (
-        kv_ring_bytes
-        + query_ring_bytes
-        + new_token_bytes
-        + append_tile_bytes
-        + output_ring_bytes
-        + softmax_state_bytes
-        + lse_bytes
-        + score_bytes
-    )
-
-
-def default_mla_config(
-    *,
-    batch: int,
-    page_size: int,
-    pages_per_seq: int,
-    num_query_rows: int,
-    query_tokens: int,
-    cache_dtype: jnp.dtype,
-    return_lse: bool,
-    max_seqlen_k: int,
-) -> MlaDecodeConfig:
-    """The config of one build: the target block and items cap of its
-    tuned_configs.json entry, else the chip's block for max_seqlen_k, the
-    call's bound on kv_lens. The block is fitted to the pages, and a step
-    holds TARGET_STEP_TOKENS tokens but no more items than the cap or than
-    the batch can have; past the VMEM budget the step halves, then the block.
-    """
-    tuned = get_tuned_mla_config(
-        cache_dtype=cache_dtype,
-        num_query_rows=num_query_rows,
-        batch=batch,
-        max_seqlen_k=max_seqlen_k,
-    )
-    if tuned is not None:
-        target_block_kv, max_items_per_step = tuned
-    else:
-        if jax.default_backend() == "tpu":
-            chip = get_device_variant_name()
-        else:
-            chip = INTERPRET_CHIP
-        if chip not in MAX_BLOCK_KV:
-            raise NotImplementedError(
-                f"flash_mla_decode has no default config for {chip}."
-            )
-        bound = max(MIN_BLOCK_KV, next_pow2(max_seqlen_k))
-        if bound <= WHOLE_REQUEST_TOKENS:
-            target_block_kv = bound
-        else:
-            target_block_kv = min(
-                max(MIN_BLOCK_KV, bound // BOUND_DIVISOR), MAX_BLOCK_KV[chip]
-            )
-        while (
-            target_block_kv > MIN_BLOCK_KV
-            and batch * pl.cdiv(max_seqlen_k, target_block_kv) < MIN_ITEMS
-        ):
-            target_block_kv //= 2
-        max_items_per_step = MAX_ITEMS_PER_STEP
-    shape = {
-        "batch": batch,
-        "num_query_rows": num_query_rows,
-        "query_tokens": query_tokens,
-        "cache_dtype": cache_dtype,
-        "return_lse": return_lse,
-    }
-    vmem_budget = VMEM_BUDGET_FRACTION * vmem_limit_bytes()
-    bound_pages = pl.cdiv(
-        min(max_seqlen_k, pages_per_seq * page_size), page_size
-    )
-    while True:
-        block_kv = mla_block_kv(page_size, bound_pages, target_block_kv)
-        # Note (david): a step computes every item it holds, the padding past
-        # the schedule's last item too, so it holds no more items than the
-        # batch can have.
-        items_per_step = max(
-            1,
-            min(
-                max_items_per_step,
-                TARGET_STEP_TOKENS // block_kv,
-                batch * pl.cdiv(max_seqlen_k, block_kv),
-            ),
-        )
-        config = MlaDecodeConfig(block_kv, items_per_step)
-        while (
-            config.items_per_step > 1
-            and mla_vmem_bytes(config, **shape) > vmem_budget
-        ):
-            config = MlaDecodeConfig(block_kv, config.items_per_step // 2)
-        if mla_vmem_bytes(config, **shape) <= vmem_budget:
-            return config
-        # Note (david): a block is whole lane tiles.
-        elif (
-            target_block_kv // 2 < NUM_LANES
-            or mla_block_kv(page_size, bound_pages, target_block_kv // 2)
-            >= block_kv
-        ):
-            raise ValueError(
-                f"flash_mla_decode needs more than {VMEM_BUDGET_FRACTION} of"
-                f" the {vmem_limit_bytes()}-byte VMEM limit at one"
-                f" {block_kv}-token item a step (batch {batch},"
-                f" {num_query_rows} query rows)."
-            )
-        else:
-            target_block_kv //= 2
-
-
 def mla_decode_schedule(
     kv_lens: jax.Array, *, block_kv: int, max_items: int
 ) -> jax.Array:
@@ -344,7 +191,7 @@ def mla_decode_schedule(
     last entry is the item count. A request takes cdiv(kv_lens, block_kv)
     items, an inactive one a single item that only writes its zero output.
     """
-    batch = kv_lens.shape[0]
+    (batch,) = kv_lens.shape
     request_items = jnp.maximum((kv_lens + block_kv - 1) // block_kv, 1)
     request_item_end = jnp.cumsum(request_items)
     request_item_start = request_item_end - request_items
@@ -371,95 +218,94 @@ def mla_decode_schedule(
 
 
 def mla_decode_kernel(
-    schedule_ref: jax.Array,
-    kv_lens_ref: jax.Array,
-    block_table_ref: jax.Array,
-    q_nope_hbm: jax.Array,
-    q_pe_hbm: jax.Array,
-    new_kv_c_hbm: jax.Array,
-    new_k_pe_hbm: jax.Array,
-    _: jax.Array,
-    *refs: jax.Array,
+    *,
+    # Inputs.
+    schedule_smem_ref,  # [max_items + 1] i32  item entries, then the count
+    kv_lens_smem_ref,  # [B] i32
+    block_table_smem_ref,  # [B * pages_per_seq] i32
+    q_nope_hbm_ref,  # [B, R, LATENT_DIM] bf16  full array
+    q_pe_hbm_ref,  # [B, R, ROPE_DIM] bf16  full array
+    new_kv_c_hbm_ref,  # [B, S, LATENT_DIM] cache dtype  full array
+    new_k_pe_hbm_ref,  # [B, S, ROPE_DIM] cache dtype  full array
+    aliased_cache_hbm_ref,  # aliased to cache_hbm_ref, never read
+    kv_scale_smem_ref=None,  # [1] f32  fp8 cache only
+    # Outputs.
+    out_hbm_ref,  # [B, R, LATENT_DIM] bf16  full array
+    # [N, W, packing, CACHE_ROW_DIM] full array, appended in place; the
+    # interpreter's is [N, page_size, CACHE_ROW_DIM].
+    cache_hbm_ref,
+    # [cdiv(B, NUM_LANES), R, NUM_LANES] f32  one block, request b in lane
+    # b % NUM_LANES of tile b // NUM_LANES; return_lse only.
+    lse_vmem_ref=None,
+    # Scratch.
+    # [NUM_STAGES, items_per_step * block_kv, CACHE_ROW_DIM] cache dtype
+    kv_ring_vmem_ref,
+    # [NUM_STAGES * items_per_step, R, CACHE_ROW_DIM] bf16  a request's slot,
+    # q_nope then q_pe then zero lanes.
+    query_ring_vmem_ref,
+    q_pe_ring_vmem_ref,  # [NUM_STAGES * items_per_step, R, ROPE_DIM] bf16
+    # [num_append_rows, S, LATENT_DIM] cache dtype  request b at row
+    # b % num_append_rows, as in the other append buffers.
+    new_latent_vmem_ref,
+    new_rope_vmem_ref,  # [num_append_rows, S, ROPE_DIM] cache dtype
+    new_token_rows_vmem_ref,  # [S, CACHE_ROW_DIM] cache dtype
+    # [num_append_rows, append_tokens, CACHE_ROW_DIM] cache dtype  the cache
+    # tiles that hold a request's new tokens.
+    append_tiles_vmem_ref,
+    # [OUTPUT_RING_STEPS * items_per_step, R, LATENT_DIM] bf16
+    output_ring_vmem_ref,
+    row_max_vmem_ref,  # [R, NUM_LANES] f32
+    row_sum_vmem_ref,  # [R, NUM_LANES] f32
+    accumulator_vmem_ref,  # [R, LATENT_DIM] f32
+    max_row_sum_vmem_ref,  # [R, NUM_LANES] f32
+    should_replay_smem_ref,  # [1] i32
+    dma_sems,  # [NUM_SEM_ROWS, slots] DMA semaphores
+    # Static.
     batch: int,
     page_size: int,
     pages_per_seq: int,
-    config: MlaDecodeConfig,
+    block_kv: int,
+    items_per_step: int,
     append_chunk: int,
     num_heads: int,
     sm_scale_log2: float,
     s_dtype: jnp.dtype,
     is_causal: bool,
-    return_lse: bool,
-    is_quantized: bool,
     guard_threshold: float,
 ) -> None:
     """Append every request's new tokens, run the schedule's steps with the
     static-anchor softmax, and replay them with the online softmax if the
-    overflow guard tripped.
-
-    Query, new-token and output rows are token-major (row t * H + h). With
-    is_quantized, refs start with the SMEM (1,) f32 kv_scale; with
-    return_lse, the lse block holds request b at [b // 128, :, b % 128].
-    The append runs in chunks of append_chunk requests, and request b's new
-    tokens and tiles sit at row b % (NUM_APPEND_BUFFERS * append_chunk) of
-    the append buffers.
-    """
+    overflow guard tripped. The append runs in chunks of append_chunk
+    requests."""
+    del aliased_cache_hbm_ref
     # Note (david): K and V share the fp8 cache's one kv_scale, so it folds
     # into the score scale and the output normalization instead of scaling
     # cache elements.
-    if is_quantized:
-        kv_scale_ref, output_hbm, cache_hbm, *refs = refs
-        kv_scale = kv_scale_ref[0]
-        score_scale = kv_scale * sm_scale_log2
-    else:
-        output_hbm, cache_hbm, *refs = refs
+    if kv_scale_smem_ref is None:
         kv_scale = 1.0
         score_scale = sm_scale_log2
-    if return_lse:
-        lse_ref, *refs = refs
     else:
-        lse_ref = None
-    (
-        kv_ring,
-        query_ring,
-        q_pe_ring,
-        new_latent,
-        new_rope,
-        new_token_rows,
-        append_tiles,
-        output_ring,
-        row_max_ref,
-        row_sum_ref,
-        accumulator_ref,
-        max_row_sum_ref,
-        should_replay_ref,
-        dma_sems,
-    ) = refs
-    block_kv, items_per_step = config
+        kv_scale = kv_scale_smem_ref[0]
+        score_scale = kv_scale * sm_scale_log2
+    is_quantized = kv_scale_smem_ref is not None
+    return_lse = lse_vmem_ref is not None
     num_groups = min(NUM_GROUPS, items_per_step)
-    num_query_rows, row_dim = query_ring.shape[1:]
-    latent_dim = new_latent.shape[-1]
-    rope_dim = new_rope.shape[-1]
-    query_tokens = new_latent.shape[1]
-    cache_dtype = kv_ring.dtype
+    num_query_slots, num_query_rows, row_dim = query_ring_vmem_ref.shape
+    num_append_rows, query_tokens, latent_dim = new_latent_vmem_ref.shape
+    _, _, rope_dim = new_rope_vmem_ref.shape
+    num_output_slots, _, _ = output_ring_vmem_ref.shape
+    (schedule_entries,) = schedule_smem_ref.shape
+    _, ring_tokens, _ = kv_ring_vmem_ref.shape
+    cache_dtype = kv_ring_vmem_ref.dtype
     tile_rows = cache_tile_rows(cache_dtype)
-    num_query_slots = query_ring.shape[0]
-    num_output_slots = output_ring.shape[0]
-    max_items = schedule_ref.shape[0] - 1
-    num_items = schedule_ref[max_items]
+    max_items = schedule_entries - 1
+    num_items = schedule_smem_ref[max_items]
     num_steps = pl.cdiv(num_items, items_per_step)
-    num_append_rows = append_tiles.shape[0]
     num_chunks = pl.cdiv(batch, append_chunk)
-    # Note (david): the word layout is a row-major reshape of the token rows,
-    # and a copy into the staging's own tiles converts the tiling at full
-    # bandwidth, so every copy addresses token rows. The Pallas interpreter
-    # takes no ref reshape and is handed the token rows.
-    if len(cache_hbm.shape) == 3:
-        cache_token_rows = cache_hbm
-    else:
-        cache_token_rows = cache_hbm.reshape(
-            cache_hbm.shape[0], page_size, row_dim
-        )
+    token_rows_hbm_ref = cache_token_rows(cache_hbm_ref, page_size)
+    request_page = functools.partial(
+        physical_page, block_table_smem_ref, pages_per_seq=pages_per_seq
+    )
 
     def _tile_aligned(num_tokens):
         # Note (david): a copy window on the token axis must be whole staging
@@ -469,12 +315,12 @@ def mla_decode_kernel(
     def _schedule_item(step, step_position):
         # Note (david): the copies of the steps past the last one still read
         # an entry.
-        entry = schedule_ref[
+        entry = schedule_smem_ref[
             jnp.minimum(step * items_per_step + step_position, max_items - 1)
         ]
         request = lax.shift_right_logical(entry, REQUEST_SHIFT)
         kv_block = entry & KV_BLOCK_MASK
-        kv_len = kv_lens_ref[request]
+        kv_len = kv_lens_smem_ref[request]
         last_kv_block = jnp.maximum(pl.cdiv(kv_len, block_kv), 1) - 1
         return ScheduleItem(
             step_position,
@@ -492,14 +338,6 @@ def mla_decode_kernel(
         start = jnp.maximum(kv_len - query_tokens, 0) // tile_rows * tile_rows
         end = (kv_len + tile_rows - 1) // tile_rows * tile_rows
         return start, end
-
-    def _physical_page(request, page_index, num_tokens):
-        # Note (david): a copy of no tokens still forms its address, so it
-        # reads page 0, never a block_table entry past the request's pages.
-        table_index = request * pages_per_seq + jnp.minimum(
-            page_index, pages_per_seq - 1
-        )
-        return jnp.where(num_tokens > 0, block_table_ref[table_index], 0)
 
     def _append_row(request):
         """Row of the request's new tokens and tiles in the append buffers."""
@@ -532,14 +370,14 @@ def mla_decode_kernel(
                             0,
                         )
                     )
-                    page_id = _physical_page(
+                    page_id = request_page(
                         item.request,
                         item.kv_block * pages_per_item + page,
                         num_tokens,
                     )
                     pltpu.make_async_copy(
-                        cache_token_rows.at[page_id, pl.ds(0, num_tokens)],
-                        kv_ring.at[
+                        token_rows_hbm_ref.at[page_id, pl.ds(0, num_tokens)],
+                        kv_ring_vmem_ref.at[
                             slot,
                             pl.ds(slot_offset + page * page_size, num_tokens),
                         ],
@@ -554,7 +392,7 @@ def mla_decode_kernel(
                         0,
                     )
                 )
-                page_id = _physical_page(
+                page_id = request_page(
                     item.request,
                     item.kv_block // items_per_page,
                     num_tokens,
@@ -563,10 +401,10 @@ def mla_decode_kernel(
                     lax.rem(item.kv_block, items_per_page) * block_kv
                 )
                 pltpu.make_async_copy(
-                    cache_token_rows.at[
+                    token_rows_hbm_ref.at[
                         page_id, pl.ds(page_offset, num_tokens)
                     ],
-                    kv_ring.at[slot, pl.ds(slot_offset, num_tokens)],
+                    kv_ring_vmem_ref.at[slot, pl.ds(slot_offset, num_tokens)],
                     kv_sem,
                 ).start()
         elif kv_source == KvSource.APPEND_BUFFER:
@@ -589,14 +427,14 @@ def mla_decode_kernel(
             @pl.when(num_tokens > 0)
             def _start_append_tile_copy():
                 pltpu.make_async_copy(
-                    append_tiles.at[
+                    append_tiles_vmem_ref.at[
                         _append_row(item.request),
                         pl.ds(
                             _tile_aligned(copy_start - append_start),
                             num_tokens,
                         ),
                     ],
-                    kv_ring.at[
+                    kv_ring_vmem_ref.at[
                         slot,
                         pl.ds(
                             slot_offset
@@ -617,13 +455,15 @@ def mla_decode_kernel(
             def _start_query_copies():
                 query_sem = dma_sems.at[SEM_QUERY, slot]
                 pltpu.make_async_copy(
-                    q_nope_hbm.at[item.request],
-                    query_ring.at[item.query_slot, :, pl.ds(0, latent_dim)],
+                    q_nope_hbm_ref.at[item.request],
+                    query_ring_vmem_ref.at[
+                        item.query_slot, :, pl.ds(0, latent_dim)
+                    ],
                     query_sem,
                 ).start()
                 pltpu.make_async_copy(
-                    q_pe_hbm.at[item.request],
-                    q_pe_ring.at[item.query_slot],
+                    q_pe_hbm_ref.at[item.request],
+                    q_pe_ring_vmem_ref.at[item.query_slot],
                     query_sem,
                 ).start()
 
@@ -661,7 +501,7 @@ def mla_decode_kernel(
                 item.kv_len - item_start - tile_offset,
                 tile_rows,
             )
-            rows = kv_ring.at[
+            rows = kv_ring_vmem_ref.at[
                 slot,
                 pl.ds(
                     _tile_aligned(item.step_position * block_kv + tile_offset),
@@ -771,8 +611,8 @@ def mla_decode_kernel(
                 # P @ V takes fp8 probabilities.
                 group_scores[item.step_position] = (
                     lax.dot_general(
-                        query_ring[item.query_slot],
-                        kv_ring[
+                        query_ring_vmem_ref[item.query_slot],
+                        kv_ring_vmem_ref[
                             slot,
                             pl.ds(item.step_position * block_kv, block_kv),
                             :row_dim,
@@ -798,8 +638,7 @@ def mla_decode_kernel(
                 else:
                     max_row_sum = jnp.maximum(max_row_sum, row_sum)
                 # Note (david): the probabilities round to the cache's dtype,
-                # as MLA v2's p_same_dtype_as_v rounds them, so an fp8
-                # cache's P @ V runs at the MXU's fp8 rate.
+                # so an fp8 cache's P @ V runs at the MXU's fp8 rate.
                 group_probabilities[item.step_position] = (
                     probabilities.astype(cache_dtype),
                     fp8_unscale,
@@ -814,7 +653,7 @@ def mla_decode_kernel(
                 ]
                 raw_pv = jnp.dot(
                     probabilities,
-                    kv_ring[
+                    kv_ring_vmem_ref[
                         slot,
                         pl.ds(item.step_position * block_kv, block_kv),
                         :latent_dim,
@@ -850,8 +689,8 @@ def mla_decode_kernel(
 
     def _output_copy(request, output_slot):
         return pltpu.make_async_copy(
-            output_ring.at[output_slot],
-            output_hbm.at[request],
+            output_ring_vmem_ref.at[output_slot],
+            out_hbm_ref.at[request],
             dma_sems.at[SEM_OUTPUT, output_slot],
         )
 
@@ -866,9 +705,9 @@ def mla_decode_kernel(
         # and its lse +inf whatever its masked state holds.
         has_keys = item.kv_len > 0
         inverse_row_sum = jnp.where(has_keys, kv_scale / row_sum, 0.0)
-        output_ring[output_slot] = (
+        output_ring_vmem_ref[output_slot] = (
             accumulator * lane_broadcast(inverse_row_sum, latent_dim)
-        ).astype(output_ring.dtype)
+        ).astype(output_ring_vmem_ref.dtype)
         _output_copy(item.request, output_slot).start()
         if return_lse:
             lse = jnp.where(
@@ -880,8 +719,8 @@ def mla_decode_kernel(
             is_request_lane = lax.broadcasted_iota(
                 jnp.int32, lse.shape, 1
             ) == lax.rem(item.request, NUM_LANES)
-            lse_ref[lse_tile] = jnp.where(
-                is_request_lane, lse, lse_ref[lse_tile]
+            lse_vmem_ref[lse_tile] = jnp.where(
+                is_request_lane, lse, lse_vmem_ref[lse_tile]
             )
 
     def _wait_step_copies(slot, items):
@@ -903,20 +742,22 @@ def mla_decode_kernel(
 
         @pl.when(step_tokens > 0)
         def _wait_kv_copies():
-            staged = kv_ring.at[slot, pl.ds(0, _tile_aligned(step_tokens))]
+            staged = kv_ring_vmem_ref.at[
+                slot, pl.ds(0, _tile_aligned(step_tokens))
+            ]
             pltpu.make_async_copy(
                 staged, staged, dma_sems.at[SEM_KV, slot]
             ).wait()
 
         @pl.when(num_new_requests > 0)
         def _wait_query_copies():
-            query_rows = query_ring.at[
+            query_rows = query_ring_vmem_ref.at[
                 pl.ds(0, num_new_requests), :, pl.ds(0, latent_dim)
             ]
             pltpu.make_async_copy(
                 query_rows, query_rows, dma_sems.at[SEM_QUERY, slot]
             ).wait()
-            q_pe_rows = q_pe_ring.at[pl.ds(0, num_new_requests)]
+            q_pe_rows = q_pe_ring_vmem_ref.at[pl.ds(0, num_new_requests)]
             pltpu.make_async_copy(
                 q_pe_rows, q_pe_rows, dma_sems.at[SEM_QUERY, slot]
             ).wait()
@@ -934,20 +775,30 @@ def mla_decode_kernel(
         # can address, so it reaches its lanes of the query rows through
         # vector stores.
         for item in items:
-            query_ring[item.query_slot, :, pl.ds(latent_dim, rope_dim)] = (
-                q_pe_ring[item.query_slot]
-            )
+            query_ring_vmem_ref[
+                item.query_slot, :, pl.ds(latent_dim, rope_dim)
+            ] = q_pe_ring_vmem_ref[item.query_slot]
         state, item_states, max_row_sum = _attend_step(
             slot,
             items,
-            (row_max_ref[...], row_sum_ref[...], accumulator_ref[...]),
+            (
+                row_max_vmem_ref[...],
+                row_sum_vmem_ref[...],
+                accumulator_vmem_ref[...],
+            ),
         )
-        row_max_ref[...], row_sum_ref[...], accumulator_ref[...] = state
+        (
+            row_max_vmem_ref[...],
+            row_sum_vmem_ref[...],
+            accumulator_vmem_ref[...],
+        ) = state
         # Note (david): an anchored row sum only grows within a request and
         # bounds each of its terms, so the largest any item left passes the
         # guard bound exactly when a score may have overflowed (or is NaN,
         # which maximum keeps).
-        max_row_sum_ref[...] = jnp.maximum(max_row_sum_ref[...], max_row_sum)
+        max_row_sum_vmem_ref[...] = jnp.maximum(
+            max_row_sum_vmem_ref[...], max_row_sum
+        )
         # Note (david): the copies overwrite the slot the items have just
         # read, so they start after its last load.
         _start_step_copies(
@@ -980,8 +831,10 @@ def mla_decode_kernel(
         )
         scores = (
             lax.dot_general(
-                query_ring[item.query_slot],
-                kv_ring[slot, pl.ds(first_row, replay_chunk), :row_dim],
+                query_ring_vmem_ref[item.query_slot],
+                kv_ring_vmem_ref[
+                    slot, pl.ds(first_row, replay_chunk), :row_dim
+                ],
                 NT_DIM_NUMBERS,
                 preferred_element_type=jnp.float32,
             )
@@ -993,8 +846,8 @@ def mla_decode_kernel(
             jnp.asarray(MASKED_SCORE, s_dtype),
         )
         is_first = jnp.logical_and(item.is_first_block, chunk == 0)
-        previous_max = jnp.where(is_first, MASKED_SCORE, row_max_ref[...])
-        previous_sum = jnp.where(is_first, 0.0, row_sum_ref[...])
+        previous_max = jnp.where(is_first, MASKED_SCORE, row_max_vmem_ref[...])
+        previous_sum = jnp.where(is_first, 0.0, row_sum_vmem_ref[...])
         chunk_max = chunk_scores.max(axis=1, keepdims=True).astype(jnp.float32)
         row_max = jnp.maximum(
             previous_max, lane_broadcast(chunk_max, NUM_LANES)
@@ -1003,27 +856,27 @@ def mla_decode_kernel(
         probabilities = jnp.exp2(
             chunk_scores - lane_broadcast(row_max.astype(s_dtype), replay_chunk)
         )
-        row_max_ref[...] = row_max
-        row_sum_ref[...] = rescale * previous_sum + lane_broadcast(
+        row_max_vmem_ref[...] = row_max
+        row_sum_vmem_ref[...] = rescale * previous_sum + lane_broadcast(
             probabilities.astype(jnp.float32).sum(axis=1, keepdims=True),
             NUM_LANES,
         )
         pv = jnp.dot(
             probabilities.astype(cache_dtype),
-            kv_ring[slot, pl.ds(first_row, replay_chunk), :latent_dim],
+            kv_ring_vmem_ref[slot, pl.ds(first_row, replay_chunk), :latent_dim],
             preferred_element_type=jnp.float32,
         )
-        carried = jnp.where(is_first, 0.0, accumulator_ref[...])
-        accumulator_ref[...] = (
+        carried = jnp.where(is_first, 0.0, accumulator_vmem_ref[...])
+        accumulator_vmem_ref[...] = (
             carried * lane_broadcast(rescale, latent_dim) + pv
         )
         return carry
 
     def _replay_item(step, slot, step_position, carry):
         item = _schedule_item(step, step_position)
-        query_ring[item.query_slot, :, pl.ds(latent_dim, rope_dim)] = q_pe_ring[
-            item.query_slot
-        ]
+        query_ring_vmem_ref[item.query_slot, :, pl.ds(latent_dim, rope_dim)] = (
+            q_pe_ring_vmem_ref[item.query_slot]
+        )
         lax.fori_loop(
             0,
             block_kv // replay_chunk,
@@ -1034,7 +887,10 @@ def mla_decode_kernel(
         @pl.when(item.is_last_block)
         def _finish():
             _finish_request(
-                item, row_max_ref[...], row_sum_ref[...], accumulator_ref[...]
+                item,
+                row_max_vmem_ref[...],
+                row_sum_vmem_ref[...],
+                accumulator_vmem_ref[...],
             )
 
         return carry
@@ -1062,7 +918,7 @@ def mla_decode_kernel(
         for each of the two pages they can span."""
         # Note (david): a page holds whole tiles and a request's new tokens
         # fit in one tile's length, so they span at most two pages.
-        append_start, append_end = _append_tile_range(kv_lens_ref[request])
+        append_start, append_end = _append_tile_range(kv_lens_smem_ref[request])
         num_tokens = append_end - append_start
         page_index = append_start // page_size
         page_offset = append_start - page_index * page_size
@@ -1070,13 +926,13 @@ def mla_decode_kernel(
         second_tokens = num_tokens - first_tokens
         return num_tokens, (
             (
-                _physical_page(request, page_index, first_tokens),
+                request_page(request, page_index, first_tokens),
                 _tile_aligned(page_offset),
                 0,
                 _tile_aligned(first_tokens),
             ),
             (
-                _physical_page(request, page_index + 1, second_tokens),
+                request_page(request, page_index + 1, second_tokens),
                 0,
                 _tile_aligned(jnp.where(second_tokens > 0, first_tokens, 0)),
                 _tile_aligned(second_tokens),
@@ -1098,8 +954,8 @@ def mla_decode_kernel(
                 dma_sems.at[SEM_NEW_TOKENS, buffer],
             )
             for source, destination in (
-                (new_kv_c_hbm, new_latent),
-                (new_k_pe_hbm, new_rope),
+                (new_kv_c_hbm_ref, new_latent_vmem_ref),
+                (new_k_pe_hbm_ref, new_rope_vmem_ref),
             )
         )
 
@@ -1108,7 +964,7 @@ def mla_decode_kernel(
 
         @pl.when(num_tokens > 0)
         def _wait_tiles():
-            tiles = append_tiles.at[
+            tiles = append_tiles_vmem_ref.at[
                 _append_row(request), pl.ds(0, _tile_aligned(num_tokens))
             ]
             pltpu.make_async_copy(
@@ -1131,8 +987,8 @@ def mla_decode_kernel(
         _, windows = _append_windows(request)
         for page_id, page_offset, buffer_offset, num_tokens in windows:
             pltpu.make_async_copy(
-                cache_token_rows.at[page_id, pl.ds(page_offset, num_tokens)],
-                append_tiles.at[
+                token_rows_hbm_ref.at[page_id, pl.ds(page_offset, num_tokens)],
+                append_tiles_vmem_ref.at[
                     _append_row(request), pl.ds(buffer_offset, num_tokens)
                 ],
                 dma_sems.at[SEM_APPEND_READ, buffer],
@@ -1144,12 +1000,14 @@ def mla_decode_kernel(
         row's bits, and start their write-back to the cache."""
         _, windows = _append_windows(request)
         row = _append_row(request)
-        kv_len = kv_lens_ref[request]
+        kv_len = kv_lens_smem_ref[request]
         append_start, _ = _append_tile_range(kv_len)
         new_token_start = kv_len - query_tokens
-        new_token_rows[:, :latent_dim] = new_latent[row]
-        new_token_rows[:, latent_dim : latent_dim + rope_dim] = new_rope[row]
-        old_tiles = append_tiles[row]
+        new_token_rows_vmem_ref[:, :latent_dim] = new_latent_vmem_ref[row]
+        new_token_rows_vmem_ref[:, latent_dim : latent_dim + rope_dim] = (
+            new_rope_vmem_ref[row]
+        )
+        old_tiles = append_tiles_vmem_ref[row]
         token_position = append_start + lax.broadcasted_iota(
             jnp.int32, old_tiles.shape, 0
         )
@@ -1158,15 +1016,15 @@ def mla_decode_kernel(
             merged_tiles = jnp.where(
                 token_position == new_token_start + token,
                 jnp.broadcast_to(
-                    new_token_rows[pl.ds(token, 1), :], old_tiles.shape
+                    new_token_rows_vmem_ref[pl.ds(token, 1), :], old_tiles.shape
                 ),
                 merged_tiles,
             )
-        append_tiles[row] = merged_tiles
+        append_tiles_vmem_ref[row] = merged_tiles
         for page_id, page_offset, buffer_offset, num_tokens in windows:
             pltpu.make_async_copy(
-                append_tiles.at[row, pl.ds(buffer_offset, num_tokens)],
-                cache_token_rows.at[page_id, pl.ds(page_offset, num_tokens)],
+                append_tiles_vmem_ref.at[row, pl.ds(buffer_offset, num_tokens)],
+                token_rows_hbm_ref.at[page_id, pl.ds(page_offset, num_tokens)],
                 dma_sems.at[SEM_APPEND_WRITE, buffer],
             ).start()
         return carry
@@ -1212,20 +1070,32 @@ def mla_decode_kernel(
         for chunk in range(min(num_chunks, NUM_APPEND_BUFFERS)):
             _wait_chunk_writes(chunk)
 
-    query_ring[:, :, pl.ds(latent_dim, row_dim - latent_dim)] = jnp.zeros(
-        (num_query_slots, num_query_rows, row_dim - latent_dim),
-        query_ring.dtype,
+    query_ring_vmem_ref[:, :, pl.ds(latent_dim, row_dim - latent_dim)] = (
+        jnp.zeros(
+            (num_query_slots, num_query_rows, row_dim - latent_dim),
+            query_ring_vmem_ref.dtype,
+        )
     )
-    new_token_rows[...] = jnp.zeros(new_token_rows.shape, new_token_rows.dtype)
-    row_max_ref[...] = jnp.full(row_max_ref.shape, MASKED_SCORE, jnp.float32)
-    row_sum_ref[...] = jnp.zeros(row_sum_ref.shape, jnp.float32)
-    accumulator_ref[...] = jnp.zeros(accumulator_ref.shape, jnp.float32)
-    max_row_sum_ref[...] = jnp.zeros(max_row_sum_ref.shape, jnp.float32)
+    new_token_rows_vmem_ref[...] = jnp.zeros(
+        new_token_rows_vmem_ref.shape, new_token_rows_vmem_ref.dtype
+    )
+    row_max_vmem_ref[...] = jnp.full(
+        row_max_vmem_ref.shape, MASKED_SCORE, jnp.float32
+    )
+    row_sum_vmem_ref[...] = jnp.zeros(row_sum_vmem_ref.shape, jnp.float32)
+    accumulator_vmem_ref[...] = jnp.zeros(
+        accumulator_vmem_ref.shape, jnp.float32
+    )
+    max_row_sum_vmem_ref[...] = jnp.zeros(
+        max_row_sum_vmem_ref.shape, jnp.float32
+    )
     _start_chunk_reads(num_chunks - 1)
     # Note (david): the first steps' cached tokens and queries do not depend
     # on the append, so they start before it and overlap it.
     for step in range(NUM_STAGES):
-        kv_ring[step] = jnp.zeros(kv_ring.shape[1:], kv_ring.dtype)
+        kv_ring_vmem_ref[step] = jnp.zeros(
+            (ring_tokens, row_dim), kv_ring_vmem_ref.dtype
+        )
         _start_step_copies(
             step,
             step,
@@ -1251,17 +1121,19 @@ def mla_decode_kernel(
     # step can replay in place; the replay reruns the whole schedule once with
     # the online softmax, rewriting every output. Every write-back has landed,
     # so the replay stages every token from the cache.
-    should_replay_ref[0] = jnp.any(
-        jnp.logical_not(max_row_sum_ref[...] <= 2.0**guard_threshold)
+    should_replay_smem_ref[0] = jnp.any(
+        jnp.logical_not(max_row_sum_vmem_ref[...] <= 2.0**guard_threshold)
     ).astype(jnp.int32)
 
-    @pl.when(should_replay_ref[0] > 0)
+    @pl.when(should_replay_smem_ref[0] > 0)
     def _replay():
-        row_max_ref[...] = jnp.full(
-            row_max_ref.shape, MASKED_SCORE, jnp.float32
+        row_max_vmem_ref[...] = jnp.full(
+            row_max_vmem_ref.shape, MASKED_SCORE, jnp.float32
         )
-        row_sum_ref[...] = jnp.zeros(row_sum_ref.shape, jnp.float32)
-        accumulator_ref[...] = jnp.zeros(accumulator_ref.shape, jnp.float32)
+        row_sum_vmem_ref[...] = jnp.zeros(row_sum_vmem_ref.shape, jnp.float32)
+        accumulator_vmem_ref[...] = jnp.zeros(
+            accumulator_vmem_ref.shape, jnp.float32
+        )
         for step in range(NUM_STAGES):
             _start_step_copies(
                 step, step, kv_source=KvSource.CACHE, copy_queries=True
@@ -1286,25 +1158,25 @@ def mla_decode_pallas(
     causal: bool,
     return_lse: bool,
     interpret: bool,
-    config: MlaDecodeConfig,
+    block_kv: int,
+    items_per_step: int,
 ) -> tuple[jax.Array, ...]:
-    """flash_mla_decode's pallas_call on operands it has checked, at config.
+    """flash_mla_decode's pallas_call on operands it has checked, at items of
+    block_kv tokens and steps of items_per_step items.
 
     Returns (out, kv_cache), or (out, kv_cache, lse) with return_lse, as
     flash_mla_decode does.
     """
     batch, query_tokens, num_heads, latent_dim = q_nope.shape
-    rope_dim = q_pe.shape[-1]
+    _, _, _, rope_dim = q_pe.shape
     _, page_words, packing, row_dim = kv_cache.shape
+    _, pages_per_seq = block_table.shape
     page_size = page_words * packing
-    pages_per_seq = block_table.shape[1]
     cache_dtype = kv_cache.dtype
-    is_quantized = kv_scale is not None
     # Note (david): a request's query tokens fold into its query rows,
     # token-major, so one score matmul an item covers all s_q * H rows as the
     # MXU's M dimension.
     num_query_rows = query_tokens * num_heads
-    block_kv, items_per_step = config
     # Note (david): an item is whole lane tiles, and whole pages or a whole
     # fraction of one.
     if (
@@ -1314,15 +1186,15 @@ def mla_decode_pallas(
         or items_per_step < 1
     ):
         raise ValueError(
-            f"{config} needs block_kv a multiple of {NUM_LANES} and either a"
-            f" multiple or a divisor of page_size {page_size}, and"
-            " items_per_step >= 1."
+            f"block_kv={block_kv}, items_per_step={items_per_step} needs"
+            f" block_kv a multiple of {NUM_LANES} and either a multiple or a"
+            f" divisor of page_size {page_size}, and items_per_step >= 1."
         )
     blocks_per_request = pl.cdiv(pages_per_seq * page_size, block_kv)
     if blocks_per_request >= KV_BLOCK_MASK or batch >= 1 << (
         31 - REQUEST_SHIFT
     ):
-        raise ValueError(
+        raise NotImplementedError(
             f"batch {batch} or {blocks_per_request} blocks a request overflow"
             " a schedule entry."
         )
@@ -1334,100 +1206,128 @@ def mla_decode_pallas(
     )
     q_nope_rows = q_nope.reshape(batch, num_query_rows, latent_dim)
     q_pe_rows = q_pe.reshape(batch, num_query_rows, rope_dim)
-    # Note (david): the Pallas interpreter takes no ref reshape, so an
-    # interpreted call hands the kernel the token rows.
-    if interpret:
-        cache_operand = kv_cache.reshape(kv_cache.shape[0], page_size, row_dim)
-    else:
-        cache_operand = kv_cache
+    cache_operand = kernel_cache_operand(kv_cache, interpret=interpret)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
-    out_shapes = [
-        jax.ShapeDtypeStruct(q_nope_rows.shape, q_nope.dtype),
-        jax.ShapeDtypeStruct(cache_operand.shape, cache_dtype),
-    ]
-    out_specs = [hbm_spec, hbm_spec]
+    scalar_prefetches = {
+        "schedule_smem_ref": schedule,
+        "kv_lens_smem_ref": kv_lens,
+        "block_table_smem_ref": block_table.reshape(-1),
+    }
+    inputs = {
+        "q_nope_hbm_ref": (q_nope_rows, hbm_spec),
+        "q_pe_hbm_ref": (q_pe_rows, hbm_spec),
+        "new_kv_c_hbm_ref": (new_kv_c, hbm_spec),
+        "new_k_pe_hbm_ref": (new_k_pe, hbm_spec),
+        "aliased_cache_hbm_ref": (cache_operand, hbm_spec),
+    }
+    if kv_scale is not None:
+        inputs["kv_scale_smem_ref"] = (
+            kv_scale.reshape(1),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+        )
+    outputs = {
+        "out_hbm_ref": (
+            jax.ShapeDtypeStruct(q_nope_rows.shape, q_nope.dtype),
+            hbm_spec,
+        ),
+        "cache_hbm_ref": (
+            jax.ShapeDtypeStruct(cache_operand.shape, cache_dtype),
+            hbm_spec,
+        ),
+    }
     if return_lse:
         lse_shape = (pl.cdiv(batch, NUM_LANES), num_query_rows, NUM_LANES)
-        out_shapes.append(jax.ShapeDtypeStruct(lse_shape, jnp.float32))
-        out_specs.append(pl.BlockSpec(lse_shape, lambda *_: (0, 0, 0)))
+        outputs["lse_vmem_ref"] = (
+            jax.ShapeDtypeStruct(lse_shape, jnp.float32),
+            pl.BlockSpec(lse_shape, lambda *_: (0, 0, 0)),
+        )
     num_query_slots = NUM_STAGES * items_per_step
-    num_output_slots = 2 * items_per_step
+    num_output_slots = OUTPUT_RING_STEPS * items_per_step
     append_chunk = mla_append_chunk(batch, items_per_step)
     num_append_rows = NUM_APPEND_BUFFERS * append_chunk
     append_tokens = max_append_tokens(query_tokens, cache_dtype)
-    scratch_shapes = (
-        # kv_ring
-        pltpu.VMEM(
+    scratch_shapes = {
+        "kv_ring_vmem_ref": pltpu.VMEM(
             (NUM_STAGES, items_per_step * block_kv, row_dim), cache_dtype
         ),
-        # query_ring
-        pltpu.VMEM((num_query_slots, num_query_rows, row_dim), q_nope.dtype),
-        # q_pe_ring
-        pltpu.VMEM((num_query_slots, num_query_rows, rope_dim), q_pe.dtype),
-        # new_latent
-        pltpu.VMEM((num_append_rows, query_tokens, latent_dim), cache_dtype),
-        # new_rope
-        pltpu.VMEM((num_append_rows, query_tokens, rope_dim), cache_dtype),
-        # new_token_rows
-        pltpu.VMEM((query_tokens, row_dim), cache_dtype),
-        # append_tiles
-        pltpu.VMEM((num_append_rows, append_tokens, row_dim), cache_dtype),
-        # output_ring
-        pltpu.VMEM(
+        "query_ring_vmem_ref": pltpu.VMEM(
+            (num_query_slots, num_query_rows, row_dim), q_nope.dtype
+        ),
+        "q_pe_ring_vmem_ref": pltpu.VMEM(
+            (num_query_slots, num_query_rows, rope_dim), q_pe.dtype
+        ),
+        "new_latent_vmem_ref": pltpu.VMEM(
+            (num_append_rows, query_tokens, latent_dim), cache_dtype
+        ),
+        "new_rope_vmem_ref": pltpu.VMEM(
+            (num_append_rows, query_tokens, rope_dim), cache_dtype
+        ),
+        "new_token_rows_vmem_ref": pltpu.VMEM(
+            (query_tokens, row_dim), cache_dtype
+        ),
+        "append_tiles_vmem_ref": pltpu.VMEM(
+            (num_append_rows, append_tokens, row_dim), cache_dtype
+        ),
+        "output_ring_vmem_ref": pltpu.VMEM(
             (num_output_slots, num_query_rows, latent_dim), q_nope.dtype
         ),
-        # row_max_ref
-        pltpu.VMEM((num_query_rows, NUM_LANES), jnp.float32),
-        # row_sum_ref
-        pltpu.VMEM((num_query_rows, NUM_LANES), jnp.float32),
-        # accumulator_ref
-        pltpu.VMEM((num_query_rows, latent_dim), jnp.float32),
-        # max_row_sum_ref
-        pltpu.VMEM((num_query_rows, NUM_LANES), jnp.float32),
-        # should_replay_ref
-        pltpu.SMEM((1,), jnp.int32),
-        # dma_sems
-        pltpu.SemaphoreType.DMA((
+        "row_max_vmem_ref": pltpu.VMEM(
+            (num_query_rows, NUM_LANES), jnp.float32
+        ),
+        "row_sum_vmem_ref": pltpu.VMEM(
+            (num_query_rows, NUM_LANES), jnp.float32
+        ),
+        "accumulator_vmem_ref": pltpu.VMEM(
+            (num_query_rows, latent_dim), jnp.float32
+        ),
+        "max_row_sum_vmem_ref": pltpu.VMEM(
+            (num_query_rows, NUM_LANES), jnp.float32
+        ),
+        "should_replay_smem_ref": pltpu.SMEM((1,), jnp.int32),
+        "dma_sems": pltpu.SemaphoreType.DMA((
             NUM_SEM_ROWS,
             max(NUM_STAGES, num_output_slots, NUM_APPEND_BUFFERS),
         )),
-    )
+    }
+    ref_names = (*scalar_prefetches, *inputs, *outputs, *scratch_shapes)
     kernel = functools.partial(
         mla_decode_kernel,
         batch=batch,
         page_size=page_size,
         pages_per_seq=pages_per_seq,
-        config=config,
+        block_kv=block_kv,
+        items_per_step=items_per_step,
         append_chunk=append_chunk,
         num_heads=num_heads,
         sm_scale_log2=sm_scale * LOG2E,
         s_dtype=s_dtype,
         is_causal=causal,
-        return_lse=return_lse,
-        is_quantized=is_quantized,
         # Note (david): sized on the block table's capacity, which bounds
         # every kv_lens.
         guard_threshold=overflow_guard_threshold(pages_per_seq * page_size),
     )
-    scalar_prefetches = (schedule, kv_lens, block_table.reshape(-1))
-    inputs = [q_nope_rows, q_pe_rows, new_kv_c, new_k_pe, cache_operand]
-    in_specs = [hbm_spec] * len(inputs)
-    if is_quantized:
-        inputs.append(kv_scale.reshape(1))
-        in_specs.append(pl.BlockSpec(memory_space=pltpu.SMEM))
+
+    def _kernel_by_name(*refs):
+        kernel(**dict(zip(ref_names, refs, strict=True)))
+
     call = pl.pallas_call(
-        kernel,
+        _kernel_by_name,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalar_prefetches),
             grid=(1,),
-            in_specs=in_specs,
-            out_specs=out_specs,
-            scratch_shapes=scratch_shapes,
+            in_specs=[spec for _, spec in inputs.values()],
+            out_specs=[spec for _, spec in outputs.values()],
+            scratch_shapes=tuple(scratch_shapes.values()),
         ),
-        out_shape=out_shapes,
-        # Note (david): the cache operand aliases output 1, so the append
-        # lands in place.
-        input_output_aliases={len(scalar_prefetches) + 4: 1},
+        out_shape=[shape for shape, _ in outputs.values()],
+        # Note (david): the cache operand aliases the cache output, so the
+        # append lands in place.
+        input_output_aliases={
+            len(scalar_prefetches)
+            + list(inputs).index("aliased_cache_hbm_ref"): (
+                list(outputs).index("cache_hbm_ref")
+            )
+        },
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes(),
@@ -1435,7 +1335,9 @@ def mla_decode_pallas(
         name="flash_mla_decode",
         interpret=pltpu.InterpretParams() if interpret else False,
     )
-    out, updated_cache, *lse_block = call(*scalar_prefetches, *inputs)
+    out, updated_cache, *lse_block = call(
+        *scalar_prefetches.values(), *(array for array, _ in inputs.values())
+    )
     out = out.reshape(q_nope.shape)
     updated_cache = updated_cache.reshape(kv_cache.shape)
     if not return_lse:
