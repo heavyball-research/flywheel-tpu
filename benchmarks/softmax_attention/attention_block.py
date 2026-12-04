@@ -27,6 +27,8 @@ layout conversion the kernel's input needs, the kernel and the output
 projection are all inside the clock:
 
   flywheel  einsum -> (batch, heads, seq, head_dim) -> flash_attn_func
+  kvmajor   einsum -> (batch, heads, seq, head_dim) -> the experimental
+            kv-major forward (kernels/fwd_kvmajor.py, head_dim <= 128)
   splash    einsum -> (batch, heads, seq, head_dim), heads folded into batch
             -> splash attention
   rpa       einsum -> (batch * seq, heads, head_dim) -> ragged_paged_attention,
@@ -59,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import json
 import math
 import pathlib
@@ -89,7 +92,7 @@ SPLASH_TABLE = pathlib.Path(__file__).with_name("splash_tuned_v6e.json")
 # Chip, as flywheel_tpu names it, -> the suffix of the tables searched on it.
 # There is no default: a chip missing here has no tables.
 TABLE_TAGS = {"TPU v6e": "v6e", "TPU v7": "v7x"}
-IMPLS = ("flywheel", "splash", "rpa")
+IMPLS = ("flywheel", "kvmajor", "splash", "rpa")
 TRACE_CALLS = 3
 
 
@@ -215,18 +218,24 @@ def make_weights(cell):
     })
 
 
-def build_flywheel(cell, w, args):
-    """(step, fresh_state, info) for flash_attn_func on head-major q, k, v."""
+def build_flywheel(cell, w, args, kvmajor=False):
+    """(step, fresh_state, info) for flash_attn_func on head-major q, k, v,
+    or with kvmajor for the experimental kv-major forward."""
     del args  # Unused.
     import jax
     import jax.numpy as jnp
 
     from flywheel_tpu import flash_attn_func
+    from flywheel_tpu.softmax_attention.kernels.fwd_kvmajor import (
+        kvmajor_attention,
+    )
     from flywheel_tpu.softmax_attention.prefill import (
         _flash_attn_func_pcp_causal_offset,
     )
 
     def attend(q, k, v):
+        if kvmajor:
+            return kvmajor_attention(q, k, v, causal=cell.causal)
         if cell.mask == "runtime_offset":
             offset = jnp.int32(cell.seq - cell.q_len)
             return _flash_attn_func_pcp_causal_offset(q, k, v, offset)
@@ -400,6 +409,7 @@ def build_rpa(cell, w, args):
 
 BUILDERS = {
     "flywheel": build_flywheel,
+    "kvmajor": functools.partial(build_flywheel, kvmajor=True),
     "splash": build_splash,
     "rpa": build_rpa,
 }
