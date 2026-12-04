@@ -29,8 +29,9 @@ Repository = "https://github.com/heavyball-research/flywheel-tpu"
 Issues = "https://github.com/heavyball-research/flywheel-tpu/issues"
 
 [project.optional-dependencies]
-# jax[tpu] pulls the libtpu that matches its jax version.
-tpu = ["jax[tpu]>=0.11.2"]
+# libtpu is pinned on its own, as jax[tpu]==0.11.2 would take 0.0.48; requests
+# is the other package jax[tpu] adds.
+tpu = ["libtpu==0.0.50", "requests"]
 
 [dependency-groups]
 dev = ["pytest>=8", "pre-commit>=4.3"]
