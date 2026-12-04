@@ -14,12 +14,14 @@
 
 """Per-commit MLIR gate: snapshot the IR of every generated kernel.
 
-A fixed set of representative configurations is lowered through the public
-API (jax.vjp of flash_attn_func for the backward, plus the internal entry
-points listed below). Every tpu_custom_call the lowered program reaches has
-its serialized Mosaic module decoded back to text, and the XLA program around
-the kernels (pads, schedule tables, rotary gathers, masks) is kept as well. A
-commit that only moves code must leave every file byte-identical.
+A fixed set of representative configurations of every kernel package
+(softmax attention, MLA, DSA, linear attention, MoE, top-k) is lowered
+through the public API (jax.vjp of flash_attn_func for the backward, plus
+the internal entry points listed below). Every tpu_custom_call the lowered
+program reaches, TensorCore or SparseCore, has its serialized Mosaic module
+decoded back to text, and the XLA program around the kernels (pads, schedule
+tables, rotary gathers, masks) is kept as well. A commit that only moves code
+must leave every file byte-identical.
 
     PYTHONPATH=. uv run --no-sync python scripts/mlir_snapshot.py dump \
         --out results/mlir_baseline
@@ -38,7 +40,7 @@ configuration's kernels, wrapper, labels or tuned lookups differ from
 --baseline, printing what differs and the head of a unified diff (SSA value
 names shown as %_, since one inserted op renumbers every later value).
 Lowering only: no kernel runs, but the builds read the chip (tuned configs,
-VMEM size), so it runs on a TPU host.
+VMEM size, SparseCores), so it runs on a v7x host.
 
 Each configuration lowers from cleared caches (jax.clear_caches() and every
 functools cache in flywheel_tpu), so its IR and its tuned lookups do not
@@ -68,7 +70,11 @@ as a wrapper difference.
 Internal entry points (no public wrapper; a commit that moves them updates
 the imports here): softmax_attention.prefill._flash_attn_func_pcp_causal_offset
 (the runtime-offset kernel tpu-inference's PCP attention calls),
-softmax_attention.page.write_kv_cache_pages, and
+softmax_attention.page.write_kv_cache_pages, the pinned-config MLA kernels
+softmax_attention.mla.kernels.{decode.mla_decode_pallas,
+prefill.mla_prefill_pallas, cache_write.mla_cache_write_pallas}, the MoE
+kernels moe.kernels.{sc_permute.sc_permute, combine.combine, sc_topk.sc_topk}
+at shapes fused_moe does not reach, and
 softmax_attention.dispatch.lookup / _warn_untuned_once, which the tuned
 lookup record wraps.
 
@@ -88,6 +94,7 @@ import hashlib
 import importlib.metadata
 import itertools
 import json
+import math
 import os
 import pathlib
 import re
@@ -105,11 +112,47 @@ from jaxlib.mlir import ir, passmanager
 from jaxlib.mosaic.python import tpu as mosaic_tpu
 
 import flywheel_tpu
-from flywheel_tpu import linear_attention
+from flywheel_tpu import linear_attention, moe, topk
+from flywheel_tpu.moe.kernels.combine import combine
+from flywheel_tpu.moe.kernels.sc_permute import sc_permute
+from flywheel_tpu.moe.kernels.sc_topk import sc_topk
 from flywheel_tpu.softmax_attention import dispatch, prefill
+from flywheel_tpu.softmax_attention.mla.cache_write import mla_cache_write
+from flywheel_tpu.softmax_attention.mla.decode import (
+    flash_mla_decode,
+    mla_cache_shape,
+)
+from flywheel_tpu.softmax_attention.mla.kernels.cache_write import (
+    mla_cache_write_pallas,
+)
+from flywheel_tpu.softmax_attention.mla.kernels.decode import (
+    LATENT_DIM as MLA_LATENT_DIM,
+    ROPE_DIM as MLA_ROPE_DIM,
+    MlaDecodeConfig,
+    mla_decode_pallas,
+)
+from flywheel_tpu.softmax_attention.mla.kernels.prefill import (
+    MlaPrefillConfig,
+    mla_prefill_pallas,
+)
+from flywheel_tpu.softmax_attention.mla.prefill import flash_mla_prefill
 
 # Note: the page writer has no public wrapper.
 from flywheel_tpu.softmax_attention.page import write_kv_cache_pages
+from flywheel_tpu.sparse_attention.dsa import (
+    attention as dsa_attention,
+    cache_write as dsa_cache,
+    index_cache_write as dsa_index_write,
+    indexer as dsa_indexer,
+    masked_dense as dsa_masked,
+    sparse_mla as dsa_sparse,
+)
+from flywheel_tpu.sparse_attention.dsa.kernels.indexer import (
+    INDEX_HEAD_DIM as DSA_INDEX_HEAD_DIM,
+)
+from flywheel_tpu.topk.kernels.sparse_core_topk import (
+    TILE_COLUMNS as TOPK_TILE_COLUMNS,
+)
 
 FORMAT_VERSION = 2
 INDEX_FILE = "index.json"
@@ -120,6 +163,7 @@ F32 = jnp.float32
 I32 = jnp.int32
 FP8_E4M3 = jnp.float8_e4m3fn
 FP8_E5M2 = jnp.float8_e5m2
+U8 = jnp.uint8
 # A symbol reference: @bare_id or @"quoted".
 SYMBOL_REF = re.compile(r'@(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_][\w$.]*))')
 # Source information that must not survive normalization.
@@ -1194,6 +1238,842 @@ def linear_attention_cases() -> list[Case]:
     ]
 
 
+def topk_cases() -> list[Case]:
+    """The SparseCore top-k: one kernel body, built per score layout (rows,
+    bf16 row pairs, flat), output transform, row lengths, and whether a row
+    is split across subcores (fewer rows than the chip's 32 workers)."""
+    flat_k = 2048
+    flat_stride = 10 * flat_k + 1024
+    long_stride = 64 * flat_k
+
+    def _scores(rows: int, columns: int, dtype: Any = F32) -> dict[str, Any]:
+        return dict(scores=spec((rows, columns), dtype))
+
+    def _flat(rows: int, stride: int) -> dict[str, Any]:
+        columns = stride // TOPK_TILE_COLUMNS
+        return dict(scores=spec((rows, columns, TOPK_TILE_COLUMNS), F32))
+
+    def _lengths(rows: int) -> dict[str, Any]:
+        return dict(row_lengths=spec((rows,), I32))
+
+    def _offsets(rows: int) -> dict[str, Any]:
+        return dict(offsets=spec((rows,), I32))
+
+    def _paged(
+        rows: int,
+        columns: int,
+        page_size: int,
+        num_batches: int | None = None,
+        dtype: Any = F32,
+    ) -> dict[str, Any]:
+        # Note: without row_to_batch, row t reads page table row t.
+        num_pages = -(-columns // page_size)
+        arrays = _scores(rows, columns, dtype) | _lengths(rows)
+        arrays["page_table"] = spec((num_batches or rows, num_pages), I32)
+        if num_batches is not None:
+            arrays["row_to_batch"] = spec((rows,), I32)
+        return arrays
+
+    top_k = topk.top_k
+    ragged = topk.top_k_ragged_transform
+    page_table = topk.top_k_page_table_transform
+    return [
+        Case(
+            "topk_rows_single_row_k1",
+            "top_k",
+            top_k,
+            _scores(1, 151936),
+            dict(k=1),
+        ),
+        Case(
+            "topk_rows_k2048",
+            "top_k",
+            top_k,
+            _scores(40, 32768),
+            dict(k=2048),
+        ),
+        Case(
+            "topk_rows_lengths",
+            "top_k",
+            top_k,
+            _scores(5, 20480) | _lengths(5),
+            dict(k=64),
+        ),
+        Case(
+            "topk_rows_lengths_long",
+            "top_k",
+            top_k,
+            _scores(40, 65536) | _lengths(40),
+            dict(k=2048),
+        ),
+        # Note: bf16 with an odd row count widens to f32 rows.
+        Case(
+            "topk_rows_bf16_odd_lengths",
+            "top_k",
+            top_k,
+            _scores(33, 9000, BF16) | _lengths(33),
+            dict(k=300),
+        ),
+        Case(
+            "topk_rows_k_past_columns",
+            "top_k",
+            top_k,
+            _scores(4, 300) | _lengths(4),
+            dict(k=512),
+        ),
+        Case(
+            "topk_rows_return_values",
+            "top_k",
+            top_k,
+            _scores(5, 20480) | _lengths(5),
+            dict(k=64, return_values=True),
+        ),
+        Case(
+            "topk_row_pairs_bf16",
+            "top_k",
+            top_k,
+            _scores(40, 32768, BF16),
+            dict(k=2048),
+        ),
+        Case(
+            "topk_row_pairs_bf16_lengths",
+            "top_k",
+            top_k,
+            _scores(40, 32768, BF16) | _lengths(40),
+            dict(k=2048),
+        ),
+        Case(
+            "topk_flat",
+            "top_k",
+            top_k,
+            _flat(40, long_stride),
+            dict(k=flat_k),
+        ),
+        Case(
+            "topk_flat_lengths_split",
+            "top_k",
+            top_k,
+            _flat(17, flat_stride) | _lengths(17),
+            dict(k=flat_k),
+        ),
+        Case(
+            "topk_flat_lengths_long",
+            "top_k",
+            top_k,
+            _flat(40, long_stride) | _lengths(40),
+            dict(k=flat_k),
+        ),
+        Case(
+            "topk_flat_single_row",
+            "top_k",
+            top_k,
+            _flat(1, long_stride) | _lengths(1),
+            dict(k=flat_k),
+        ),
+        # Note: more rows than one subcore holds lengths for, so the lengths
+        # load in blocks.
+        Case(
+            "topk_flat_many_rows",
+            "top_k",
+            top_k,
+            _flat(32768, 3072) | _lengths(32768),
+            dict(k=flat_k),
+        ),
+        Case(
+            "topk_ragged",
+            "top_k_ragged_transform",
+            ragged,
+            _scores(3, 5000) | _lengths(3) | _offsets(3),
+            dict(k=50),
+        ),
+        Case(
+            "topk_ragged_bf16_row_pairs",
+            "top_k_ragged_transform",
+            ragged,
+            _scores(4, 5000, BF16) | _lengths(4) | _offsets(4),
+            dict(k=50),
+        ),
+        # Note: a page table row longer than the candidate list, so it is
+        # read from the flat table.
+        Case(
+            "topk_page_table_flat_row_to_batch",
+            "top_k_page_table_transform",
+            page_table,
+            _paged(8, 32768, 1, num_batches=4),
+            dict(k=64, page_size=1),
+        ),
+        Case(
+            "topk_page_table_page16",
+            "top_k_page_table_transform",
+            page_table,
+            _paged(3, 5000, 16),
+            dict(k=50, page_size=16),
+        ),
+        Case(
+            "topk_page_table_bf16_row_pairs",
+            "top_k_page_table_transform",
+            page_table,
+            _paged(4, 5000, 16, dtype=BF16),
+            dict(k=50, page_size=16),
+        ),
+    ]
+
+
+def fused_moe_prepared(
+    hidden_states: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    w_gate: jax.Array,
+    w_up: jax.Array,
+    w2: jax.Array,
+    **static: Any,
+) -> jax.Array:
+    """fused_moe on the weights prepare_expert_weights builds."""
+    w1, w2 = moe.prepare_expert_weights(w_gate, w_up, w2)
+    return moe.fused_moe(
+        hidden_states, topk_weights, topk_ids, w1, w2, **static
+    )
+
+
+def moe_case(
+    name: str,
+    api: str,
+    tokens: int,
+    hidden: int,
+    intermediate: int,
+    experts: int,
+    top_k: int,
+    **static: Any,
+) -> Case:
+    """A routed MoE layer, w1 and w2 as prepare_expert_weights returns them
+    (intermediate padded to 128) except for fused_moe_prepared, which builds
+    them from the unpadded weights."""
+    padded = -(-intermediate // 128) * 128
+    arrays = dict(hidden_states=spec((tokens, hidden)))
+    if api == "fused_moe_softmax_topk":
+        arrays["router_logits"] = spec((tokens, experts))
+        static["top_k"] = top_k
+    else:
+        arrays["topk_weights"] = spec((tokens, top_k), F32)
+        arrays["topk_ids"] = spec((tokens, top_k), I32)
+    if api == "fused_moe_prepared":
+        arrays |= dict(
+            w_gate=spec((experts, hidden, intermediate)),
+            w_up=spec((experts, hidden, intermediate)),
+            w2=spec((experts, intermediate, hidden)),
+        )
+        entry = fused_moe_prepared
+    else:
+        arrays |= dict(
+            w1=spec((experts, hidden, 2 * padded)),
+            w2=spec((experts, padded, hidden)),
+        )
+        entry = getattr(moe, api)
+    return Case(name, api, entry, arrays, static)
+
+
+def moe_cases() -> list[Case]:
+    """fused_moe, fused_moe_softmax_topk and the kernels behind them.
+
+    On v7x every fused_moe reaches sc_permute and the fused MLP; the combine
+    is the TensorCore kernel at a few tokens and sc_combine from a few
+    hundred; the routing is sc_topk from tokens * experts >= 2048 * 128, XLA
+    below. The direct kernel calls reach shapes fused_moe does not.
+    """
+    fused = "fused_moe"
+    prepared = "fused_moe_prepared"
+    routed = "fused_moe_softmax_topk"
+    num_pairs = 65536 * 8
+    return [
+        moe_case("moe_tc_combine", fused, 3, 2048, 768, 128, 8),
+        moe_case("moe_sc_combine", fused, 777, 2048, 768, 128, 8),
+        moe_case("moe_prepared_tc_combine", prepared, 3, 2048, 192, 128, 8),
+        moe_case("moe_prepared_pad_96", prepared, 777, 2048, 96, 128, 8),
+        # Note: top_k 10 gathers 8 tokens per indirect DMA, not 16.
+        moe_case("moe_top_k10_e512", fused, 256, 2048, 512, 512, 10),
+        # Note: two whole experts do not fit VMEM, so the weights stream in
+        # column blocks.
+        moe_case("moe_wide_h7168", fused, 512, 7168, 2048, 8, 8),
+        moe_case("moe_wide_h4096_top_k2", fused, 64, 4096, 1792, 8, 2),
+        moe_case("moe_gelu", fused, 777, 2048, 768, 128, 8, activation="gelu"),
+        moe_case(
+            "moe_no_tail_bucket",
+            fused,
+            777,
+            2048,
+            768,
+            128,
+            8,
+            tail_bucket=False,
+        ),
+        moe_case(
+            "moe_weight_blocks",
+            fused,
+            777,
+            2048,
+            768,
+            128,
+            8,
+            weight_block_columns=256,
+        ),
+        moe_case(
+            "moe_weight_block_segments",
+            fused,
+            777,
+            2048,
+            768,
+            128,
+            8,
+            weight_block_columns=256,
+            weight_block_segment_rows=128,
+        ),
+        # Note: 3 weight blocks of 256 columns match 3 row segments of 128.
+        moe_case(
+            "moe_gather_pipeline",
+            fused,
+            777,
+            2048,
+            768,
+            128,
+            8,
+            weight_block_columns=256,
+            tile_m=384,
+            gather_pipeline_rows=128,
+        ),
+        moe_case(
+            "moe_no_prefetch",
+            fused,
+            777,
+            2048,
+            192,
+            128,
+            8,
+            pipeline_depths=moe.PipelineDepths(
+                lhs_depth=2,
+                lhs_ahead=0,
+                w1_depth=1,
+                w1_ahead=0,
+                w2_depth=1,
+                w2_ahead=0,
+                out_depth=1,
+            ),
+        ),
+        moe_case("moe_routed_xla_top_k", routed, 777, 2048, 768, 128, 8),
+        moe_case("moe_routed_sc_top_k", routed, 4096, 2048, 768, 128, 8),
+        # Note: 512 experts over 4096 tokens pair the rows of a word.
+        moe_case(
+            "moe_routed_sc_top_k_paired", routed, 4096, 2048, 512, 512, 10
+        ),
+        # Note: more pairs than one block per subcore.
+        Case(
+            "moe_sc_permute_blocks",
+            "sc_permute",
+            sc_permute,
+            dict(
+                topk_ids=spec((num_pairs,), I32),
+                topk_weights=spec((num_pairs,), F32),
+            ),
+            dict(num_experts=128, top_k=8),
+        ),
+        Case(
+            "moe_tc_combine_tiles",
+            "combine",
+            combine,
+            dict(src=spec((6272, 2, 1024)), inv_perm=spec((6272,), I32)),
+            dict(top_k=8, num_tokens=777),
+        ),
+        # Note: wide rows halve the token tile until it fits VMEM.
+        Case(
+            "moe_tc_combine_wide",
+            "combine",
+            combine,
+            dict(src=spec((4096, 2, 3584)), inv_perm=spec((4096,), I32)),
+            dict(top_k=8, num_tokens=512),
+        ),
+        # Note: 777 tokens and 100 experts both pad.
+        Case(
+            "moe_sc_top_k_padded",
+            "sc_topk",
+            sc_topk,
+            dict(router_logits=spec((777, 100))),
+            dict(top_k=8),
+        ),
+    ]
+
+
+MLA_SM_SCALE = (MLA_LATENT_DIM + MLA_ROPE_DIM) ** -0.5
+
+
+def mla_paged(
+    batch: int, pages_per_seq: int, page_size: int, dtype: Any
+) -> dict[str, jax.ShapeDtypeStruct]:
+    """The latent cache in MLA v2's word layout, each request owning
+    pages_per_seq pages of it."""
+    num_pages = batch * pages_per_seq
+    return dict(
+        kv_cache=spec(mla_cache_shape(num_pages, page_size, dtype), dtype),
+        kv_lens=spec((batch,), I32),
+        block_table=spec((batch, pages_per_seq), I32),
+    )
+
+
+def mla_kv_scale(dtype: Any) -> dict[str, jax.ShapeDtypeStruct]:
+    return {} if dtype == BF16 else dict(kv_scale=spec((), F32))
+
+
+def mla_decode_arrays(
+    batch: int,
+    query_tokens: int,
+    heads: int,
+    pages_per_seq: int,
+    page_size: int,
+    dtype: Any = BF16,
+) -> dict[str, jax.ShapeDtypeStruct]:
+    return (
+        dict(
+            q_nope=spec((batch, query_tokens, heads, MLA_LATENT_DIM)),
+            q_pe=spec((batch, query_tokens, heads, MLA_ROPE_DIM)),
+            new_kv_c=spec((batch, query_tokens, MLA_LATENT_DIM), dtype),
+            new_k_pe=spec((batch, query_tokens, MLA_ROPE_DIM), dtype),
+        )
+        | mla_paged(batch, pages_per_seq, page_size, dtype)
+        | mla_kv_scale(dtype)
+    )
+
+
+def mla_prefill_arrays(
+    tokens: int,
+    batch: int,
+    heads: int,
+    pages_per_seq: int,
+    page_size: int,
+    dtype: Any = BF16,
+) -> dict[str, jax.ShapeDtypeStruct]:
+    return (
+        dict(
+            q_nope=spec((tokens, heads, MLA_LATENT_DIM)),
+            q_pe=spec((tokens, heads, MLA_ROPE_DIM)),
+            cu_q_lens=spec((batch + 1,), I32),
+        )
+        | mla_paged(batch, pages_per_seq, page_size, dtype)
+        | mla_kv_scale(dtype)
+    )
+
+
+def mla_write_arrays(
+    tokens: int, batch: int, pages_per_seq: int, page_size: int, dtype: Any
+) -> dict[str, jax.ShapeDtypeStruct]:
+    return dict(
+        new_kv_c=spec((tokens, MLA_LATENT_DIM), dtype),
+        new_k_pe=spec((tokens, MLA_ROPE_DIM), dtype),
+        cu_q_lens=spec((batch + 1,), I32),
+    ) | mla_paged(batch, pages_per_seq, page_size, dtype)
+
+
+def mla_cases() -> list[Case]:
+    """MLA decode, chunked prefill and the latent cache write. A request of
+    the decode cases owns 4 pages of 64 unless noted; the prefill cases run
+    4 requests, q_lens (37, 0, 1, 130) plus 5 padding rows on prefixes
+    (300, 50, 0, 1000), unless noted."""
+    decode_api = "flash_mla_decode"
+    prefill_api = "flash_mla_prefill"
+    write_api = "mla_cache_write"
+    decode = dict(sm_scale=MLA_SM_SCALE, return_lse=True)
+    prefill = dict(
+        sm_scale=MLA_SM_SCALE,
+        return_lse=True,
+        max_seqlen_q=130,
+        max_seqlen_k=1130,
+    )
+    prefill_tokens = 173
+
+    def _decode(name: str, arrays: dict[str, Any], **static: Any) -> Case:
+        return Case(name, decode_api, flash_mla_decode, arrays, decode | static)
+
+    def _prefill(
+        name: str,
+        heads: int,
+        page_size: int,
+        pages_per_seq: int,
+        dtype: Any = BF16,
+        tokens: int = prefill_tokens,
+        **static: Any,
+    ) -> Case:
+        arrays = mla_prefill_arrays(
+            tokens, 4, heads, pages_per_seq, page_size, dtype
+        )
+        return Case(
+            name, prefill_api, flash_mla_prefill, arrays, prefill | static
+        )
+
+    def _write(
+        name: str,
+        tokens: int,
+        batch: int,
+        pages_per_seq: int,
+        page_size: int,
+        dtype: Any = BF16,
+    ) -> Case:
+        arrays = mla_write_arrays(
+            tokens, batch, pages_per_seq, page_size, dtype
+        )
+        return Case(name, write_api, mla_cache_write, arrays, {})
+
+    return [
+        _decode("mla_decode", mla_decode_arrays(2, 1, 128, 4, 64)),
+        _decode("mla_decode_causal", mla_decode_arrays(2, 4, 128, 4, 64)),
+        _decode(
+            "mla_decode_full",
+            mla_decode_arrays(2, 4, 128, 4, 64),
+            causal=False,
+        ),
+        _decode(
+            "mla_decode_bf16_scores",
+            mla_decode_arrays(2, 4, 128, 4, 64),
+            s_dtype=BF16,
+        ),
+        _decode(
+            "mla_decode_no_lse",
+            mla_decode_arrays(2, 1, 128, 4, 64),
+            return_lse=False,
+        ),
+        _decode(
+            "mla_decode_fp8_causal",
+            mla_decode_arrays(2, 4, 128, 4, 64, FP8_E4M3),
+        ),
+        _decode("mla_decode_few_heads", mla_decode_arrays(2, 1, 16, 4, 64)),
+        # Note: a page of one tile.
+        _decode("mla_decode_page16_sq16", mla_decode_arrays(3, 16, 16, 16, 16)),
+        # Note: a page of three tiles, so a KV block of 384 tokens.
+        _decode("mla_decode_page48", mla_decode_arrays(5, 4, 16, 48, 48)),
+        # Note: the append runs in chunks of 64 requests and the lse spans
+        # two lane tiles.
+        _decode("mla_decode_batch130", mla_decode_arrays(130, 4, 128, 4, 64)),
+        _decode("mla_decode_batch1", mla_decode_arrays(1, 1, 128, 4, 64)),
+        # Note: a page holds two KV blocks.
+        _decode("mla_decode_page1024", mla_decode_arrays(2, 1, 128, 4, 1024)),
+        # Note: a tuned entry, its KV block 4096 tokens.
+        _decode("mla_decode_tuned", mla_decode_arrays(16, 1, 128, 64, 64)),
+        # Note: a pinned block of 640 tokens replays its chunk in one step.
+        Case(
+            "mla_decode_pallas_block640",
+            "mla_decode_pallas",
+            mla_decode_pallas,
+            mla_decode_arrays(2, 4, 16, 64, 64),
+            dict(
+                sm_scale=MLA_SM_SCALE,
+                kv_scale=None,
+                s_dtype=jnp.dtype(F32),
+                causal=True,
+                return_lse=True,
+                interpret=False,
+                config=MlaDecodeConfig(block_kv=640, items_per_step=2),
+            ),
+        ),
+        _prefill("mla_prefill", 16, 64, 20),
+        _prefill("mla_prefill_full", 16, 64, 20, causal=False),
+        _prefill("mla_prefill_no_lse", 16, 64, 20, return_lse=False),
+        _prefill("mla_prefill_fp8", 16, 64, 20, FP8_E4M3),
+        _prefill("mla_prefill_h8", 8, 64, 20, tokens=168),
+        _prefill("mla_prefill_h128_page512", 128, 512, 3),
+        # Note: 32 pages in a KV block.
+        _prefill("mla_prefill_page16", 16, 16, 80),
+        # Note: a KV block of half a page.
+        _prefill("mla_prefill_fp8_page1024", 16, 1024, 2, FP8_E4M3),
+        # Note: 2 requests, q_lens (37, 5) on prefixes (1500, 300), and a
+        # pinned KV block of 128 tokens, half a lane tile of 256.
+        Case(
+            "mla_prefill_pallas_block_kv128",
+            "mla_prefill_pallas",
+            mla_prefill_pallas,
+            mla_prefill_arrays(42, 2, 16, 28, 64),
+            dict(
+                sm_scale=MLA_SM_SCALE,
+                kv_scale=None,
+                causal=True,
+                return_lse=True,
+                max_seqlen_q=37,
+                interpret=False,
+                config=MlaPrefillConfig(block_q=4, block_kv=128, row_groups=1),
+            ),
+        ),
+        # Note: 137 tokens, no whole tile, so the wrapper pads them.
+        _write("mla_cache_write_padded", 137, 9, 4, 64),
+        _write("mla_cache_write_fp8_padded", 137, 9, 4, 64, FP8_E4M3),
+        _write("mla_cache_write_whole_tiles", 2448, 16, 2, 512),
+        # Note: two groups of 1024 tokens.
+        _write("mla_cache_write_fp8_groups", 1600, 3, 4, 512, FP8_E4M3),
+        Case(
+            "mla_cache_write_pallas_group16",
+            "mla_cache_write_pallas",
+            mla_cache_write_pallas,
+            mla_write_arrays(370, 7, 4, 64, BF16),
+            dict(group_tokens=16, interpret=False),
+        ),
+    ]
+
+
+# A DSA batch: the q_lens and kv_lens of its requests.
+DsaCell = tuple[tuple[int, ...], tuple[int, ...]]
+DSA_DECODE_CELL = ((1, 3, 7, 2), (1, 63, 127, 64))
+DSA_MIXED_CELL = ((129, 3, 1), (4097, 2051, 2049))
+# Note: past MIN_ROUTED_TOKENS, its requests in all three routes.
+DSA_ROUTED_CELL = ((4, 64, 63, 641), (16384, 3072, 3072, 12289))
+# A decode step: one token per request.
+DSA_DECODE_STEP_CELL = ((1, 1, 1, 1), (4096, 2049, 5000, 8192))
+# Padding rows past the last request's tokens.
+DSA_PADDING_TOKENS = 3
+# Tokens a block table row is rounded up to.
+DSA_TABLE_ALIGN = 256
+DSA_LATENT_PAGE = 64
+DSA_INDEX_PAGE = 256
+DSA_LAYER_PAGE = 1024
+DSA_TOP_K = dsa_attention.DSA_TOPK
+
+
+def dsa_tokens(cell: DsaCell) -> int:
+    return sum(cell[0]) + DSA_PADDING_TOKENS
+
+
+def dsa_requests(
+    cell: DsaCell, page_size: int
+) -> dict[str, jax.ShapeDtypeStruct]:
+    """cu_q_lens, kv_lens and block_table of a cell, the block table as wide
+    as the longest request rounded up to DSA_TABLE_ALIGN tokens."""
+    q_lens, kv_lens = cell
+    align = math.lcm(DSA_TABLE_ALIGN, page_size)
+    pages_per_seq = -(-max(kv_lens) // align) * align // page_size
+    batch = len(q_lens)
+    return dict(
+        cu_q_lens=spec((batch + 1,), I32),
+        kv_lens=spec((batch,), I32),
+        block_table=spec((batch, pages_per_seq), I32),
+    )
+
+
+def dsa_index_cache(
+    requests: dict[str, jax.ShapeDtypeStruct], page_size: int
+) -> dict[str, jax.ShapeDtypeStruct]:
+    num_pages = math.prod(requests["block_table"].shape)
+    shape = dsa_indexer.index_cache_shape(num_pages, page_size)
+    return dict(index_cache=spec(shape, U8))
+
+
+def dsa_latent_cache(
+    requests: dict[str, jax.ShapeDtypeStruct], page_size: int
+) -> dict[str, jax.ShapeDtypeStruct]:
+    num_pages = math.prod(requests["block_table"].shape)
+    nope_shape, rope_shape = dsa_cache.dsa_cache_shapes(num_pages, page_size)
+    return dict(
+        nope_cache=spec(nope_shape, I32), rope_cache=spec(rope_shape, I32)
+    )
+
+
+def dsa_index_arrays(
+    cell: DsaCell, index_heads: int, page_size: int
+) -> dict[str, jax.ShapeDtypeStruct]:
+    """The indexer's operands, its queries and weights named as dsa_attention
+    takes them."""
+    tokens = dsa_tokens(cell)
+    requests = dsa_requests(cell, page_size)
+    return (
+        dict(
+            index_queries=spec(
+                (tokens, index_heads, DSA_INDEX_HEAD_DIM), FP8_E4M3
+            ),
+            index_weights=spec((tokens, index_heads), F32),
+        )
+        | dsa_index_cache(requests, page_size)
+        | requests
+    )
+
+
+def dsa_attention_arrays(
+    cell: DsaCell, heads: int, page_size: int
+) -> dict[str, jax.ShapeDtypeStruct]:
+    tokens = dsa_tokens(cell)
+    requests = dsa_requests(cell, page_size)
+    return (
+        dict(
+            q_nope=spec((tokens, heads, MLA_LATENT_DIM)),
+            q_pe=spec((tokens, heads, MLA_ROPE_DIM)),
+            kv_scale=spec((), F32),
+        )
+        | dsa_latent_cache(requests, page_size)
+        | requests
+    )
+
+
+def dsa_selected_arrays(
+    cell: DsaCell, heads: int, top_k: int = DSA_TOP_K
+) -> dict[str, jax.ShapeDtypeStruct]:
+    """Attention over given top-k indices, on the tests' latent page."""
+    topk_indices = spec((dsa_tokens(cell), top_k), I32)
+    return dsa_attention_arrays(cell, heads, DSA_LATENT_PAGE) | dict(
+        topk_indices=topk_indices
+    )
+
+
+def dsa_cases() -> list[Case]:
+    """DSA: the index and latent cache writes, the indexer, top-k, the
+    sparse MLA, the masked-dense and union attention, alone and as
+    dsa_attention routes them. route=None lowers every route a batch can
+    take; a pinned route lowers one."""
+    mixed_seqlen_k = max(DSA_MIXED_CELL[1])
+    routed_seqlen_k = max(DSA_ROUTED_CELL[1])
+
+    def _index_write(name: str, cell: DsaCell, page_size: int) -> Case:
+        requests = dsa_requests(cell, page_size)
+        arrays = (
+            dict(keys=spec((dsa_tokens(cell), DSA_INDEX_HEAD_DIM)))
+            | dsa_index_cache(requests, page_size)
+            | requests
+        )
+        api = "dsa_index_cache_write"
+        return Case(
+            name, api, dsa_index_write.dsa_index_cache_write, arrays, {}
+        )
+
+    def _latent_write(name: str, cell: DsaCell) -> Case:
+        tokens = dsa_tokens(cell)
+        requests = dsa_requests(cell, DSA_LATENT_PAGE)
+        arrays = (
+            dict(
+                new_nope=spec((tokens, MLA_LATENT_DIM), FP8_E4M3),
+                new_rope=spec((tokens, MLA_ROPE_DIM), FP8_E4M3),
+            )
+            | dsa_latent_cache(requests, DSA_LATENT_PAGE)
+            | requests
+        )
+        return Case(
+            name, "dsa_cache_write", dsa_cache.dsa_cache_write, arrays, {}
+        )
+
+    def _scores(name: str, index_heads: int, page_size: int) -> Case:
+        arrays = dsa_index_arrays(DSA_MIXED_CELL, index_heads, page_size)
+        arrays["queries"] = arrays.pop("index_queries")
+        arrays["weights"] = arrays.pop("index_weights")
+        return Case(
+            name,
+            "dsa_indexer_scores",
+            dsa_indexer.dsa_indexer_scores,
+            arrays,
+            dict(max_seqlen_k=mixed_seqlen_k),
+        )
+
+    def _sparse(name: str, heads: int, top_k: int, **static: Any) -> Case:
+        return Case(
+            name,
+            "dsa_sparse_mla",
+            dsa_sparse.dsa_sparse_mla,
+            dsa_selected_arrays(DSA_MIXED_CELL, heads, top_k),
+            dict(sm_scale=MLA_SM_SCALE) | static,
+        )
+
+    def _masked(name: str, cell: DsaCell, heads: int, **static: Any) -> Case:
+        return Case(
+            name,
+            "dsa_masked_dense",
+            dsa_masked.dsa_masked_dense,
+            dsa_selected_arrays(cell, heads),
+            dict(
+                sm_scale=MLA_SM_SCALE,
+                max_seqlen_k=max(cell[1]),
+                max_seqlen_q=max(cell[0]),
+            )
+            | static,
+        )
+
+    def _from_indices(
+        name: str, cell: DsaCell, heads: int, **static: Any
+    ) -> Case:
+        return Case(
+            name,
+            "dsa_attention_from_indices",
+            dsa_attention.dsa_attention_from_indices,
+            dsa_selected_arrays(cell, heads),
+            dict(sm_scale=MLA_SM_SCALE, max_seqlen_k=max(cell[1])) | static,
+        )
+
+    def _layer(
+        name: str, cell: DsaCell, heads: int, index_heads: int, **static: Any
+    ) -> Case:
+        # Note: the index and latent caches share one block table, so one
+        # page size, a multiple of 128 for the index cache.
+        arrays = dsa_index_arrays(
+            cell, index_heads, DSA_LAYER_PAGE
+        ) | dsa_attention_arrays(cell, heads, DSA_LAYER_PAGE)
+        return Case(
+            name,
+            "dsa_attention",
+            dsa_attention.dsa_attention,
+            arrays,
+            dict(sm_scale=MLA_SM_SCALE, max_seqlen_k=max(cell[1])) | static,
+        )
+
+    return [
+        _index_write("dsa_index_cache_write", DSA_DECODE_CELL, DSA_INDEX_PAGE),
+        _index_write(
+            "dsa_index_cache_write_page1024", DSA_MIXED_CELL, DSA_LAYER_PAGE
+        ),
+        # Note: the token count sets the tokens per SparseCore worker.
+        _latent_write("dsa_cache_write_decode", DSA_DECODE_CELL),
+        _latent_write("dsa_cache_write_mixed", DSA_MIXED_CELL),
+        _scores("dsa_indexer_scores_h64", 64, DSA_INDEX_PAGE),
+        _scores("dsa_indexer_scores_h32", 32, DSA_INDEX_PAGE),
+        _scores("dsa_indexer_scores_page1024", 64, DSA_LAYER_PAGE),
+        _sparse("dsa_sparse_mla_lse", 128, DSA_TOP_K, return_lse=True),
+        _sparse("dsa_sparse_mla_top_k512", 128, 512),
+        _sparse("dsa_sparse_mla_h16", 16, DSA_TOP_K),
+        # Note: max_seqlen_k above top_k adds the SparseCore selection
+        # bitmap.
+        _masked(
+            "dsa_masked_dense_bitmap_lse", DSA_MIXED_CELL, 128, return_lse=True
+        ),
+        _masked("dsa_masked_dense_lse", DSA_DECODE_CELL, 128, return_lse=True),
+        _masked("dsa_masked_dense_bitmap_h16", DSA_MIXED_CELL, 16),
+        _from_indices(
+            "dsa_from_indices_union", DSA_MIXED_CELL, 64, route="union"
+        ),
+        _from_indices(
+            "dsa_from_indices_masked_dense",
+            DSA_MIXED_CELL,
+            64,
+            route="masked_dense",
+        ),
+        # Note: 64 heads add the union route to the sparse and masked-dense
+        # ones.
+        _from_indices("dsa_from_indices_routed_h64", DSA_ROUTED_CELL, 64),
+        _from_indices("dsa_from_indices_routed_h16", DSA_ROUTED_CELL, 16),
+        # Note: fewer tokens than a chunk: the top-k and the gather run
+        # apart.
+        _layer(
+            "dsa_attention_decode",
+            DSA_DECODE_STEP_CELL,
+            128,
+            64,
+            max_seqlen_q=1,
+        ),
+        _layer("dsa_attention_sparse", DSA_MIXED_CELL, 128, 64, route="sparse"),
+        _layer(
+            "dsa_attention_masked_dense",
+            DSA_MIXED_CELL,
+            64,
+            32,
+            route="masked_dense",
+        ),
+        _layer("dsa_attention_union", DSA_MIXED_CELL, 64, 32, route="union"),
+        _layer("dsa_attention_routed", DSA_ROUTED_CELL, 64, 32),
+        Case(
+            "dsa_indices_routed",
+            "dsa_indices",
+            dsa_attention.dsa_indices,
+            dsa_index_arrays(DSA_ROUTED_CELL, 32, DSA_LAYER_PAGE),
+            dict(max_seqlen_k=routed_seqlen_k),
+        ),
+    ]
+
+
 def all_cases() -> list[Case]:
     cases = [
         *dense_cases(),
@@ -1203,6 +2083,10 @@ def all_cases() -> list[Case]:
         *kvcache_cases(),
         *kv_write_cases(),
         *linear_attention_cases(),
+        *topk_cases(),
+        *moe_cases(),
+        *mla_cases(),
+        *dsa_cases(),
     ]
     names = [case.name for case in cases]
     duplicates = sorted({name for name in names if names.count(name) > 1})
