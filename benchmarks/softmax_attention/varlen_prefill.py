@@ -134,6 +134,11 @@ from benchmarks.softmax_attention.kvcache_scenarios import (
 )
 from flywheel_tpu import flash_attn_varlen_func
 from flywheel_tpu.softmax_attention.config import next_pow2
+from flywheel_tpu.softmax_attention.kv_layout import (
+    is_head_dim_packed,
+    packed_kv_rows,
+    paged_cache_shape,
+)
 from flywheel_tpu.softmax_attention.mla.decode import mla_cache_shape
 
 IMPLS = (
@@ -419,30 +424,31 @@ def build_flywheel(
         for index, length in enumerate(lengths)
     ])
 
+    shape = paged_cache_shape(
+        inputs.num_pages,
+        cell.page_size,
+        cell.heads_k,
+        cell.head_dim,
+        jnp.bfloat16,
+    )
+
     @jax.jit
     def fill(k, v):
         # Note (david): a bf16 merged cache interleaves each kv head's K row
-        # and V row, [k0, v0, k1, v1, ...].
-        rows = jnp.stack([k, v], axis=2).reshape(
-            cell.budget, 2 * cell.heads_k, cell.head_dim
-        )
+        # and V row, [k0, v0, k1, v1, ...]; at head_dim 64 each head's row is
+        # its K then its V (vLLM's layout).
+        if is_head_dim_packed(cell.head_dim):
+            rows = packed_kv_rows(k, v)
+        else:
+            rows = jnp.stack([k, v], axis=2)
+        token_shape = shape[2:]
         pool = jnp.zeros(
-            (
-                inputs.num_pages * cell.page_size,
-                2 * cell.heads_k,
-                cell.head_dim,
-            ),
-            jnp.bfloat16,
+            (inputs.num_pages * cell.page_size, *token_shape), jnp.bfloat16
         )
         return (
             pool.at[token_rows]
-            .set(rows)
-            .reshape(
-                inputs.num_pages,
-                cell.page_size,
-                2 * cell.heads_k,
-                cell.head_dim,
-            )
+            .set(rows.reshape(cell.budget, *token_shape))
+            .reshape(shape)
         )
 
     cache = jax.block_until_ready(fill(inputs.k, inputs.v))

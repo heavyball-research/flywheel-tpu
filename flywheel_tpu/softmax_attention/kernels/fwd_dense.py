@@ -160,7 +160,6 @@ def dense_fwd_body(
     num_q_compute_tiles = traits.num_q_compute_tiles
     num_compute_tiles = traits.num_compute_tiles
     head_fold = traits.head_fold
-    is_lane_paired = traits.is_lane_paired
     rotary_dim, rotary_k = traits.rotary_dim, traits.rotary_k
     variant.check_operands(operands)
     return_lse = variant.return_lse
@@ -542,30 +541,14 @@ def dense_fwd_body(
             # copy's idle scalar slots.
             if not reuses_blocks:
                 _start_block_data(ahead_desc, ahead_slot)
-            if is_lane_paired:
-                # Note (david): one static-g pipeline per head, since the fused
-                # pipeline's loop-carried g would make the 64-lane window
-                # offsets dynamic; this gives up the overlap across head
-                # boundaries, while the first head still takes the pending PV in
-                # and the last carries out.
-                for g in range(head_fold):
-                    _run_schedule(
-                        is_causal,
-                        guard_recovery=False,
-                        static_g=g,
-                        window_fragments=window_fragments,
-                        takes_pending=g == 0,
-                        carries_out=carries_out and g == head_fold - 1,
-                    )
-            else:
-                _run_schedule(
-                    is_causal,
-                    guard_recovery=False,
-                    static_g=None,
-                    window_fragments=window_fragments,
-                    takes_pending=True,
-                    carries_out=carries_out,
-                )
+            _run_schedule(
+                is_causal,
+                guard_recovery=False,
+                static_g=None,
+                window_fragments=window_fragments,
+                takes_pending=True,
+                carries_out=carries_out,
+            )
 
             for g in range(head_fold):
 
@@ -838,9 +821,6 @@ def dense_scratch_shapes(
                 else ((bq, num_stages),)
             )
         ]
-    # Note (david): a lane-paired fold's pending V tile is its pair's 128 lanes,
-    # as the forward loop loads it.
-    v_tile_width = NUM_LANES if traits.is_lane_paired else head_dim_v
     scratch_shapes += [
         vmem(
             staged_shape(traits, bq, head_dim_v, o_layout, num_stages), q_dtype
@@ -852,7 +832,7 @@ def dense_scratch_shapes(
             jnp.float32,
         ),
         vmem((bq_compute, bkv_compute), jnp.float32),
-        vmem(from_head_minor((bkv_compute, v_tile_width), qkv_layout), v_dtype),
+        vmem(from_head_minor((bkv_compute, head_dim_v), qkv_layout), v_dtype),
         pltpu.SMEM((head_fold,), jnp.int32),
         pltpu.SMEM((1,), jnp.int32),
         pltpu.SMEM((NUM_PENDING_FIELDS,), jnp.int32),

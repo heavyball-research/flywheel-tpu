@@ -22,7 +22,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tpu import NUM_LANES
 from flywheel_tpu.softmax_attention.config import (
     DEFAULT_MASK_VALUE,
     NN_DIM_NUMBERS,
@@ -82,8 +81,6 @@ def bwd_body(
     lane_width_qk, lane_width_v = traits.width_qk, traits.width_v
     q_heads_per_row = traits.q_heads_per_row
     kv_heads_per_row = traits.kv_heads_per_row
-    is_lane_paired = traits.is_lane_paired
-    heads_per_lane_tile = traits.heads_per_lane_tile
     scale = variant.softmax_scale
     causal, causal_offset = variant.causal, variant.causal_offset
     # Note (david): the exact unpack pins this ref list against call_bwd's
@@ -130,39 +127,9 @@ def bwd_body(
         else:
             return fold_row(ref, head_idx, None, fold, lane_width=lane_width)
 
-    def _fold_lane(ref, head_idx, lane_width, fold=head_fold):
-        if is_lane_paired and fold > 1:
-            tile_start = (head_idx // heads_per_lane_tile) * NUM_LANES
-            return (
-                ref.at[:, pl.ds(tile_start, NUM_LANES)],
-                head_idx % heads_per_lane_tile,
-            )
-        else:
-            return _fold_head(ref, head_idx, lane_width, fold=fold), None
-
-    def _take_half(value, half, lane_width):
-        if half is None:
-            return value
-        else:
-            return value[..., half * lane_width : (half + 1) * lane_width]
-
-    def _read_modify_write(ref, half, lane_width, rows, update):
-        current = ref[rows, :]
-        if half is None:
-            updated = update(current)
-            ref[rows, :] = updated
-        else:
-            # Note (david): jnp .at[].set lowers to scatter, which Pallas TPU
-            # lacks, so replace the half with a static split + concatenate.
-            updated = update(
-                current[:, half * lane_width : (half + 1) * lane_width]
-            )
-            lane_slices = [
-                current[:, idx * lane_width : (idx + 1) * lane_width]
-                for idx in range(current.shape[-1] // lane_width)
-            ]
-            lane_slices[half] = updated
-            ref[rows, :] = jnp.concatenate(lane_slices, axis=-1)
+    def _read_modify_write(ref, rows, update):
+        updated = update(ref[rows, :])
+        ref[rows, :] = updated
         return updated
 
     def _stream_copy(
@@ -409,12 +376,8 @@ def bwd_body(
             # head-independent, so every head shares the same first/last flags.
             # Explicit cross-head pipelining measured identical.
             def _compute_head(head_idx):
-                q_ref, q_half = _fold_lane(
-                    q_buf.at[q_slot], head_idx, lane_width_qk
-                )
-                q_head_tile = _take_half(
-                    q_ref[q_tile_rows, :], q_half, lane_width_qk
-                )
+                q_ref = _fold_head(q_buf.at[q_slot], head_idx, lane_width_qk)
+                q_head_tile = q_ref[q_tile_rows, :]
                 # Note (david): the forward rounds q * score_scale to q's dtype
                 # before its scores, and its lse comes from those; recomputing
                 # the scores from the same rounded q keeps p normalized against
@@ -423,29 +386,23 @@ def bwd_body(
                 q_scaled_tile = (q_head_tile.astype(f32) * score_scale).astype(
                     q_head_tile.dtype
                 )
-                do_ref, do_half = _fold_lane(
-                    do_buf.at[q_slot], head_idx, lane_width_v
-                )
-                do_head_tile = _take_half(
-                    do_ref[q_tile_rows, :], do_half, lane_width_v
-                )
+                do_ref = _fold_head(do_buf.at[q_slot], head_idx, lane_width_v)
+                do_head_tile = do_ref[q_tile_rows, :]
                 lse_row = _fold_head(lse_buf.at[q_slot], head_idx)[
                     :, q_tile_rows
                 ]
                 di_row = _fold_head(di_buf.at[q_slot], head_idx)[:, q_tile_rows]
-                k_ref, k_half = _fold_lane(
+                k_ref = _fold_head(
                     k_buf.at[kv_slot], head_idx, lane_width_qk, fold=kv_fold
                 )
-                v_ref, v_half = _fold_lane(
+                v_ref = _fold_head(
                     v_buf.at[kv_slot], head_idx, lane_width_v, fold=kv_fold
                 )
-                dq_acc_ref, dq_acc_half = _fold_lane(
-                    dq_acc, head_idx, lane_width_qk
-                )
-                dk_acc_ref, dk_acc_half = _fold_lane(
+                dq_acc_ref = _fold_head(dq_acc, head_idx, lane_width_qk)
+                dk_acc_ref = _fold_head(
                     dk_acc, head_idx, lane_width_qk, fold=kv_fold
                 )
-                dv_acc_ref, dv_acc_half = _fold_lane(
+                dv_acc_ref = _fold_head(
                     dv_acc, head_idx, lane_width_v, fold=kv_fold
                 )
 
@@ -457,12 +414,8 @@ def bwd_body(
                 # every seq_len).
                 def _kv_tile_step(kv_tile, dq_partial):
                     kv_tile_rows = pl.ds(kv_tile * bkv_compute, bkv_compute)
-                    k_tile = _take_half(
-                        k_ref[kv_tile_rows, :], k_half, lane_width_qk
-                    )
-                    v_tile = _take_half(
-                        v_ref[kv_tile_rows, :], v_half, lane_width_v
-                    )
+                    k_tile = k_ref[kv_tile_rows, :]
+                    v_tile = v_ref[kv_tile_rows, :]
                     qk = lax.dot_general(
                         k_tile,
                         q_scaled_tile,
@@ -515,8 +468,6 @@ def bwd_body(
                         )
                     _read_modify_write(
                         dk_acc_ref,
-                        dk_acc_half,
-                        lane_width_qk,
                         kv_tile_rows,
                         lambda prev: jnp.where(
                             should_init_dkv, jnp.zeros_like(dk_tile), prev
@@ -525,8 +476,6 @@ def bwd_body(
                     )
                     _read_modify_write(
                         dv_acc_ref,
-                        dv_acc_half,
-                        lane_width_v,
                         kv_tile_rows,
                         lambda prev: jnp.where(
                             should_init_dkv, jnp.zeros_like(dv_tile), prev
@@ -543,15 +492,13 @@ def bwd_body(
                 )
                 dq_acc_tile = _read_modify_write(
                     dq_acc_ref,
-                    dq_acc_half,
-                    lane_width_qk,
                     dq_acc_rows,
                     lambda prev: jnp.where(
                         is_dq_first, jnp.zeros_like(dq_tile), prev
                     )
                     + dq_tile,
                 )
-                dq_stage_ref, dq_stage_half = _fold_lane(
+                dq_stage_ref = _fold_head(
                     dq_stage.at[dq_slot], head_idx, lane_width_qk
                 )
 
@@ -559,8 +506,6 @@ def bwd_body(
                 def _stage_dq():
                     _read_modify_write(
                         dq_stage_ref,
-                        dq_stage_half,
-                        lane_width_qk,
                         q_tile_rows,
                         lambda _: dq_acc_tile.astype(out_dtype),
                     )

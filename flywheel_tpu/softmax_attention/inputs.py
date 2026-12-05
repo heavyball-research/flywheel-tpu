@@ -15,12 +15,21 @@
 """User arguments -> kernel inputs: shape and keyword checks, padding and
 the Variant."""
 
+import math
+from typing import NamedTuple
+
 import jax
 import jax.numpy as jnp
 
 from flywheel_tpu.core.tiling import round_up
 from flywheel_tpu.core.tpu import NUM_LANES
-from flywheel_tpu.softmax_attention.config import PAIRED_HEAD_DIM
+from flywheel_tpu.softmax_attention.kv_layout import (
+    HEAD_DIM_PACKED_KV,
+    KV_PARTS,
+    is_head_dim_packed,
+)
+from flywheel_tpu.softmax_attention.mxu.config import is_mxu_pipeline_chip
+from flywheel_tpu.softmax_attention.rotary import rotate_heads
 from flywheel_tpu.softmax_attention.variant import Variant
 
 # Note (david): seq is axis 1 of the token-major dense layout (batch, seq,
@@ -42,6 +51,100 @@ AXIS_NAMES = {
 # Note (david): prepare_rotary returns (batch, tokens, head_dim) packed cos/sin
 # planes.
 ROTARY_TOKEN_AXIS = 1
+
+
+class HeadDimPackedCall(NamedTuple):
+    """A dense or varlen call at HEAD_DIM_PACKED_KV as the kernels run it:
+    each KV head's K and V packed into one row of KV_PARTS * head_dim lanes,
+    the row passed as both K and V, so the output's upper lanes are P @ V;
+    q padded with zeros to the row width, so its scores read the row's K half
+    alone; the softmax scale defaulting on q's own head_dim. head_dim is the
+    token-major split of the padded q and the rows, None head-major."""
+
+    q: jax.Array
+    kv: jax.Array
+    softmax_scale: float
+    head_dim: int | None
+
+    def unpack_output(
+        self, outputs: jax.Array | tuple[jax.Array, jax.Array]
+    ) -> jax.Array | tuple[jax.Array, jax.Array]:
+        """The kernel's out, or (out, lse), at q's head_dim."""
+        is_lse_returned = isinstance(outputs, tuple)
+        out = outputs[0] if is_lse_returned else outputs
+        if self.head_dim is None:
+            out = out[..., HEAD_DIM_PACKED_KV:]
+        else:
+            *leading, width = out.shape
+            out = out.reshape(*leading, width // self.head_dim, self.head_dim)
+            out = out[..., HEAD_DIM_PACKED_KV:].reshape(*leading, -1)
+        return (out, outputs[1]) if is_lse_returned else out
+
+
+def is_head_dim_packed_call(
+    head_dim_qk: int, head_dim_v: int, *, token_major: bool
+) -> bool:
+    """Whether a dense or varlen call runs with K and V packed along head_dim:
+    q, K and V all at HEAD_DIM_PACKED_KV, token-major (no kernel takes that
+    head_dim token-major) or on a chip that runs the explicit MXU pipeline. A
+    head-major call elsewhere runs at head_dim itself, which is faster where
+    the 128-lane build gets no MXU pipeline."""
+    if not is_head_dim_packed(head_dim_qk) or head_dim_v != head_dim_qk:
+        return False
+    return token_major or is_mxu_pipeline_chip()
+
+
+def head_dim_packed_call(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    token_major: bool,
+    softmax_scale: float | None,
+    rotary: tuple[jax.Array, jax.Array | None] | None,
+    rotary_interleaved: bool,
+) -> HeadDimPackedCall:
+    """The HeadDimPackedCall of q, k and v at HEAD_DIM_PACKED_KV in one
+    layout. rotary, prepare_rotary's (q, k) coefficients, rotates q and K
+    before the packing: the kernels' fused RoPE spans the whole row."""
+    row_width = KV_PARTS * HEAD_DIM_PACKED_KV
+
+    def _split_heads(operand):
+        # Note (david): a token-major operand fuses its heads into the last
+        # axis, so each head is packed on a split-off head axis.
+        if not token_major:
+            return operand
+        return operand.reshape(*operand.shape[:-1], -1, HEAD_DIM_PACKED_KV)
+
+    def _rotate(heads, coefficients):
+        if coefficients is None:
+            return heads
+        # Note (david): the coefficients are (1, tokens, head_dim); a
+        # token-major head axis sits after the tokens.
+        if token_major:
+            coefficients = coefficients.reshape(-1, 1, HEAD_DIM_PACKED_KV)
+        return rotate_heads(heads, coefficients, interleaved=rotary_interleaved)
+
+    def _join_heads(heads, operand):
+        return heads.reshape(*operand.shape[:-1], -1) if token_major else heads
+
+    q_coefficients, k_coefficients = (None, None) if rotary is None else rotary
+    q_heads = _rotate(_split_heads(q), q_coefficients)
+    k_heads = _rotate(_split_heads(k), k_coefficients)
+    head_pad = [(0, 0)] * (q_heads.ndim - 1) + [
+        (0, row_width - HEAD_DIM_PACKED_KV)
+    ]
+    rows = jnp.concatenate([k_heads, _split_heads(v)], axis=-1)
+    return HeadDimPackedCall(
+        q=_join_heads(jnp.pad(q_heads, head_pad), q),
+        kv=_join_heads(rows, k),
+        softmax_scale=(
+            1.0 / math.sqrt(HEAD_DIM_PACKED_KV)
+            if softmax_scale is None
+            else softmax_scale
+        ),
+        head_dim=row_width if token_major else None,
+    )
 
 
 def pad_seqlen(seqlen: int) -> int:
@@ -103,10 +206,12 @@ def parse_token_major(
         raise ValueError(
             f"head_dim must be a static python int; got {head_dim!r}."
         )
-    if head_dim <= 0 or (head_dim % NUM_LANES and head_dim != PAIRED_HEAD_DIM):
+    if head_dim <= 0 or (
+        head_dim % NUM_LANES and not is_head_dim_packed(head_dim)
+    ):
         raise ValueError(
-            "token-major inputs require head_dim % 128 == 0 or head_dim == 64"
-            f" (paired); got {head_dim}."
+            "token-major inputs require head_dim % 128 == 0 or head_dim"
+            f" {HEAD_DIM_PACKED_KV}; got {head_dim}."
         )
     if k.ndim != expected_rank or v.ndim != expected_rank:
         raise ValueError(
@@ -125,29 +230,18 @@ def parse_token_major(
             f" nheads_k {nheads_k}."
         )
     head_dim_v = v.shape[-1] // nheads_k
-    if head_dim_v % NUM_LANES and head_dim_v != PAIRED_HEAD_DIM:
-        raise ValueError(
-            "token-major requires head_dim_v % 128 == 0 or head_dim_v == 64"
-            f" (paired); got {head_dim_v}."
+    if is_head_dim_packed(head_dim) or is_head_dim_packed(head_dim_v):
+        is_head_dim_v_valid = is_head_dim_packed_call(
+            head_dim, head_dim_v, token_major=True
         )
-    # Note (david): paired d64 DMA groups span two heads, which needs MHA (a
-    # GQA/MQA kv stream cannot be paired), equal q and v head dims and an even
-    # head count.
-    if head_dim % NUM_LANES or head_dim_v % NUM_LANES:
-        if head_dim_v != head_dim:
-            raise NotImplementedError(
-                "token-major d64 requires head_dim_v == head_dim (no MLA); got"
-                f" {head_dim} vs {head_dim_v}."
-            )
-        if nheads_k != nheads:
-            raise NotImplementedError(
-                "token-major d64 is MHA-only (GQA/MQA's kv stream cannot be"
-                " paired); pass 4-D head-major inputs instead."
-            )
-        if nheads % 2:
-            raise ValueError(
-                f"token-major d64 requires an even head count; got {nheads}."
-            )
+    else:
+        is_head_dim_v_valid = head_dim_v % NUM_LANES == 0
+    if not is_head_dim_v_valid:
+        raise ValueError(
+            "token-major requires head_dim_v % 128 == 0, or q, K and V all at"
+            f" head_dim {HEAD_DIM_PACKED_KV}; got head_dim {head_dim},"
+            f" head_dim_v {head_dim_v}."
+        )
     return nheads, nheads_k, head_dim, head_dim_v
 
 

@@ -266,7 +266,12 @@ def paged_tile_rows(
         words = jnp.where(
             row_ids < source.num_valid_rows, words, jnp.zeros_like(words)
         )
-    rows = kv_word_halves(words, source.kv_head, kv_refs.pair_vmem_ref.dtype)
+    rows = kv_word_halves(
+        words,
+        source.kv_head,
+        kv_refs.pair_vmem_ref.dtype,
+        is_packed=kv_refs.is_head_dim_packed,
+    )
     if scale is None:
         return rows[kv_part].astype(jnp.bfloat16)
     return (rows[kv_part].astype(jnp.float32) * scale).astype(jnp.bfloat16)
