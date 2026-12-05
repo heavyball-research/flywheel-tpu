@@ -176,6 +176,57 @@ def test_packed_decode_window_sinks(force_config, window_left):
     assert_extend_matches(actual, expected, cu, lengths)
 
 
+@pytest.mark.parametrize("window_left", [None, 0, 127, 255, 256, 700])
+def test_schedule_row_items_cover_every_append(window_left):
+    """One row per append point of a CAPACITY-token row: none takes more
+    items than max_row_items, and some row takes them all, so a window sizes
+    the schedule to its own blocks, not the capacity's."""
+    batch = CAPACITY
+    row_items = decode_kernel.max_row_items(
+        capacity=CAPACITY, block_kv=BLOCK_KV, left=window_left
+    )
+    layout = decode_kernel.DecodeScheduleLayout(max_items=batch * row_items)
+    schedule = decode_kernel.build_decode_schedule(
+        jnp.arange(batch, dtype=jnp.int32),
+        jnp.int32(batch),
+        batch=batch,
+        layout=layout,
+        block_kv=BLOCK_KV,
+        has_new=True,
+        left=window_left,
+        cache_tile_rows=BLOCK_KV_COMPUTE,
+        cache_batch_idx=jnp.arange(batch, dtype=jnp.int32),
+    )
+    num_items = int(schedule[layout.num_items_offset])
+    row_offset = layout.item_offset("row")
+    item_rows = np.asarray(schedule[row_offset : row_offset + num_items])
+    assert num_items <= layout.max_items
+    assert np.bincount(item_rows, minlength=batch).max() == row_items
+
+
+@pytest.mark.parametrize("items_per_step", [1, 2, 8])
+def test_decode_window_fills_the_schedule(force_config, items_per_step):
+    """Every row's window crosses a block edge, so each row takes all of its
+    max_row_items and the schedule holds no padding item; the one-item (1)
+    and packed kernels still match the reference."""
+    window_left = 200
+    prefixes = (256, 300, 400, 512, 600, 700, 800, 900)
+    row_items = decode_kernel.max_row_items(
+        capacity=CAPACITY, block_kv=BLOCK_KV, left=window_left
+    )
+    for prefix in prefixes:
+        first_key = prefix - window_left
+        assert prefix // BLOCK_KV - first_key // BLOCK_KV + 1 == row_items
+    assert len(prefixes) * row_items % items_per_step == 0
+    force_config((BLOCK_KV, BLOCK_KV_COMPUTE, 2, items_per_step))
+    case = decode_case(8, 2, 128, jnp.bfloat16, prefixes=prefixes)
+    expected, cu, lengths = expected_of(
+        case, append=True, window_left=window_left
+    )
+    actual = run_decode(case, append=True, window_size=(window_left, 0))
+    assert_extend_matches(actual, expected, cu, lengths)
+
+
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float8_e4m3fn])
 def test_packed_decode_read_only_empty_row(force_config, dtype):
     # Note (david): without an append, row 0 holds no key, so its step scores

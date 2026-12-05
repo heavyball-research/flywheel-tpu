@@ -37,6 +37,7 @@ from tests.softmax_attention.util import (
     attention_ref,
     generate_qkv,
     generate_random_padding_mask,
+    kv_arguments,
     merge_kv_heads,
     randn,
     split_kv_heads,
@@ -260,8 +261,21 @@ def test_flash_attn_output(
         fwd_atol = arithmetic_atol(out_ref)
         rtol = 2 if softcap == 0.0 else 3
 
+        kv_args = kv_arguments(*map(to_head_major, (k, v)))
+        if kv_args[1] is None and rotary_dim > 0:
+            # Note (david): packed K|V carries V in the lanes fused RoPE
+            # would rotate.
+            with pytest.raises(NotImplementedError, match="fused RoPE"):
+                flash_attn_func(
+                    to_head_major(q),
+                    *kv_args,
+                    rotary_cos=cos,
+                    rotary_sin=sin,
+                )
+            continue
         out, lse = flash_attn_func(
-            *map(to_head_major, (q, k, v)),
+            to_head_major(q),
+            *kv_args,
             causal=causal,
             window_size=window_size,
             softcap=softcap,
@@ -289,7 +303,8 @@ def test_flash_attn_output(
 
             def attn(q, k, v):
                 out = flash_attn_func(
-                    *map(to_head_major, (q, k, v)),
+                    to_head_major(q),
+                    *kv_arguments(*map(to_head_major, (k, v))),
                     causal=causal,
                     interpret=INTERPRET,
                 )
@@ -475,8 +490,23 @@ def test_flash_attn_varlen_output(
         valid = jnp.broadcast_to(query_padding_mask[:, None, :], lse_ref.shape)
         assert jnp.isfinite(jnp.where(valid, lse_ref, 0.0)).all()
 
+        kv_args = kv_arguments(*map(to_head_major, (k_unpad, v_unpad)))
+        if kv_args[1] is None and rotary_dim > 0:
+            with pytest.raises(NotImplementedError, match="fused RoPE"):
+                flash_attn_varlen_func(
+                    to_head_major(q_unpad),
+                    *kv_args,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    rotary_cos=cos,
+                    rotary_sin=sin,
+                )
+            continue
         out_unpad, lse_unpad = flash_attn_varlen_func(
-            *map(to_head_major, (q_unpad, k_unpad, v_unpad)),
+            to_head_major(q_unpad),
+            *kv_args,
             cu_seqlens_q,
             cu_seqlens_k,
             max_seqlen_q,
@@ -858,7 +888,12 @@ def test_flash_attn_race_condition(seqlen_q, seqlen_k, d, causal, dtype):
     @jax.jit
     def fwd_bwd(q, k, v, g):
         out, vjp = jax.vjp(
-            lambda q, k, v: flash_attn_func(q, k, v, causal=causal), q, k, v
+            lambda q, k, v: flash_attn_func(
+                q, *kv_arguments(k, v), causal=causal
+            ),
+            q,
+            k,
+            v,
         )
         return out, *vjp(g)
 

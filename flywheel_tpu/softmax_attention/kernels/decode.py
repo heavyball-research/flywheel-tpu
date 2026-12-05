@@ -44,11 +44,16 @@ from flywheel_tpu.softmax_attention.kv_layout import (
     FP8_BITS,
     MIN_BLOCK_KV,
     bank_safe_word_stride,
+    is_head_dim_packed,
     kv_heads_per_word,
     kv_word_halves,
     load_kv_fragment,
     load_staged_words,
+    merged_cache_view,
+    packed_heads_per_word,
+    packed_kv_rows,
     resolve_merged_kv_heads,
+    resolve_packed_kv_heads,
     staged_words,
 )
 from flywheel_tpu.softmax_attention.traits import DecodeTraits
@@ -178,10 +183,12 @@ def load_kv_pair_fragment(
     *,
     block_kv_compute: int,
     is_bitcast_load: bool,
+    is_head_dim_packed: bool,
     kv_heads_per_fragment: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """(keys, values) of kv_head, each (block_kv_compute, head_dim) in the
-    cache dtype, read from a merged-cache staging slot.
+    cache dtype, read from a merged-cache staging slot; a head_dim-packed
+    cache gives the head's (K | V) row as both.
 
     With kv_heads_per_fragment 2 (an fp8 cache), kv_head starts a u32 word's
     head pair and each of keys and values is (2 * block_kv_compute, head_dim):
@@ -198,6 +205,25 @@ def load_kv_pair_fragment(
     compute_start = pl.multiple_of(
         kv_compute_index * block_kv_compute, MIN_BLOCK_KV
     )
+    if is_head_dim_packed:
+        assert kv_heads_per_fragment == 1, kv_heads_per_fragment
+        if not is_bitcast_load:
+            row = kv_stage[
+                slot,
+                pl.ds(compute_start, block_kv_compute),
+                pl.ds(kv_head, 1),
+                :,
+            ].reshape(block_kv_compute, head_dim)
+            return row, row
+        word_stride = kv_stage.shape[2]
+        words = load_staged_words(
+            staged_words(kv_stage, slot),
+            compute_start * word_stride
+            + kv_head // packed_heads_per_word(dtype),
+            block_kv_compute,
+            word_stride,
+        )
+        return kv_word_halves(words, kv_head, dtype, is_packed=True)
     if kv_heads_per_fragment == 2:
         if not is_bitcast_load:
             # Note (david): the pair's word window is its rows [k, v, k', v'].
@@ -257,7 +283,7 @@ def load_kv_pair_fragment(
             block_kv_compute,
             word_stride,
         )
-        return kv_word_halves(words, kv_head, dtype)
+        return kv_word_halves(words, kv_head, dtype, is_packed=False)
 
 
 class DecodeScheduleLayout(NamedTuple):
@@ -316,6 +342,17 @@ class DecodeScheduleLayout(NamedTuple):
     @property
     def size(self) -> int:
         return self.num_items_offset + 1
+
+
+def max_row_items(*, capacity: int, block_kv: int, left: int | None) -> int:
+    """The most schedule items one row takes, the KV blocks its keys span: a
+    row's keys stay within capacity, and a left window's left + 1 keys
+    straddle at most cdiv(left, block_kv) + 1 blocks. A row with no key still
+    takes one (empty) item."""
+    row_blocks = pl.cdiv(capacity, block_kv)
+    if left is None:
+        return row_blocks
+    return min(row_blocks, pl.cdiv(left, block_kv) + 1)
 
 
 def build_decode_schedule(
@@ -590,6 +627,7 @@ def kvcache_kernel(
             load_kv_pair_fragment,
             block_kv_compute=block_kv_compute,
             is_bitcast_load=is_bitcast_load,
+            is_head_dim_packed=traits.is_head_dim_packed,
             kv_heads_per_fragment=kv_heads_per_fragment,
         )
     else:
@@ -2144,7 +2182,22 @@ def flash_attn_kvcache_pallas(
             f"sinks must be ({sink_heads},), one per query head; got"
             f" {sinks.shape}."
         )
-    if merged_cache:
+    is_packed_cache = merged_cache and is_head_dim_packed(head_dim)
+    out_head_dim = head_dim
+    if is_packed_cache:
+        # Note (david): the kernel runs at the packed row's width: q's zero
+        # upper lanes score the row's K half alone, and the output's upper
+        # head_dim lanes are P @ V.
+        _, cache_head_dim = merged_cache_view(0, head_dim, is_packed=True)
+        assert cache_shape[3] == cache_head_dim, (cache_shape, head_dim)
+        q = jnp.pad(q, [(0, 0)] * (q.ndim - 1) + [(0, head_dim)])
+        head_dim = cache_head_dim
+    if is_packed_cache:
+        row_tokens = cache_shape[1]
+        num_kv_heads = resolve_packed_kv_heads(
+            cache_shape, k_cache.dtype, nheads_k
+        )
+    elif merged_cache:
         # Note (david): a merged build stages, appends and writes back whole
         # token rows, so no DMA cuts the head axis, and a staged u32 word holds
         # whole heads' K and V: the head count needs no tile alignment or
@@ -2222,6 +2275,7 @@ def flash_attn_kvcache_pallas(
         is_merged_cache=merged_cache,
         is_cache_head_major=is_cache_head_major,
         is_bitcast_load=is_bitcast_load,
+        is_head_dim_packed=is_packed_cache,
         has_new=has_new,
         capacity=capacity,
         page_size=page_size,
@@ -2351,11 +2405,9 @@ def flash_attn_kvcache_pallas(
     else:
         num_active_array = jnp.asarray(num_active, jnp.int32).reshape(1)
     v_scale_array = jnp.asarray(v_scale, jnp.float32).reshape(1)
-    # Note (david): a row's keys stay within capacity, so it spans at most
-    # cdiv(capacity, block_kv) blocks; a row with none still takes one (empty)
-    # item.
+    row_items = max_row_items(capacity=capacity, block_kv=block_kv, left=left)
     layout = DecodeScheduleLayout(
-        max_items=round_up(batch * -(-capacity // block_kv), items_per_step),
+        max_items=round_up(batch * row_items, items_per_step),
         items_per_step=items_per_step,
         pages_per_item=(
             block_kv // page_size if is_packed and page_size is not None else 0
@@ -2390,10 +2442,18 @@ def flash_attn_kvcache_pallas(
         # cache read, so the kernel appends a ready token row and writes each
         # appended tile back with one contiguous DMA.
         new_kv_shape = (batch, staged_kv_heads, head_dim)
-        head_pad = ((0, 0), (0, staged_kv_heads // 2 - num_kv_heads), (0, 0))
-        new_kv = jnp.stack(
-            [jnp.pad(new_rows, head_pad) for new_rows in (k, v)], axis=2
-        ).reshape(new_kv_shape)
+        if is_packed_cache:
+            new_kv = packed_kv_rows(k, v)
+        else:
+            head_pad = (
+                (0, 0),
+                (0, staged_kv_heads // 2 - num_kv_heads),
+                (0, 0),
+            )
+            new_kv = jnp.stack(
+                [jnp.pad(new_rows, head_pad) for new_rows in (k, v)], axis=2
+            ).reshape(new_kv_shape)
+        assert new_kv.shape == new_kv_shape, (new_kv.shape, new_kv_shape)
         dense_inputs = (q, new_kv)
         new_token_specs = (pl.BlockSpec(new_kv_shape, lambda *_: (0, 0, 0)),)
     else:
@@ -2472,4 +2532,6 @@ def flash_attn_kvcache_pallas(
     else:
         out = kernel_outputs[0]
         lse_out = tuple(kernel_outputs[1 + num_caches :])
+    if is_packed_cache:
+        out = out[..., head_dim - out_head_dim :]
     return (out, *caches_out, *lse_out)

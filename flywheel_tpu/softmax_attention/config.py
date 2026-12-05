@@ -27,12 +27,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
+from flywheel_tpu.core.tpu import NUM_SUBLANES
 
 DEFAULT_MASK_VALUE = -0.7 * float(np.finfo(np.dtype("float32")).max)
-# Note (david): d64 is the one sub-tile head_dim token-major supports; a
-# 64-wide head fills half a lane tile, so heads are DMA'd and folded in pairs.
-PAIRED_HEAD_DIM = NUM_LANES // 2
 NN_DIM_NUMBERS = (((1,), (0,)), ((), ()))
 NT_DIM_NUMBERS = (((1,), (1,)), ((), ()))
 
@@ -198,13 +195,16 @@ class PagedKVInfo:
     v1, ...], so one head's (K, V) row pair is one 2-row window of the head
     axis. is_bitcast_load reads a staged pair as one u32 word per lane (K in the
     low half, V in the high half), which only the TPU build supports; the
-    Pallas interpreter indexes the two rows instead.
+    Pallas interpreter indexes the two rows instead. is_head_dim_packed reads
+    a cache packed along head_dim (kv_layout.HEAD_DIM_PACKED_KV), whose staged
+    word holds packed_heads_per_word heads' (K | V) rows.
     """
 
     num_kv_heads: int
     page_size: int
     pages_per_seq: int
     is_bitcast_load: bool
+    is_head_dim_packed: bool
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

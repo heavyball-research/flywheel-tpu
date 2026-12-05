@@ -40,6 +40,7 @@ from flywheel_tpu.softmax_attention.variant import Variant, fused_q_scale
 from tests.softmax_attention.util import (
     HAS_MXU_ACCUMULATORS,
     attention_ref,
+    kv_arguments,
     randn,
     requires_mxu_accumulators,
 )
@@ -74,7 +75,10 @@ def dense_attn(q, k, v, **kwargs):
     """flash_attn_func on (batch, seqlen, nheads, d) arrays."""
     return to_head_major(
         flash_attn_func(
-            *map(to_head_major, (q, k, v)), interpret=INTERPRET, **kwargs
+            to_head_major(q),
+            *kv_arguments(*map(to_head_major, (k, v))),
+            interpret=INTERPRET,
+            **kwargs,
         )
     )
 
@@ -149,7 +153,11 @@ def packed_qkv(seqlens, nheads, nheads_k, d):
 def varlen_attn(q, k, v, *args, **kwargs):
     """flash_attn_varlen_func on packed (total, nheads, d) arrays; lse as is."""
     result = flash_attn_varlen_func(
-        *map(to_head_major, (q, k, v)), *args, interpret=INTERPRET, **kwargs
+        to_head_major(q),
+        *kv_arguments(*map(to_head_major, (k, v))),
+        *args,
+        interpret=INTERPRET,
+        **kwargs,
     )
     if kwargs.get("return_softmax_lse", False):
         out, lse = result
@@ -480,7 +488,8 @@ def test_flash_attn_func_attention_sinks(layout, nheads, nheads_k, mask_kwargs):
     sinks = random_sinks(nheads)
     if layout == "head_major":
         out, lse = flash_attn_func(
-            *map(to_head_major, (q, k, v)),
+            to_head_major(q),
+            *kv_arguments(*map(to_head_major, (k, v))),
             learnable_sink=sinks,
             return_softmax_lse=True,
             interpret=INTERPRET,
@@ -500,7 +509,8 @@ def test_flash_attn_func_attention_sinks(layout, nheads, nheads_k, mask_kwargs):
         out = out.reshape(q.shape)
     else:
         out = flash_attn_func(
-            *(x.transpose(2, 0, 1, 3) for x in (q, k, v)),
+            q.transpose(2, 0, 1, 3),
+            *kv_arguments(*(x.transpose(2, 0, 1, 3) for x in (k, v))),
             learnable_sink=sinks,
             heads_outer_fold=True,
             interpret=INTERPRET,
@@ -527,12 +537,15 @@ def test_flash_attn_func_attention_sinks(layout, nheads, nheads_k, mask_kwargs):
     ],
 )
 def test_flash_attn_func_attention_sinks_head_pairs(mask_kwargs):
-    # Note (deepolar): token-major head_dim 64 pairs two heads per block on
-    # every backend, so the second pipeline head must read its own sink.
+    # Note (deepolar): token-major head_dim 64 takes K and V packed along
+    # head_dim, and every head of a block must read its own sink.
     q, k, v = random_qkv(0, 2, 256, 4, 4, 64)
     sinks = random_sinks(4)
+    kv = jnp.concatenate([k, v], axis=-1)
     out, lse = flash_attn_func(
-        *(x.reshape(*x.shape[:2], -1) for x in (q, k, v)),
+        q.reshape(*q.shape[:2], -1),
+        kv.reshape(*kv.shape[:2], -1),
+        None,
         learnable_sink=sinks,
         token_major=True,
         head_dim=64,
@@ -650,7 +663,8 @@ def test_attention_sinks_far_above_the_scores(entry):
     q, k = jnp.full_like(q, -2.5), jnp.full_like(k, 2.5)
     if entry == "dense":
         out, lse = flash_attn_func(
-            *map(to_head_major, (q, k, v)),
+            to_head_major(q),
+            *kv_arguments(*map(to_head_major, (k, v))),
             causal=True,
             learnable_sink=sinks,
             return_softmax_lse=True,
@@ -791,7 +805,8 @@ def test_attention_sinks_after_guard_recovery(causal):
     k = k.at[:, 768:].multiply(40.0)
     sinks = jnp.array([0.0, 30.0, 300.0, -5.0], jnp.float32)
     out, lse = flash_attn_func(
-        *map(to_head_major, (q, k, v)),
+        to_head_major(q),
+        *kv_arguments(*map(to_head_major, (k, v))),
         causal=causal,
         learnable_sink=sinks,
         return_softmax_lse=True,
@@ -1657,7 +1672,8 @@ def test_dense_mxu_guard_replay(
     k = k.at[:, keys].multiply(40.0)
     sinks = jnp.array([0.0, 30.0, 300.0, -5.0], jnp.float32)
     out, lse = flash_attn_func(
-        *map(to_head_major, (q, k, v)),
+        to_head_major(q),
+        *kv_arguments(*map(to_head_major, (k, v))),
         causal=causal,
         learnable_sink=sinks,
         return_softmax_lse=True,
@@ -1845,7 +1861,8 @@ def test_dense_mxu_guard_replays_a_middle_unit_with_sinks():
     q, k, v = guard_qkv(spikes, LAST_Q_BLOCK)
     sinks = random_sinks(4)
     out, lse = flash_attn_func(
-        *map(to_head_major, (q, k, v)),
+        to_head_major(q),
+        *kv_arguments(*map(to_head_major, (k, v))),
         causal=True,
         learnable_sink=sinks,
         return_softmax_lse=True,
@@ -2443,3 +2460,16 @@ def test_varlen_mxu_forced_guard_replays_window_units_with_sinks(
     assert_segments_close(
         out, segments, cu_q, lse, causal=True, window_size=window, sinks=sinks
     )
+
+
+def test_head_dim_packed_rejects_separate_kv():
+    # Note (david): at head_dim 64 K and V arrive packed along head_dim, so
+    # separate K and V raise instead of running another layout.
+    q, k, v = map(to_head_major, random_qkv(0, 1, 128, 4, 2, 64))
+    with pytest.raises(NotImplementedError, match="packed along head_dim"):
+        flash_attn_func(q, k, v, causal=True, interpret=INTERPRET)
+    cu = cu_seqlens_of([128])
+    with pytest.raises(NotImplementedError, match="packed along head_dim"):
+        flash_attn_varlen_func(
+            q[0], k[0], v[0], cu, cu, 128, 128, interpret=INTERPRET
+        )

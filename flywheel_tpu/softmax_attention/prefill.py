@@ -47,6 +47,8 @@ from flywheel_tpu.softmax_attention.inputs import (
     check_common_kwargs,
     check_sinks,
     descale_scalar,
+    check_unpacked_head_dim,
+    head_dim_packed_call,
     make_variant,
     pad_axis,
     pad_seqlen,
@@ -62,7 +64,7 @@ from flywheel_tpu.softmax_attention.rotary import prepare_rotary
 def flash_attn_func(
     q: jax.Array,
     k: jax.Array,
-    v: jax.Array,
+    v: jax.Array | None,
     dropout_p: float = 0.0,
     softmax_scale: float | None = None,
     causal: bool = False,
@@ -92,8 +94,8 @@ def flash_attn_func(
     layout with the batch split off, so no operand is relaid out. Token-major
     (token_major=True) fuses the heads into the last axis, (batch, seqlen,
     nheads * head_dim), and head_dim gives the split: a multiple of 128, or 64
-    for MHA with an even head count. nheads % nheads_k == 0, and all inputs are
-    bfloat16.
+    with K and V packed along head_dim (below). nheads % nheads_k == 0, and all
+    inputs are bfloat16.
 
     causal is bottom-right aligned on the original lengths: query i attends key
     j iff j <= i + seqlen_k - seqlen_q. seqlen_q may be any length; seqlen_k
@@ -123,7 +125,43 @@ def flash_attn_func(
 
     Gradients cover MHA and GQA/MQA with causal or full masks; window_size,
     softcap, RoPE, heads_outer_fold and learnable_sink are forward-only.
+
+    At head_dim 64 (kv_layout.HEAD_DIM_PACKED_KV) K and V arrive packed along
+    head_dim, vLLM's layout: k holds each KV head's (K | V) row of 128 lanes,
+    K first, in q's layout, and v is None; out keeps q's head_dim, the
+    gradient of k is its (dK | dV), and fused RoPE raises.
     """
+    if v is None:
+        packed = head_dim_packed_call(
+            q,
+            k,
+            token_major=token_major,
+            head_dim=head_dim,
+            softmax_scale=softmax_scale,
+            has_rotary=rotary_cos is not None or rotary_sin is not None,
+        )
+        return packed.unpack_output(
+            flash_attn_func(
+                packed.q,
+                packed.kv,
+                packed.kv,
+                dropout_p,
+                packed.softmax_scale,
+                causal,
+                window_size,
+                attention_chunk,
+                softcap,
+                alibi_slopes,
+                deterministic,
+                return_attn_probs,
+                return_softmax_lse,
+                interpret,
+                packed.head_dim,
+                token_major,
+                heads_outer_fold=heads_outer_fold,
+                learnable_sink=learnable_sink,
+            )
+        )
     window_size = check_common_kwargs(
         window_size,
         dropout_p=dropout_p,
@@ -155,6 +193,7 @@ def flash_attn_func(
         expected_rank,
         "hbsd" if heads_outer_fold else "bhsd",
     )
+    check_unpacked_head_dim(head_dim_qk, head_dim_v)
     if token_major:
         seq_axis = TOKEN_MAJOR_SEQ_AXIS
         batch = q.shape[0]
@@ -755,7 +794,52 @@ def flash_attn_varlen_func(
     it. Each logit must be finite or -inf (no sink); +inf and NaN are not
     checked and give undefined results. Padding rows and rows past num_active
     still return out = 0 and lse = -inf.
+
+    At head_dim 64 (kv_layout.HEAD_DIM_PACKED_KV) packed K/V arrive packed
+    along head_dim as flash_attn_func takes them: k is each KV head's (K | V)
+    rows and v is None; a paged cache at that head_dim is packed the same way
+    (flash_attn_with_kvcache).
     """
+    if v is None and block_table is None:
+        packed = head_dim_packed_call(
+            q,
+            k,
+            token_major=token_major,
+            head_dim=head_dim,
+            softmax_scale=softmax_scale,
+            has_rotary=rotary_cos is not None or rotary_sin is not None,
+        )
+        return packed.unpack_output(
+            flash_attn_varlen_func(
+                packed.q,
+                packed.kv,
+                packed.kv,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                dropout_p,
+                packed.softmax_scale,
+                causal,
+                window_size,
+                softcap,
+                alibi_slopes,
+                deterministic,
+                return_attn_probs,
+                return_softmax_lse,
+                interpret,
+                packed.head_dim,
+                token_major,
+                block_sizes,
+                seqused_k=seqused_k,
+                num_active=num_active,
+                k_descale=k_descale,
+                v_descale=v_descale,
+                nheads_k=nheads_k,
+                learnable_sink=learnable_sink,
+                guard_replay_unroll=guard_replay_unroll,
+            )
+        )
     window_size = check_common_kwargs(
         window_size,
         dropout_p=dropout_p,
@@ -830,6 +914,7 @@ def flash_attn_varlen_func(
         nheads, nheads_k, head_dim_qk, head_dim_v = parse_qkv(
             q, k, v, head_dim, token_major, expected_rank, "htd"
         )
+        check_unpacked_head_dim(head_dim_qk, head_dim_v)
         if token_major:
             token_axis = TOKEN_MAJOR_PACKED_AXIS
         else:

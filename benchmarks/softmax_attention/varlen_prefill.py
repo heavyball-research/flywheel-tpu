@@ -419,30 +419,37 @@ def build_flywheel(
         for index, length in enumerate(lengths)
     ])
 
+    from flywheel_tpu.softmax_attention.kv_layout import (
+        is_head_dim_packed,
+        packed_kv_rows,
+        paged_cache_shape,
+    )
+
+    shape = paged_cache_shape(
+        inputs.num_pages,
+        cell.page_size,
+        cell.heads_k,
+        cell.head_dim,
+        jnp.bfloat16,
+    )
+
     @jax.jit
     def fill(k, v):
         # Note (david): a bf16 merged cache interleaves each kv head's K row
-        # and V row, [k0, v0, k1, v1, ...].
-        rows = jnp.stack([k, v], axis=2).reshape(
-            cell.budget, 2 * cell.heads_k, cell.head_dim
-        )
+        # and V row, [k0, v0, k1, v1, ...]; at head_dim 64 each head's row is
+        # its K then its V (vLLM's layout).
+        if is_head_dim_packed(cell.head_dim):
+            rows = packed_kv_rows(k, v)
+        else:
+            rows = jnp.stack([k, v], axis=2)
+        token_shape = shape[2:]
         pool = jnp.zeros(
-            (
-                inputs.num_pages * cell.page_size,
-                2 * cell.heads_k,
-                cell.head_dim,
-            ),
-            jnp.bfloat16,
+            (inputs.num_pages * cell.page_size, *token_shape), jnp.bfloat16
         )
         return (
             pool.at[token_rows]
-            .set(rows)
-            .reshape(
-                inputs.num_pages,
-                cell.page_size,
-                2 * cell.heads_k,
-                cell.head_dim,
-            )
+            .set(rows.reshape(cell.budget, *token_shape))
+            .reshape(shape)
         )
 
     cache = jax.block_until_ready(fill(inputs.k, inputs.v))
@@ -485,9 +492,18 @@ def build_flywheel_packed(
     del args  # Unused.
     max_seqlen = max(cell.lengths)
 
+    from flywheel_tpu.softmax_attention.kv_layout import is_head_dim_packed
+
     def call(q, k, v, cu_q_lens):
+        # Note (david): at head_dim 64 K and V arrive packed along head_dim.
+        if is_head_dim_packed(cell.head_dim):
+            k, v = jnp.concatenate([k, v], axis=-1), None
         out = flash_attn_varlen_func(
-            *(jnp.transpose(x, (1, 0, 2)) for x in (q, k, v)),
+            jnp.transpose(q, (1, 0, 2)),
+            *(
+                None if x is None else jnp.transpose(x, (1, 0, 2))
+                for x in (k, v)
+            ),
             cu_q_lens,
             cu_q_lens,
             max_seqlen,

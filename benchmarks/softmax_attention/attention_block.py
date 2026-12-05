@@ -222,6 +222,7 @@ def build_flywheel(cell, w, args):
     import jax.numpy as jnp
 
     from flywheel_tpu import flash_attn_func
+    from flywheel_tpu.softmax_attention.kv_layout import is_head_dim_packed
     from flywheel_tpu.softmax_attention.prefill import (
         _flash_attn_func_pcp_causal_offset,
     )
@@ -230,6 +231,9 @@ def build_flywheel(cell, w, args):
         if cell.mask == "runtime_offset":
             offset = jnp.int32(cell.seq - cell.q_len)
             return _flash_attn_func_pcp_causal_offset(q, k, v, offset)
+        # Note (david): at head_dim 64 K and V arrive packed along head_dim.
+        if is_head_dim_packed(cell.head_dim):
+            k, v = jnp.concatenate([k, v], axis=-1), None
         return flash_attn_func(
             q, k, v, causal=cell.causal, window_size=cell.window
         )

@@ -763,16 +763,15 @@ def build_flywheel(cell, inputs, args):
     import jax
 
     from flywheel_tpu import flash_attn_with_kvcache
-    from flywheel_tpu.softmax_attention.kv_layout import merged_cache_heads
+    from flywheel_tpu.softmax_attention.kv_layout import paged_cache_shape
 
     calls, block_table, starts = inputs
-    # Note (david): the merged cache interleaves each kv head's K row and V
-    # row (an fp8 cache pads an odd head count).
-    shape = (
+    shape = paged_cache_shape(
         cell.num_pages,
         cell.page_size,
-        merged_cache_heads(cell.heads_k, cell.kv_dtype),
+        cell.heads_k,
         cell.head_dim,
+        cell.kv_dtype,
     )
     if cell.sliding_window is None:
         window_size = (-1, -1)
