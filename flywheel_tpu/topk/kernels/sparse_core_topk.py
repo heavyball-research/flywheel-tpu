@@ -48,6 +48,10 @@ HALF_BITS = 16
 HIGH_HALF_MASK = -(1 << HALF_BITS)
 # Key of -inf: the smallest key of a non-NaN score.
 NEG_INF_KEY = (0xFF800000 - 2**32) ^ KEY_FLIP_MASK
+# The zeros and denormals have the keys [-DENORMAL_KEYS, DENORMAL_KEYS). A
+# SparseCore f32 compare reads denormals as zero, so a threshold among them
+# admits every score from the most negative denormal, key -DENORMAL_KEYS, up.
+DENORMAL_KEYS = 1 << 23
 # The first selection level spreads the candidates' key range over
 # SELECT_BUCKETS buckets; tie refinement uses up to that many.
 SELECT_BUCKETS_LOG2 = 10
@@ -369,6 +373,12 @@ def monotone_key(bits: jax.Array) -> jax.Array:
     """int32 key of f32 bits that orders like the floats (NaN excluded)."""
     sign = lax.shift_right_arithmetic(bits, WORD_BITS - 1)
     return bits ^ (sign & KEY_FLIP_MASK)
+
+
+def filter_base(tau_key: jax.Array) -> jax.Array:
+    """Smallest key the f32 filter at threshold tau_key admits."""
+    is_flushed = (tau_key >= -DENORMAL_KEYS) & (tau_key < DENORMAL_KEYS)
+    return jnp.where(is_flushed, -DENORMAL_KEYS, tau_key)
 
 
 def bit_length(value: jax.Array) -> jax.Array:
@@ -1313,9 +1323,7 @@ class _TopkKernel:
     def new_job(self, row, phase, stream, tau_key, is_part):
         pl.when(row.is_direct)(lambda: self.zero_hist(SELECT_BUCKETS))
         first, end = self.chunk_range(row.length, ~is_part)
-        base = jnp.where(
-            row.is_direct, INT32_MIN, tau_key - (tau_key == 0).astype(jnp.int32)
-        )
+        base = jnp.where(row.is_direct, INT32_MIN, filter_base(tau_key))
         return _Job(
             phase=phase,
             stream=stream,
@@ -1420,7 +1428,7 @@ class _TopkKernel:
             return job._replace(
                 phase=job.resume,
                 count=jnp.int32(geometry.k),
-                base=kth,
+                base=jnp.minimum(kth, filter_base(kth + 1)),
                 tau_key=kth + 1,
             )
 
