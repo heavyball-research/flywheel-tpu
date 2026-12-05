@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""flywheel_tpu.topk against jax.lax.top_k on the masked rows, as sets, ties
-either way. The tail past each row's length holds +large values or NaN,
-which must never be selected; the transforms are checked by mapping their
+"""flywheel_tpu.topk against the k largest of the masked rows on the host, as
+sets, ties either way. The tail past each row's length holds +large values or
+NaN, which must never be selected; the transforms are checked by mapping their
 output back to positions.
 """
 
@@ -46,9 +46,23 @@ FLAT_BOUNDARY_LENGTHS = (
     4 * FLAT_K + 7,
     9 * FLAT_K + 128,
 )
+# One score in SPARSE_ONES_PERIOD is 1.0 in the sparse_ones kinds.
+SPARSE_ONES_PERIOD = 50
+# The most negative f32 denormal, the lowest-keyed score that a SparseCore
+# compare reads as zero.
+MOST_NEGATIVE_DENORMAL = np.array([0x807FFFFF], np.uint32).view(np.float32)[0]
 pytestmark = pytest.mark.skipif(
     jax.default_backend() != "tpu", reason="top_k runs on SparseCore"
 )
+
+
+def sparse_ones(rng, shape, low):
+    """+0.0 or low, each half the time, with a 1.0 at one score in
+    SPARSE_ONES_PERIOD."""
+    is_one = rng.random(shape) < 1 / SPARSE_ONES_PERIOD
+    is_low = rng.random(shape) < 0.5
+    rest = np.where(is_low, np.float32(low), np.float32(0.0))
+    return np.where(is_one, np.float32(1.0), rest).astype(np.float32)
 
 
 def row_scores(rng, num_rows, num_columns, kind):
@@ -65,6 +79,14 @@ def row_scores(rng, num_rows, num_columns, kind):
             np.array([-0.0, 0.0, -1.0, 1.0], np.float32),
             (num_rows, num_columns),
         )
+    if kind == "sparse_ones":
+        # Signed zeros with sparse 1.0s: the sampled threshold falls on +0.0,
+        # so a long row fills the candidate list with zeros before its 1.0s
+        # reach k.
+        return sparse_ones(rng, (num_rows, num_columns), -0.0)
+    if kind == "sparse_ones_denormal":
+        # sparse_ones with the most negative denormal for -0.0.
+        return sparse_ones(rng, (num_rows, num_columns), MOST_NEGATIVE_DENORMAL)
     if kind == "mostly_neg_inf":
         x = rng.standard_normal((num_rows, num_columns), dtype=np.float32)
         x[rng.random((num_rows, num_columns)) < 0.97] = -np.inf
@@ -81,16 +103,17 @@ def check_rows(positions, scores, row_lengths, k):
     """Each row holds distinct positions of its k largest valid scores, then
     -1; ties at the k-th largest may go either way."""
     num_columns = scores.shape[1]
-    masked = jnp.where(
-        jnp.arange(num_columns)[None, :] < row_lengths[:, None],
-        scores,
-        -jnp.inf,
+    # Note (david): the k-th largest is taken on the host, in IEEE f32: a
+    # device compare may read denormals as zero.
+    scores = np.asarray(scores, np.float32)
+    lengths = np.asarray(row_lengths)
+    masked = np.where(
+        np.arange(num_columns)[None, :] < lengths[:, None], scores, -np.inf
     )
-    kth_index = min(k, num_columns) - 1
-    kth = np.asarray(jax.lax.top_k(masked, kth_index + 1)[0][:, kth_index])
-    scores = np.asarray(scores)
+    kth_column = num_columns - min(k, num_columns)
+    kth = np.partition(masked, kth_column, axis=1)[:, kth_column]
     assert positions.shape == (scores.shape[0], k)
-    for row, length in enumerate(np.asarray(row_lengths)):
+    for row, length in enumerate(lengths):
         got = positions[row]
         chosen = got[got >= 0]
         expected = min(k, length)
@@ -288,7 +311,10 @@ def test_flat_mixed_lengths(num_rows, kind):
 
 
 @pytest.mark.parametrize("num_rows", [2, 40])
-@pytest.mark.parametrize("kind", ["equal", "mostly_neg_inf", "trend"])
+@pytest.mark.parametrize(
+    "kind",
+    ["equal", "mostly_neg_inf", "trend", "sparse_ones", "sparse_ones_denormal"],
+)
 def test_flat_hard_scores(num_rows, kind):
     row_stride = 64 * FLAT_K
     lengths = np.linspace(row_stride // 3, row_stride, num_rows).astype(
