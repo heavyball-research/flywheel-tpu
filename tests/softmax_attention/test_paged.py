@@ -431,22 +431,27 @@ def test_ragged_cache_head_tiles(heads, kv_heads, head_dim):
 
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("heads,kv_heads", [(4, 4), (4, 1), (6, 3)])
+@pytest.mark.parametrize(
+    "heads,kv_heads,head_dim",
+    [(4, 4, 128), (4, 1, 128), (6, 3, 128), (4, 1, HEAD_DIM_PACKED_KV)],
+)
 def test_paged_rotary_q_at_cache_positions(
-    heads, kv_heads, causal, rotary_interleaved
+    heads, kv_heads, head_dim, causal, rotary_interleaved
 ):
     # Note (david): the cache holds K already rotated, so the paged path rotates
     # Q only (rotary_k=False), token t of a request at cache_seqlens + t, as
     # FlashAttention's kvcache test rotates the appended q; under a non-causal
     # mask FlashAttention puts every query at cache_seqlens instead. The tables
-    # are f32, as serving passes them.
+    # are f32, as serving passes them. At head_dim 64 Q rotates before it is
+    # padded to the packed cache's rows.
     q, kc, vc, k, v, cu, lengths, table = random_ragged_case(
         lengths=(3, 1, 130),
         prefixes=(127, 0, 251),
         heads=heads,
         kv_heads=kv_heads,
+        head_dim=head_dim,
     )
-    seqlen_ro, head_dim = table.shape[1] * kc.shape[1], q.shape[-1]
+    seqlen_ro = table.shape[1] * kc.shape[1]
     angle = (
         np.random.default_rng(23).random((seqlen_ro, head_dim // 2))
         * 2

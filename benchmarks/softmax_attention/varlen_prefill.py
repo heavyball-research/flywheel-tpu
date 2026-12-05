@@ -492,18 +492,9 @@ def build_flywheel_packed(
     del args  # Unused.
     max_seqlen = max(cell.lengths)
 
-    from flywheel_tpu.softmax_attention.kv_layout import is_head_dim_packed
-
     def call(q, k, v, cu_q_lens):
-        # Note (david): at head_dim 64 K and V arrive packed along head_dim.
-        if is_head_dim_packed(cell.head_dim):
-            k, v = jnp.concatenate([k, v], axis=-1), None
         out = flash_attn_varlen_func(
-            jnp.transpose(q, (1, 0, 2)),
-            *(
-                None if x is None else jnp.transpose(x, (1, 0, 2))
-                for x in (k, v)
-            ),
+            *(jnp.transpose(x, (1, 0, 2)) for x in (q, k, v)),
             cu_q_lens,
             cu_q_lens,
             max_seqlen,

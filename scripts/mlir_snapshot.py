@@ -310,24 +310,6 @@ def sinks(heads: int) -> dict[str, jax.ShapeDtypeStruct]:
     return dict(learnable_sink=spec((heads,), F32))
 
 
-def head_dim_packed_qkv(
-    q_shape: tuple[int, ...], kv_shape: tuple[int, ...]
-) -> dict[str, jax.ShapeDtypeStruct]:
-    """head_dim 64 operands: q and each KV head's (K | V) rows as k; v=None
-    binds as a static argument."""
-    return dict(q=spec(q_shape), k=spec(kv_shape))
-
-
-def flash_attn_func_packed_vjp(
-    q: jax.Array, k: jax.Array, dout: jax.Array, **static: Any
-) -> tuple[jax.Array, ...]:
-    """(dq, dkv) of flash_attn_func on a packed (K | V) k at cotangent dout."""
-    _, vjp_fn = jax.vjp(
-        functools.partial(flywheel_tpu.flash_attn_func, v=None, **static), q, k
-    )
-    return vjp_fn(dout)
-
-
 def flash_attn_func_vjp(
     q: jax.Array, k: jax.Array, v: jax.Array, dout: jax.Array, **static: Any
 ) -> tuple[jax.Array, ...]:
@@ -361,11 +343,19 @@ def dense_cases() -> list[Case]:
             dict(causal=True),
         ),
         Case(
-            "fwd_causal_mha_d64_packed",
+            "fwd_causal_mha_d64",
             api,
             entry,
-            head_dim_packed_qkv((2, 4, 512, 64), (2, 4, 512, 128)),
-            dict(v=None, causal=True),
+            head_major_qkv(2, 4, 4, 512, 512, 64),
+            dict(causal=True),
+        ),
+        # Note: Q and K rotate before K and V pack into 128-lane rows.
+        Case(
+            "fwd_causal_mha_d64_rotary",
+            api,
+            entry,
+            head_major_qkv(8, 32, 32, 2048, 2048, 64) | rotary_tables(2048, 64),
+            dict(causal=True),
         ),
         # Note: 512 flat heads of d128 at 512 hit a tuned 16-head fold.
         Case(
@@ -469,11 +459,11 @@ def dense_cases() -> list[Case]:
             dict(causal=True, token_major=True, head_dim=128),
         ),
         Case(
-            "fwd_token_major_causal_mha_d64_packed",
+            "fwd_token_major_causal_mha_d64",
             api,
             entry,
-            head_dim_packed_qkv((2, 512, 4 * 64), (2, 512, 4 * 128)),
-            dict(v=None, causal=True, token_major=True, head_dim=64),
+            token_major_qkv(2, 512, 4, 4, 64),
+            dict(causal=True, token_major=True, head_dim=64),
         ),
         # Note: 16 heads of d128 per row at 512 hit a tuned 16-head lane fold;
         # Q and K rotate inside the fold.
@@ -648,12 +638,11 @@ def backward_cases() -> list[Case]:
             dict(causal=True),
         ),
         Case(
-            "bwd_causal_mha_d64_packed",
+            "bwd_token_major_causal_mha_d64",
             api,
-            flash_attn_func_packed_vjp,
-            head_dim_packed_qkv((2, 4, 512, 64), (2, 4, 512, 128))
-            | dict(dout=spec((2, 4, 512, 64))),
-            dict(causal=True),
+            entry,
+            _with_dout(token_major_qkv(2, 512, 4, 4, 64)),
+            dict(causal=True, token_major=True, head_dim=64),
         ),
         # Note: square token-major MHA in one block runs the folded kernel.
         Case(

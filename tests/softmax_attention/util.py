@@ -23,7 +23,6 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.softmax_attention.kv_layout import HEAD_DIM_PACKED_KV
 from tests.softmax_attention.padding import pad_input, unpad_input
 
 # Whether the kernels run on a chip whose MXUs have result accumulators (TPU
@@ -61,15 +60,6 @@ def merge_kv_heads(k, v):
     ]
     k, v = (jnp.pad(x, head_pad) for x in (k, v))
     return jnp.stack([k, v], axis=-2).reshape(*leading, -1, d)
-
-
-def kv_arguments(k, v):
-    """The (k, v) arguments of a dense or varlen call on (..., head_dim) K and
-    V: both at HEAD_DIM_PACKED_KV, packed along head_dim, each head's (K | V)
-    row as k and v None (vLLM's layout); else as given."""
-    if k.shape[-1] == v.shape[-1] == HEAD_DIM_PACKED_KV:
-        return jnp.concatenate([k, v], axis=-1), None
-    return k, v
 
 
 def split_kv_heads(kv, nheads_k):
