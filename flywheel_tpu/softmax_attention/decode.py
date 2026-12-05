@@ -82,9 +82,10 @@ def flash_attn_kvcache_varlen(
     q is (total_q, nheads, head_dim) packed by cu_seqlens_q; kv_cache is the
     merged interleaved (num_pages, page_size, merged_cache_heads(nheads_k),
     head_dim) cache, or at head_dim 64 the head_dim-packed (num_pages,
-    page_size, rows, 128) cache, and block_table its flat (batch
-    * pages_per_seq,) page table. max_seqlen_q is dispatch.resolve_paged_block_sizes's; variant,
-    nheads_k, k_scale, v_scale and sinks are flash_attn_varlen_paged's.
+    page_size, rows, 128) cache, and block_table its flat (batch *
+    pages_per_seq,) page table. max_seqlen_q is
+    dispatch.resolve_paged_block_sizes's; variant, nheads_k, k_scale, v_scale
+    and sinks are flash_attn_varlen_paged's.
     Returns (out, kv_cache) plus lse (nheads, total_q) float32 when
     variant.return_lse.
     """
@@ -237,10 +238,10 @@ def flash_attn_with_kvcache(
       (num_pages, page_size, rows, 128), each KV head's K and V packed into
       one 128-lane row, K first, nheads_k rounded up to rows of whole u32
       words, 2 heads a word for bf16 and 4 for fp8
-      (kv_layout.paged_cache_shape); nheads_k is required without k. block_table: (batch, max_pages_per_seq) int mapping
-      each row's positions to pages;
-      cache_batch_idx must be None. Pages an append writes must be private to
-      the request.
+      (kv_layout.paged_cache_shape); nheads_k is required without k.
+      block_table: (batch, max_pages_per_seq) int mapping each row's
+      positions to pages; cache_batch_idx must be None. Pages an append
+      writes must be private to the request.
 
     An fp8 pool stores K / k_descale and V / v_descale (FlashAttention-3's
     descales, here one per-tensor scalar each, default 1, which may be traced:

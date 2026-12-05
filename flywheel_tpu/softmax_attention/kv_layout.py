@@ -59,8 +59,9 @@ KV_PARTS = 2
 # its packing axis folded into the rows, as on every merged cache. It is the
 # merged cache of ceil(H / 2) heads at 2 * head_dim (merged_cache_view), whose
 # head p "K" and "V" rows are the rows of heads 2p and 2p + 1, so staging,
-# appends and write-backs move it as that merged cache. A kernel reads head h's row as both K and V: Q padded with zeros to
-# the row width scores the K half alone, and P @ row leaves P @ V in the upper
+# appends and write-backs move it as that merged cache. A kernel reads head
+# h's row as both K and V: Q padded with zeros to the row width scores the K
+# half alone, and P @ row leaves P @ V in the upper
 # head_dim lanes.
 
 

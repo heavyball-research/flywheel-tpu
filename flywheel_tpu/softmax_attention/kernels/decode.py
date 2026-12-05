@@ -183,7 +183,7 @@ def load_kv_pair_fragment(
     *,
     block_kv_compute: int,
     is_bitcast_load: bool,
-    is_head_dim_packed: bool,
+    is_packed_cache: bool,
     kv_heads_per_fragment: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """(keys, values) of kv_head, each (block_kv_compute, head_dim) in the
@@ -205,7 +205,7 @@ def load_kv_pair_fragment(
     compute_start = pl.multiple_of(
         kv_compute_index * block_kv_compute, MIN_BLOCK_KV
     )
-    if is_head_dim_packed:
+    if is_packed_cache:
         assert kv_heads_per_fragment == 1, kv_heads_per_fragment
         if not is_bitcast_load:
             row = kv_stage[
@@ -627,7 +627,7 @@ def kvcache_kernel(
             load_kv_pair_fragment,
             block_kv_compute=block_kv_compute,
             is_bitcast_load=is_bitcast_load,
-            is_head_dim_packed=traits.is_head_dim_packed,
+            is_packed_cache=traits.is_head_dim_packed,
             kv_heads_per_fragment=kv_heads_per_fragment,
         )
     else:

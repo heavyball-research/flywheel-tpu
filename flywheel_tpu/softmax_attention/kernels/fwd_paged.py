@@ -1470,8 +1470,9 @@ def flash_attn_varlen_paged(
     interleave the kv heads' K and V rows (kv_layout's merged order); nheads_k
     defaults to half its head axis, and an fp8 pool, which pads an odd head
     count, needs it. With q at head_dim 64 kv_cache is the head_dim-packed
-    (num_pages, page_size, rows, 128) cache, which needs nheads_k; q is padded to the row width and out keeps q's head_dim. An fp8
-    pool is widened to bf16 once per staged block;
+    (num_pages, page_size, rows, 128) cache, which needs nheads_k; q is
+    padded to the row width and out keeps q's head_dim. An fp8 pool is
+    widened to bf16 once per staged block;
     k_scale multiplies every score and v_scale the output, both scalars that
     may be traced (variant.has_kv_scales). seqused_k is each sequence's kv
     length with its new tokens, which the cache must already hold; a

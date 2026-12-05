@@ -134,6 +134,11 @@ from benchmarks.softmax_attention.kvcache_scenarios import (
 )
 from flywheel_tpu import flash_attn_varlen_func
 from flywheel_tpu.softmax_attention.config import next_pow2
+from flywheel_tpu.softmax_attention.kv_layout import (
+    is_head_dim_packed,
+    packed_kv_rows,
+    paged_cache_shape,
+)
 from flywheel_tpu.softmax_attention.mla.decode import mla_cache_shape
 
 IMPLS = (
@@ -418,12 +423,6 @@ def build_flywheel(
         + np.arange(length) % cell.page_size
         for index, length in enumerate(lengths)
     ])
-
-    from flywheel_tpu.softmax_attention.kv_layout import (
-        is_head_dim_packed,
-        packed_kv_rows,
-        paged_cache_shape,
-    )
 
     shape = paged_cache_shape(
         inputs.num_pages,
