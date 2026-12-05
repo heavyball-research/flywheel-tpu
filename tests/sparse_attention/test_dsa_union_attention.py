@@ -40,6 +40,7 @@ from flywheel_tpu.sparse_attention.dsa.union_attention import (
     union_pass,
 )
 from tests.softmax_attention.mla.reference import SM_SCALE, check_is_allclose
+from tests.softmax_attention.util import requires_mxu_accumulators
 from tests.sparse_attention.dsa_reference import (
     dsa_split_cache,
     grid_params,
@@ -52,6 +53,9 @@ from tests.sparse_attention.dsa_reference import (
 
 if jax.default_backend() != "tpu":
     pytest.skip("the DSA kernels need a SparseCore", allow_module_level=True)
+
+# The union attention kernel is written with the explicit MXU pipeline.
+pytestmark = requires_mxu_accumulators
 
 # Note (david): test_dsa_sparse_mla's tolerances.
 OUT_TOL = dict(abs_tol=1.8e-2, rel_tol=2.01 / 128, cos_diff_tol=5.5e-4)
