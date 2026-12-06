@@ -1462,7 +1462,11 @@ def dsa_attention_from_indices(
       q_nope, q_pe, nope_cache, rope_cache, topk_indices, cu_q_lens,
         kv_lens, block_table, sm_scale, kv_scale, return_lse: as
         dsa_sparse_mla takes them; a token reads only its first
-        min(top_k, position + 1) slots.
+        min(top_k, position + 1) slots. A request of at most top_k
+        positions and at least MIN_MASKED_DENSE_Q_LEN tokens, or of any
+        q_len under ROUTE_MASKED_DENSE, may attend each token's whole causal
+        prefix, so its tokens' slots must name every position they see, as
+        dsa_indices selects them.
       max_seqlen_k: a static bound on kv_lens.
       chunk_tokens: the sparse MLA's chunk_tokens.
       max_seqlen_q: a static bound on the q_lens, which sizes the
