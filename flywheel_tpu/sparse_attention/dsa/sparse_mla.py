@@ -359,8 +359,8 @@ def dsa_sparse_mla(
     """Each query token attends its selected cache positions as MQA with one
     key head of the latent and the rope, and the latent as the value.
 
-    The probabilities round to fp8 for P @ V, as the dense MLA kernels'
-    do. One kernel serves decode and prefill tokens alike.
+    The probabilities round to bf16 for P @ V. One kernel serves decode
+    and prefill tokens alike.
 
     Args:
       q_nope: (T, H, LATENT_DIM) bf16 queries with W_UK absorbed, packed

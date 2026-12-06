@@ -63,7 +63,7 @@ from tests.sparse_attention.dsa_reference import (
 if jax.default_backend() != "tpu":
     pytest.skip("the DSA kernels need a SparseCore", allow_module_level=True)
 
-# Note (david): the dense fp8 MLA tolerances: the probabilities round to fp8
+# Note (david): the dense fp8 MLA tolerances: the probabilities round to bf16
 # for P @ V, and the row sums add the unrounded ones.
 OUT_TOL = dict(abs_tol=1.8e-2, rel_tol=2.01 / 128, cos_diff_tol=5.5e-4)
 LSE_TOL = dict(abs_tol=1e-6, rel_tol=8.01 / 65536)

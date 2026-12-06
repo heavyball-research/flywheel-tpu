@@ -45,6 +45,9 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
 )
 
 FP8_DTYPE = jnp.dtype(jnp.float8_e4m3fn)
+# Note (david): the probabilities round to bf16 for P @ V against the fp8
+# values, as q . k pairs bf16 queries with fp8 keys.
+PROBABILITY_DTYPE = jnp.dtype(jnp.bfloat16)
 # Note (david): the max is taken over all of a token's keys first, so no key
 # block rescales another and each block's P @ V overlaps the next block's exp.
 NUM_KEY_BLOCKS = 4
@@ -442,10 +445,8 @@ def _attend_blocks(
             )
             rescale = jnp.exp2(running_max - new_max)
             probabilities = jnp.exp2(scores * score_scale - new_max)
-            # Note (david): the probabilities round to the cache's fp8, as in
-            # _softmax_pv; shifted by the running max, none is above 1.
             pv = jnp.dot(
-                probabilities.astype(FP8_DTYPE),
+                probabilities.astype(PROBABILITY_DTYPE),
                 keys,
                 preferred_element_type=jnp.float32,
             )
@@ -675,10 +676,8 @@ def _softmax_pv(
         probabilities = jnp.exp2(
             scores[:, keys_in_block] * score_scale - row_max
         )
-        # Note (david): the probabilities round to the cache's fp8 for P @ V;
-        # a max-shifted one is at most 1, so none overflows fp8.
         pv = jnp.dot(
-            probabilities.astype(FP8_DTYPE),
+            probabilities.astype(PROBABILITY_DTYPE),
             values[keys_in_block],
             preferred_element_type=jnp.float32,
         )
