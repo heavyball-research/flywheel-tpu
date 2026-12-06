@@ -108,8 +108,11 @@ Latest: [![GitHub Release](https://img.shields.io/github/v/release/heavyball-res
 
 ```bash
 pip install flywheel-tpu            # CPU, Pallas interpret mode
-pip install "flywheel-tpu[tpu]"     # TPU VM, adds jax[tpu]>=0.11.2
+pip install "flywheel-tpu[tpu]"     # TPU VM, adds jax 0.11.2 + libtpu 0.0.50
 ```
+
+The `tpu` extra pins jax and libtpu. In an environment that already has a TPU
+build of jax, install `flywheel-tpu` without the extra.
 
 From source, with [uv](https://github.com/astral-sh/uv) (needed for the
 benchmarks and the end-to-end evaluation):

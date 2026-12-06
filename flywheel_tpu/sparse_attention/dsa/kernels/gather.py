@@ -454,7 +454,7 @@ class _GatherRing:
             return pltpu.make_async_copy(
                 refs.rope_buffer.at[slot],
                 refs.rope_out_hbm.at[pl.ds(first_slot, self.chunk_slots)],
-                src_sem=sem,
+                sem,
             )
         block, within = (
             first_slot // ROPE_BLOCK_SLOTS,
@@ -471,15 +471,11 @@ class _GatherRing:
                 pl.ds(rope_row, self.quads_per_chunk),
                 pl.ds(rope_word, ROPE_HALF_WORDS),
             ],
-            src_sem=sem,
+            sem,
         )
 
     def out_copies(self, chunk, slot):
-        """The chunk's nope, rope and flag write-backs from buffer slot. A
-        push stream ignores a destination semaphore, and one without a source
-        semaphore signals the subcore's shared push flag, so the slot's
-        source semaphore tracks the read of its own buffer.
-        """
+        """The chunk's nope, rope and flag write-backs from buffer slot."""
         refs = self.refs
         first_slot = chunk * self.chunk_slots
         sem = refs.sems.at[SEM_OUT, slot]
@@ -487,7 +483,7 @@ class _GatherRing:
             pltpu.make_async_copy(
                 refs.nope_buffer.at[slot],
                 refs.nope_out_hbm.at[pl.ds(first_slot, self.chunk_slots)],
-                src_sem=sem,
+                sem,
             ),
             self.rope_out_copy(first_slot, slot, sem),
             pltpu.make_async_copy(
@@ -496,7 +492,7 @@ class _GatherRing:
                     first_slot // FLAG_ROW_SLOTS,
                     pl.ds(first_slot % FLAG_ROW_SLOTS, self.chunk_slots),
                 ],
-                src_sem=sem,
+                sem,
             ),
         )
 
@@ -527,15 +523,14 @@ class _GatherRing:
 
     def start_chunk(self, slot, first_slot, index_at, meta, table) -> None:
         """Starts the gather of the chunk from first_slot into buffer slot, if
-        the chunk is active. A write wait would fence every stream of the
-        subcore, so drain awaits the writes at exit."""
+        the chunk is active, once the slot's former write-backs land."""
         is_active = first_slot < self.meta_row(meta)[META_SLOTS]
         state = self.refs.state_smem
 
         @pl.when(state[STATE_ACTIVE, slot] != 0)
         def _wait_former_out():
             for copy in self.out_copies(0, slot):
-                copy.wait_read()
+                copy.wait()
 
         state[STATE_ACTIVE, slot] = is_active.astype(jnp.int32)
 
