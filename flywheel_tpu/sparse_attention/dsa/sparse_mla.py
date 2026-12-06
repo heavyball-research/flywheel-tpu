@@ -92,10 +92,10 @@ MIN_CHUNK_TOKENS = 32
 MAX_CHUNK_TOKENS = 256
 
 
-def default_chunk_tokens(num_tokens: int) -> int:
-    """Tokens a chunk of a call of num_tokens tokens holds: a whole number of
-    attention steps."""
-    step_tokens = tokens_per_step(num_tokens)
+def default_chunk_tokens(num_tokens: int, top_k: int) -> int:
+    """Tokens a chunk of a call of num_tokens tokens of top_k slots holds: a
+    whole number of attention steps."""
+    step_tokens = tokens_per_step(num_tokens, top_k)
     target = min(
         MAX_CHUNK_TOKENS,
         max(MIN_CHUNK_TOKENS, pl.cdiv(num_tokens, TARGET_CHUNKS)),
@@ -131,7 +131,7 @@ def token_metadata(
     padding. A pure function of cu_q_lens and kv_lens, which layers share.
     """
     request, position = token_positions(cu_q_lens, kv_lens, num_tokens)
-    step_tokens = tokens_per_step(num_tokens)
+    step_tokens = tokens_per_step(num_tokens, top_k)
     used = jnp.clip(position + 1, 0, top_k).reshape(-1, step_tokens).max(1)
     blocked = (used + BLOCK_SLOTS - 1) // BLOCK_SLOTS * BLOCK_SLOTS
     step_slots = jnp.where(blocked > max_blocked_slots(top_k), top_k, blocked)
@@ -298,7 +298,7 @@ def chunk_attention(
     queries padded to whole attention steps and each token's top_k slots
     to gather_slots(top_k)."""
     num_tokens = q_nope.shape[0]
-    step_tokens = tokens_per_step(num_tokens)
+    step_tokens = tokens_per_step(num_tokens, top_k)
     # Note (david): the attention steps over whole groups of tokens, so the
     # padded rows join with no position and a zero output.
     padded_tokens = pl.cdiv(num_tokens, step_tokens) * step_tokens
@@ -382,7 +382,7 @@ def dsa_sparse_mla(
         kv_scale; traced, so a new scale compiles no new kernel.
       return_lse: also return the natural-log lse.
       chunk_tokens: tokens a chunk holds, a multiple of the attention step's
-        tokens; default_chunk_tokens(T) if None.
+        tokens; default_chunk_tokens(T, top_k) if None.
 
     Returns:
       out (T, H, LATENT_DIM) bf16, or (out, lse) with return_lse, lse (H, T)
@@ -393,10 +393,11 @@ def dsa_sparse_mla(
         q_nope, q_pe, nope_cache, rope_cache, cu_q_lens, kv_lens, block_table
     )
     check_indices(topk_indices, num_tokens)
+    top_k = topk_indices.shape[1]
     if chunk_tokens is None:
-        chunk_tokens = default_chunk_tokens(num_tokens)
+        chunk_tokens = default_chunk_tokens(num_tokens, top_k)
     else:
-        check_chunk_tokens(chunk_tokens, num_tokens)
+        check_chunk_tokens(chunk_tokens, num_tokens, top_k)
     chunk = chunk_attention(
         q_nope,
         q_pe,
@@ -405,7 +406,7 @@ def dsa_sparse_mla(
         cu_q_lens,
         kv_lens,
         block_table,
-        top_k=topk_indices.shape[1],
+        top_k=top_k,
         sm_scale=sm_scale,
         kv_scale=kv_scale,
         return_lse=return_lse,
@@ -495,10 +496,10 @@ def check_operands(
         )
 
 
-def check_chunk_tokens(chunk_tokens: int, num_tokens: int) -> None:
+def check_chunk_tokens(chunk_tokens: int, num_tokens: int, top_k: int) -> None:
     """Fails unless chunk_tokens is a multiple of the attention step's tokens
-    in a call of num_tokens tokens."""
-    step_tokens = tokens_per_step(num_tokens)
+    in a call of num_tokens tokens of top_k slots."""
+    step_tokens = tokens_per_step(num_tokens, top_k)
     if chunk_tokens % step_tokens:
         raise ValueError(
             f"chunk_tokens must be a multiple of {step_tokens} tokens; got"
