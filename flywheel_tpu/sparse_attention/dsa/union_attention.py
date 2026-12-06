@@ -64,7 +64,9 @@ from flywheel_tpu.sparse_attention.dsa.sparse_mla import (
     SplitCache,
     gather_chunk_rows,
     lane_rows,
+    slot_indices,
     split_cache,
+    whole_chunk_slots,
 )
 from flywheel_tpu.topk import topk
 from flywheel_tpu.topk.kernels.sparse_core_topk import sparse_core_vmem_words
@@ -160,6 +162,7 @@ def union_slots(top_k: int) -> int:
 def union_fits(num_unions: int, top_k: int, max_seqlen_k: int) -> bool:
     """Whether the union kernel's scratch for num_unions unions fits a
     SparseCore subcore's VMEM at max_seqlen_k."""
+    top_k = whole_chunk_slots(top_k)
     vmem_words = union_vmem_words(
         num_unions,
         UNION_TOKENS,
@@ -476,8 +479,9 @@ def union_pass(
 ) -> UnionPass:
     """The union chunks of the token chunks of chunk_tokens from starts:
     chunk c's window runs from chunk c - 1's end to its own, and its index
-    rows count from the token index_starts[c]. force_replay: the union
-    attention replays every union."""
+    rows count from the token index_starts[c]; the kernels read top_k up to
+    whole chunks. force_replay: the union attention replays every union."""
+    top_k = whole_chunk_slots(top_k)
     ends = [first + chunk_tokens for first in starts]
     windows, num_unions = window_unions(
         unions, list(zip([0] + ends[:-1], ends)), num_slots
@@ -507,6 +511,7 @@ def attend_given(
     indices of every token. The queries' layout copies run under gather 0;
     gather c + 1 and union c + 2 launch before attention c and run under
     it."""
+    indices = slot_indices(indices, unions.top_k)
     num_chunks = unions.num_chunks
     selections, gathered = [None] * num_chunks, [None] * num_chunks
 
