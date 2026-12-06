@@ -30,10 +30,14 @@ the UE8M0 scale in byte 0.
 The sparse MLA reference is mla/reference.py's attention with each token's
 selection as its mask.
 
-The tests' batches are LENGTH_CELLS at each top_k of TOP_KS.
+The kernel tests' batches are LENGTH_CELLS at each top_k of TOP_KS; the
+layer test also runs a prefill grid and a decode grid, whose cases
+make_prefill_grid_case and make_decode_grid_case lay out.
 """
 
 import dataclasses
+import random
+from typing import NamedTuple
 
 import jax.numpy as jnp
 import numpy as np
@@ -51,6 +55,7 @@ from flywheel_tpu.sparse_attention.dsa.indexer import (
     SCALE_GROUP,
     WORD_BYTES,
 )
+from flywheel_tpu.sparse_attention.dsa.routing import MIN_MASKED_DENSE_Q_LEN
 from tests.softmax_attention.mla.reference import (
     QK_DIM,
     SM_SCALE,
@@ -491,3 +496,343 @@ def sparse_mla_reference(
             out[token] = np.exp(scores - row_lse) @ kv[:, :LATENT_DIM]
             lse[:, token] = row_lse[:, 0]
     return out, lse
+
+
+# The prefill grid's and the decode grid's score scales.
+PREFILL_GRID_SM_SCALE = 0.5
+DECODE_GRID_SM_SCALE = QK_DIM**-0.55
+# The prefill grid's q and keys are randn * PREFILL_DRAW_SCALE, each tensor
+# shifted by a uniform draw in [-PREFILL_SHIFT_RANGE / 2,
+# PREFILL_SHIFT_RANGE / 2), then clamped to +-PREFILL_CLAMP.
+PREFILL_DRAW_SCALE = 0.1
+PREFILL_SHIFT_RANGE = 0.1
+PREFILL_CLAMP = 10.0
+# The decode grid's keys are randn * DECODE_KEY_SCALE and its q randn *
+# DECODE_QUERY_SCALE, both clamped to +-1.
+DECODE_KEY_SCALE = 0.1
+DECODE_QUERY_SCALE = 1.0
+PREFILL_GRID_PAGE_SIZE = 64
+# A prefill query whose standard normal draw is under this bound has every
+# index invalid.
+ALL_INVALID_NORMAL_BOUND = -2.0
+# A prefill query's topk length is drawn from [0, max(topk + 1, this)).
+MIN_TOPK_LENGTH_DRAWS = 64
+# The amplified keys: K_AMPLIFIER_PORTION of them, drawn with replacement,
+# each scaled by a uniform factor in [1, K_AMPLIFIER_RATIO).
+K_AMPLIFIER_PORTION = 0.02
+K_AMPLIFIER_RATIO = 2.0**8
+UNUSED_SLOT = -1
+
+
+@dataclasses.dataclass(frozen=True)
+class PrefillGridParam:
+    """s_q queries, each attending its topk indices among s_kv keys; seed is
+    the case's index in the grid."""
+
+    s_q: int
+    s_kv: int
+    topk: int
+    h_q: int
+    seed: int
+    is_all_indices_invalid: bool = False
+    has_topk_length: bool = False
+    is_amplified: bool = False
+    has_reference: bool = True
+
+
+@dataclasses.dataclass(frozen=True)
+class DecodeGridParam:
+    """b requests of s_q queries, each attending topk indices of its main
+    cache and, with extra_topk, extra_topk of its extra cache in one softmax.
+    The block sizes are each cache's layout; seed is the case's index in the
+    grid."""
+
+    b: int
+    h_q: int
+    s_q: int
+    s_k: int
+    is_varlen: bool
+    topk: int
+    seed: int
+    is_all_indices_invalid: bool = False
+    has_zero_seqlen_k: bool = False
+    has_topk_length: bool = False
+    extra_s_k: int | None = None
+    extra_topk: int | None = None
+    block_size: int = 64
+    extra_block_size: int | None = None
+    has_extra_topk_length: bool = False
+
+
+class CacheDraw(NamedTuple):
+    """One cache of a decode grid case: request i's seqlens[i] key rows, and
+    each query's indices into them, valid first, then UNUSED_SLOT."""
+
+    seqlens: np.ndarray  # (b,) int
+    keys: list[np.ndarray]  # b arrays (seqlens[i], QK_DIM) f32
+    indices: np.ndarray  # (b, s_q, topk) int32
+
+
+def invalid_indices(s_kv: int) -> np.ndarray:
+    """Indices that name no key of s_kv: negative ones and ones past it."""
+    return np.array(
+        [-(2**31), -123456, -1, s_kv, 114514, 1919810, 2147480000, 2**31 - 1],
+        np.int32,
+    )
+
+
+def next_power_of_two(n: int) -> int:
+    return 1 << (n - 1).bit_length()
+
+
+def randperm_rows(
+    rng: np.random.Generator,
+    ranges: np.ndarray,
+    size: int,
+    paddings: np.ndarray,
+) -> np.ndarray:
+    """(len(ranges), size) int32: row i the distinct values of [0, ranges[i])
+    in random order, as many as fit, then values drawn from paddings."""
+    rows = np.empty((len(ranges), size), np.int32)
+    for row, value_range in zip(rows, ranges.tolist()):
+        chosen = rng.permutation(value_range)[:size]
+        row[: len(chosen)] = chosen
+        row[len(chosen) :] = rng.choice(paddings, size - len(chosen))
+    return rows
+
+
+def mask_past_lengths(indices: np.ndarray, lengths: np.ndarray) -> None:
+    """Sets each row's slots from its length on to UNUSED_SLOT; lengths
+    broadcast over indices' leading axes."""
+    slot = np.arange(indices.shape[-1])
+    indices[...] = np.where(slot >= lengths[..., None], UNUSED_SLOT, indices)
+
+
+def shifted_randn(
+    rng: np.random.Generator, draws: random.Random, shape: tuple[int, ...]
+) -> np.ndarray:
+    """randn * PREFILL_DRAW_SCALE plus one shift from Python's random,
+    clamped to +-PREFILL_CLAMP."""
+    shift = (draws.random() - 0.5) * PREFILL_SHIFT_RANGE
+    values = rng.standard_normal(shape, dtype=np.float32)
+    values *= np.float32(PREFILL_DRAW_SCALE)
+    values += np.float32(shift)
+    return np.clip(values, -PREFILL_CLAMP, PREFILL_CLAMP, out=values)
+
+
+def paged_fp8_case(
+    rng: np.random.Generator,
+    q: np.ndarray,
+    sequences: list[np.ndarray],
+    sequence_of_request: np.ndarray,
+    kv_lens: np.ndarray,
+    topk_indices: np.ndarray,
+    page_size: int,
+    pages_per_seq: int,
+) -> DsaCase:
+    """A DsaCase whose requests read shared key sequences.
+
+    q is (T, H, QK_DIM) f32; each sequence (n, QK_DIM) f32, NaN allowed.
+    Request r holds sequence sequence_of_request[r] as its first kv_lens[r]
+    positions, its tokens the last of them: one token each, the last request
+    taking the rest. Each sequence owns pages_per_seq pages of a random
+    permutation, NaN past its rows; the keys round to fp8 under one kv_scale
+    from their max abs.
+    """
+    num_sequences = len(sequences)
+    num_pages = num_sequences * pages_per_seq
+    owned_pages = (
+        rng.permutation(num_pages)
+        .astype(np.int32)
+        .reshape(num_sequences, pages_per_seq)
+    )
+    amax = max(
+        float(np.nanmax(np.abs(keys), initial=0.0)) for keys in sequences
+    )
+    kv_scale = np.float32(max(amax, AMAX_FLOOR) / FP8_MAX)
+    kv_cache = np.full((num_pages, page_size, QK_DIM), np.nan, FP8_CACHE_DTYPE)
+    for pages, keys in zip(owned_pages, sequences):
+        rows = np.full((pages_per_seq * page_size, QK_DIM), np.nan, np.float32)
+        rows[: len(keys)] = keys / kv_scale
+        kv_cache[pages] = rows.astype(FP8_CACHE_DTYPE).reshape(
+            pages_per_seq, page_size, QK_DIM
+        )
+    num_tokens, num_requests = q.shape[0], len(kv_lens)
+    q_lens = np.ones(num_requests, np.int32)
+    q_lens[-1] = num_tokens - (num_requests - 1)
+    cu_q_lens = np.zeros(num_requests + 1, np.int32)
+    cu_q_lens[1:] = np.cumsum(q_lens)
+    q = q.astype(jnp.bfloat16)
+    return DsaCase(
+        q_nope=q[..., :LATENT_DIM],
+        q_pe=q[..., LATENT_DIM:],
+        kv_cache=kv_cache,
+        new_kv=np.zeros((num_tokens, QK_DIM), FP8_CACHE_DTYPE),
+        cu_q_lens=cu_q_lens,
+        kv_lens=kv_lens.astype(np.int32),
+        block_table=owned_pages[sequence_of_request],
+        topk_indices=topk_indices,
+        kv_scale=kv_scale,
+    )
+
+
+def make_prefill_grid_case(param: PrefillGridParam) -> DsaCase:
+    """A prefill grid case as one request.
+
+    The s_kv keys are the cached prefix and the s_q queries the request's
+    last positions, so every query sees every key. A request of at least
+    MIN_MASKED_DENSE_Q_LEN queries holds at least topk + 1 positions, the
+    selection then deciding what each query sees: rows between the keys and
+    the queries fill it. The rows past the keys, which no index names, are
+    drawn as the keys are. Each query's indices are distinct keys in random
+    order, as many as fit, then invalid_indices; the invalid index s_kv
+    would name the row past the keys, so it becomes kv_len, past the
+    request. A query's topk length turns its slots from there on to
+    UNUSED_SLOT.
+    """
+    draws = random.Random(param.seed)
+    rng = np.random.default_rng(param.seed)
+    kv_len = param.s_kv + param.s_q
+    if param.s_q >= MIN_MASKED_DENSE_Q_LEN:
+        kv_len = max(kv_len, param.topk + 1)
+    q = shifted_randn(rng, draws, (param.s_q, param.h_q, QK_DIM))
+    keys = shifted_randn(rng, draws, (kv_len, QK_DIM))
+    sentinels = invalid_indices(param.s_kv)
+    indices = randperm_rows(
+        rng, np.full(param.s_q, param.s_kv), param.topk, sentinels
+    )
+    if param.is_all_indices_invalid:
+        is_invalid_row = (
+            rng.standard_normal(param.s_q) < ALL_INVALID_NORMAL_BOUND
+        )
+        indices[is_invalid_row] = draws.choice(sentinels.tolist())
+    if param.has_topk_length:
+        length_draws = max(param.topk + 1, MIN_TOPK_LENGTH_DRAWS)
+        lengths = np.minimum(
+            rng.integers(0, length_draws, param.s_q), param.topk
+        )
+        mask_past_lengths(indices, lengths)
+    if param.is_amplified:
+        amplified = rng.integers(
+            0, param.s_kv, int(param.s_kv * K_AMPLIFIER_PORTION)
+        )
+        factors = rng.random(len(amplified)) * (K_AMPLIFIER_RATIO - 1) + 1
+        keys[amplified] *= factors[:, None].astype(np.float32)
+    indices[indices == param.s_kv] = kv_len
+    return paged_fp8_case(
+        rng,
+        q,
+        [keys],
+        np.zeros(1, np.int32),
+        np.array([kv_len]),
+        indices,
+        PREFILL_GRID_PAGE_SIZE,
+        cdiv(kv_len, PREFILL_GRID_PAGE_SIZE),
+    )
+
+
+def draw_cache(
+    rng: np.random.Generator,
+    draws: random.Random,
+    param: DecodeGridParam,
+    s_k: int,
+    topk: int,
+    has_topk_length: bool,
+) -> CacheDraw:
+    """One cache of a decode grid case: lengths s_k, or with is_varlen
+    max(normalvariate(s_k, s_k / 2), s_q) from Python's random;
+    has_zero_seqlen_k empties each request whose normal draw is positive.
+    Each query takes distinct positions of its request in random order, or
+    none with is_all_indices_invalid; a request's topk length turns its
+    queries' slots from there on to UNUSED_SLOT."""
+    seqlens = np.full(param.b, s_k)
+    if param.is_varlen:
+        seqlens = np.array([
+            int(max(draws.normalvariate(s_k, s_k / 2), param.s_q))
+            for _ in range(param.b)
+        ])
+    if param.has_zero_seqlen_k:
+        seqlens[rng.standard_normal(param.b) > 0] = 0
+    keys = [
+        clamped_randn(rng, (seqlen, QK_DIM), DECODE_KEY_SCALE)
+        for seqlen in seqlens.tolist()
+    ]
+    if param.is_all_indices_invalid:
+        indices = np.full((param.b, param.s_q, topk), UNUSED_SLOT, np.int32)
+    else:
+        indices = randperm_rows(
+            rng,
+            seqlens.repeat(param.s_q),
+            topk,
+            np.array([UNUSED_SLOT], np.int32),
+        ).reshape(param.b, param.s_q, topk)
+    if has_topk_length:
+        mask_past_lengths(indices, rng.integers(0, topk + 1, param.b)[:, None])
+    return CacheDraw(seqlens, keys, indices)
+
+
+def make_decode_grid_case(param: DecodeGridParam) -> DsaCase:
+    """A decode grid case on the DSA layout.
+
+    Each query is a request of one token after its request's whole cache,
+    which it sees whole: the main cache's tokens, then the extra cache's
+    after them, in pages of the main cache's block size. Its topk +
+    extra_topk slots hold its valid main and extra indices first, then
+    UNUSED_SLOT. Rows no index of the request names are NaN; a request with
+    both caches empty holds one NaN row, which its unused slots leave unread.
+    """
+    draws = random.Random(param.seed)
+    rng = np.random.default_rng(param.seed)
+    q = clamped_randn(
+        rng, (param.b * param.s_q, param.h_q, QK_DIM), DECODE_QUERY_SCALE
+    )
+    caches = [
+        draw_cache(
+            rng, draws, param, param.s_k, param.topk, param.has_topk_length
+        )
+    ]
+    if param.extra_topk is not None:
+        caches.append(
+            draw_cache(
+                rng,
+                draws,
+                param,
+                param.extra_s_k,
+                param.extra_topk,
+                param.has_extra_topk_length,
+            )
+        )
+    top_k = sum(cache.indices.shape[-1] for cache in caches)
+    indices = np.full((param.b, param.s_q, top_k), UNUSED_SLOT, np.int32)
+    sequences = []
+    for request in range(param.b):
+        keys = np.concatenate([cache.keys[request] for cache in caches])
+        if len(keys) == 0:
+            keys = np.full((1, QK_DIM), np.nan, np.float32)
+        offsets = np.cumsum([0] + [cache.seqlens[request] for cache in caches])
+        for token in range(param.s_q):
+            valid = np.concatenate([
+                row[row >= 0] + offset
+                for row, offset in zip(
+                    (cache.indices[request, token] for cache in caches),
+                    offsets,
+                )
+            ])
+            indices[request, token, : len(valid)] = valid
+        named = indices[request][indices[request] >= 0]
+        is_named = np.zeros(len(keys), bool)
+        is_named[named] = True
+        keys[~is_named] = np.nan
+        sequences.append(keys)
+    kv_lens = np.array([len(keys) for keys in sequences]).repeat(param.s_q)
+    page_size = param.block_size
+    return paged_fp8_case(
+        rng,
+        q,
+        sequences,
+        np.arange(param.b).repeat(param.s_q),
+        kv_lens,
+        indices.reshape(param.b * param.s_q, top_k),
+        page_size,
+        next_power_of_two(cdiv(int(kv_lens.max()), page_size)),
+    )
