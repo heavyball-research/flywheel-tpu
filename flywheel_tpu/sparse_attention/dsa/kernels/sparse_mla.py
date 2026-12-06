@@ -41,6 +41,7 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     ROPE_BLOCK_SLOTS,
     ROPE_HALF_SLOTS,
     ROPE_ROW_SLOTS,
+    gather_slots,
 )
 
 FP8_DTYPE = jnp.dtype(jnp.float8_e4m3fn)
@@ -50,6 +51,9 @@ NUM_KEY_BLOCKS = 4
 # Note (david): a step attends its tokens in one basic block, so the MXU
 # streams one token's matmuls while the vector units take another's softmax.
 MAX_TOKENS_PER_STEP = 4
+# Note (david): the rings and the staged keys and scores grow with a step's
+# slots, its tokens times top_k; up to MAX_STEP_SLOTS of them fit VMEM.
+MAX_STEP_SLOTS = 16384
 # Note (david): an unused slot's score is pushed below any real score by far
 # more than exp2 resolves, so its probability is exactly 0.
 UNUSED_SCORE = -(2.0**72)
@@ -705,10 +709,17 @@ def token_ring(
     return pltpu.VMEM((num_blocks, NUM_SUBLANES, latent_dim), dtype)
 
 
-def tokens_per_step(num_tokens: int) -> int:
-    """Tokens a step attends: MAX_TOKENS_PER_STEP, or all of a call of fewer
-    tokens."""
-    return min(MAX_TOKENS_PER_STEP, num_tokens)
+def tokens_per_step(num_tokens: int, top_k: int) -> int:
+    """Tokens a step attends, each over gather_slots(top_k) slots:
+    MAX_TOKENS_PER_STEP, halved while the step's slots pass MAX_STEP_SLOTS,
+    or all of a call of fewer tokens."""
+    num_slots = gather_slots(top_k)
+    step_tokens = MAX_TOKENS_PER_STEP
+    # Note (david): by halves, so that chunks of whole MAX_TOKENS_PER_STEP
+    # steps hold whole steps.
+    while step_tokens > 1 and step_tokens * num_slots > MAX_STEP_SLOTS:
+        step_tokens //= 2
+    return min(step_tokens, num_tokens)
 
 
 def dsa_sparse_mla_pallas(
@@ -763,7 +774,12 @@ def dsa_sparse_mla_pallas(
     num_tokens, num_heads, latent_dim = q_nope.shape
     rope_dim = q_pe_t.shape[1]
     top_k = nope_rows.shape[0] // num_chunk_tokens
-    step_tokens = tokens_per_step(num_tokens)
+    if top_k > MAX_STEP_SLOTS:
+        raise NotImplementedError(
+            f"The sparse MLA attends at most {MAX_STEP_SLOTS} slots a token;"
+            f" got {top_k}."
+        )
+    step_tokens = tokens_per_step(num_tokens, top_k)
     step_rows = step_tokens * top_k
     token_block = (step_tokens, num_heads, latent_dim)
     out_shapes = [jax.ShapeDtypeStruct(q_nope.shape, q_nope.dtype)]

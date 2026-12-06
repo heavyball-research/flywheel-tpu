@@ -35,6 +35,9 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     gather_compiler_params,
     sparse_core_mesh,
 )
+from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
+    MAX_STEP_SLOTS,
+)
 from flywheel_tpu.sparse_attention.dsa.sparse_mla import (
     chunk_attention,
     chunk_outputs,
@@ -46,7 +49,10 @@ from flywheel_tpu.sparse_attention.dsa.sparse_mla import (
 from flywheel_tpu.topk.kernels.sparse_core_topk import sparse_core_vmem_words
 from tests.softmax_attention.mla.reference import SM_SCALE, check_is_allclose
 from tests.sparse_attention.dsa_reference import (
+    LENGTH_CELLS,
+    PADDED_TOKENS,
     TOP_KS,
+    DsaParam,
     dsa_split_cache,
     grid_params,
     make_dsa_case,
@@ -65,6 +71,17 @@ LSE_TOL = dict(abs_tol=1e-6, rel_tol=8.01 / 65536)
 # Note (david): a few selected slots hold -1 or positions past their token,
 # and the slots past each token's positions name positions it sees.
 PARAMS = grid_params(has_dropped_slots=True, has_stale_slots=True)
+# Note (david): the largest top_k whose steps hold two tokens, with every
+# step's slots full: each token sees more than top_k positions, and the
+# batch's last step is partial.
+TWO_TOKEN_STEP_TOP_K = MAX_STEP_SLOTS // 2
+TWO_TOKEN_STEP_PARAM = DsaParam(
+    q_lens=(5, 3),
+    prefix_lens=(TWO_TOKEN_STEP_TOP_K, 2 * TWO_TOKEN_STEP_TOP_K),
+    top_k=TWO_TOKEN_STEP_TOP_K,
+    padded_tokens=PADDED_TOKENS,
+    seed=len(LENGTH_CELLS),
+)
 # The write reads no selection.
 WRITE_PARAMS = grid_params(TOP_KS[:1])
 # Note (david): every byte NaN in float8_e4m3fn (S.1111.111), of either sign.
@@ -80,7 +97,7 @@ def request_operands(case):
     )
 
 
-@pytest.mark.parametrize("param", PARAMS, ids=param_id)
+@pytest.mark.parametrize("param", [*PARAMS, TWO_TOKEN_STEP_PARAM], ids=param_id)
 def test_dsa_sparse_mla(param):
     """The sparse MLA output and lse match the reference with each token's
     selection as mask."""
@@ -256,7 +273,9 @@ def poisoned_sparse_mla(
         return_lse=True,
     )
     padded_tokens = chunk.q_nope.shape[0]
-    chunk_tokens = min(default_chunk_tokens(padded_tokens), padded_tokens)
+    chunk_tokens = min(
+        default_chunk_tokens(padded_tokens, top_k), padded_tokens
+    )
     outputs = None
     for first in chunk_starts(padded_tokens, chunk_tokens):
         row = jnp.maximum(chunk_row(first, first), poison_sparse_core_vmem())
