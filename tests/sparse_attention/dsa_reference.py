@@ -765,7 +765,7 @@ def draw_cache(
             seqlens.repeat(param.s_q),
             topk,
             np.array([UNUSED_SLOT], np.int32),
-        ).reshape(param.b, param.s_q, topk)
+        ).reshape((param.b, param.s_q, topk))
     if has_topk_length:
         mask_past_lengths(indices, rng.integers(0, topk + 1, param.b)[:, None])
     return CacheDraw(seqlens, keys, indices)
