@@ -25,6 +25,10 @@ test_fused_recurrent_use_beta_sigmoid_in_kernel checks raw beta logits
 against the activated beta. The grids hold only rows whose conv width
 (2 * H + HV) * D is a multiple of 128, since the kernels' conv works on
 whole 128-lane slabs of qkv.
+
+The packed tests make one call of decodes, prefills or verify windows over
+standard normal inputs and check o and the whole conv and state pools
+against a per-sequence f64 reference.
 """
 
 # The shape letters (B, T, H, HV, D) and A_log name tensors as the gated
@@ -41,6 +45,7 @@ import pytest
 from tests.linear_attention.harness import (
     DECODE,
     KDA,
+    KERNEL_SIZE,
     TPU_ONLY,
     Fused,
     bf16_values,
@@ -61,6 +66,27 @@ from tests.linear_attention.reference import (
 )
 
 pytestmark = TPU_ONLY
+
+SAFE_GATE_LOWER_BOUND = -5.0
+# Note (david): beta = 2 * sigmoid(x) spans (0, 2), the range in which
+# I - beta k k^T can take negative eigenvalues.
+NEG_EIGVAL_BETA_SCALE = 2.0
+VERIFY_WINDOW = 8
+# Note (david): tokens a resumed sequence of the packed tests has seen before
+# the call.
+CONTEXT_LEN = 64
+# Note (david): the resumed states of test_mixed_batch_neg_eigval are
+# N(0, 0.01).
+RESUMED_STATE_SCALE = 0.1
+# Note (david): elementwise bounds of the packed tests, for o and conv rows,
+# and for recurrent states, which accumulate the delta rule without the
+# output's L2 norm and scale.
+ACTIVATION_TOLERANCE = dict(rtol=2e-2, atol=5e-3)
+STATE_TOLERANCE = dict(rtol=2e-2, atol=1e-2)
+GATES = [
+    pytest.param(None, id="softplus"),
+    pytest.param(SAFE_GATE_LOWER_BOUND, id="bounded"),
+]
 
 
 def reference(
@@ -351,6 +377,359 @@ def test_fused_recurrent_vllm_decode(
         fused.final_conv_pool[mask],
         0.0,
     )
+
+
+# OLMo 3.5 at TP2: ReplaySSM decode of four 256-wide-key, 512-wide-value
+# heads with beta in (0, 2). test_mixed_batch_neg_eigval runs the fused
+# kernel at these widths.
+@pytest.mark.parametrize(
+    "record_dtype",
+    [jnp.float32, jnp.bfloat16],
+    ids=["replay_f32", "replay_bf16"],
+)
+@pytest.mark.parametrize(
+    ("B", "T", "H", "K", "V", "safe_gate"),
+    param_grid("B{}-T{}-H{}-K{}-V{}-safe_gate{}", [(2, 24, 4, 256, 512, True)]),
+)
+def test_fused_recurrent_neg_eigval(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    safe_gate: bool,
+    record_dtype: jnp.dtype,
+) -> None:
+    """The in-kernel sigmoid has no scale, so beta enters activated."""
+    rng = np.random.default_rng(42)
+    q = rand(rng, (B, T, H, K))
+    k = rand(rng, (B, T, H, K))
+    v = rand(rng, (B, T, H, V))
+    g = randn(rng, (B, T, H, K))
+    A_log = jnp.log(uniform(rng, (H,), 1, 16))
+    dt_bias = randn(rng, (H * K,))
+    beta = NEG_EIGVAL_BETA_SCALE * jax.nn.sigmoid(randn(rng, (B, T, H)))
+    h0 = randn(rng, (B, H, K, V))
+    fused = Fused(KDA, rng, q, k, v, initial_state=h0)
+    lower_bound = SAFE_GATE_LOWER_BOUND if safe_gate else None
+    raw_g, g_ref, gate_kwargs = gate_inputs(
+        g, True, lower_bound, A_log, dt_bias
+    )
+
+    ref, ref_ht = reference(fused, g_ref, beta, h0)
+    tri, tri_ht = fused.recurrent(
+        raw_g, beta, record_dtype, beta_is_activated=True, **gate_kwargs
+    )
+    assert_close("o", ref, tri, 0.005)
+    assert_close("ht", ref_ht, tri_ht, 0.005)
+
+
+def packed_inputs(
+    draws: dict,
+    query_lens: tuple[int, ...],
+    distribution: tuple[int, int, int],
+    state_indices: np.ndarray,
+    has_context: bool,
+    lower_bound: float | None,
+    beta_scale: float | None = None,
+    read_offsets: tuple[int, ...] | None = None,
+) -> dict:
+    """fused_conv1d_kda arguments of one packed call from draws: qkv, b, the
+    raw gate a, conv_state, recurrent_state, conv_weight, conv_bias, a_log
+    and dt_bias [H, K].
+
+    qkv and a enter as bf16, the conv operands as their bf16 values: the
+    precision the kernel reads them in. With beta_scale b holds the
+    activated beta beta_scale * sigmoid(b). With has_context every sequence
+    continues CONTEXT_LEN earlier tokens.
+    """
+    H, K = draws["dt_bias"].shape
+    b = draws["b"]
+    if beta_scale is not None:
+        b = beta_scale * jax.nn.sigmoid(b.astype(jnp.float32))
+    conv_bias = draws["conv_bias"]
+    return dict(
+        qkv=draws["qkv"].astype(jnp.bfloat16),
+        b=b,
+        g=draws["a"].astype(jnp.bfloat16),
+        conv_state=np.asarray(bf16_values(draws["conv_state"])),
+        recurrent_state=np.asarray(draws["recurrent_state"], np.float32),
+        conv_weight=bf16_values(draws["conv_weight"]),
+        conv_bias=None if conv_bias is None else bf16_values(conv_bias),
+        a_log=draws["a_log"],
+        dt_bias=draws["dt_bias"].reshape(-1),
+        query_start_loc=np.cumsum((0,) + query_lens, dtype=np.int32),
+        state_indices=state_indices,
+        distribution=np.asarray(distribution, np.int32),
+        seq_lens=np.asarray(query_lens, np.int32) + CONTEXT_LEN * has_context,
+        read_state_indices=state_indices,
+        read_offsets=(
+            None if read_offsets is None else np.asarray(read_offsets, np.int32)
+        ),
+        n_kq=H,
+        n_v=H,
+        d_k=K,
+        d_v=draws["recurrent_state"].shape[-1],
+        kernel_size=KERNEL_SIZE,
+        lower_bound=lower_bound,
+        beta_is_activated=beta_scale is not None,
+    )
+
+
+def conv_reference(
+    window: np.ndarray, inputs: dict
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """q and k L2-normalized, and v, of silu(conv1d) in f32 over a window of
+    conv history rows and qkv rows; [T, H, D] each, in f64."""
+    H, K, V = inputs["n_v"], inputs["d_k"], inputs["d_v"]
+    num_rows = window.shape[0] - (KERNEL_SIZE - 1)
+    weight = np.asarray(inputs["conv_weight"])[:, 0]
+    conv = sum(
+        window[tap : tap + num_rows] * weight[:, tap]
+        for tap in range(KERNEL_SIZE)
+    )
+    if inputs["conv_bias"] is not None:
+        conv = conv + np.asarray(inputs["conv_bias"])
+    acts = jax.nn.silu(jnp.asarray(conv, jnp.float32))
+    q = normalize(acts[:, : H * K].reshape(num_rows, H, K))
+    k = normalize(acts[:, H * K : 2 * H * K].reshape(num_rows, H, K))
+    v = acts[:, 2 * H * K :].reshape(num_rows, H, V)
+    return tuple(np.asarray(x, np.float64) for x in (q, k, v))
+
+
+def recurrence_steps(
+    q: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    g: np.ndarray,
+    beta: np.ndarray,
+    state: np.ndarray,
+):
+    """KDA token by token in f64 from state [H, K, V]: yields o_t [H, V] and
+    the state after token t."""
+    scale = q.shape[-1] ** -0.5
+    for q_t, k_t, v_t, g_t, beta_t in zip(q, k, v, g, beta):
+        state = state * np.exp(g_t)[:, :, None]
+        delta = beta_t[:, None] * (v_t - np.einsum("hk,hkv->hv", k_t, state))
+        state = state + k_t[:, :, None] * delta[:, None, :]
+        yield scale * np.einsum("hk,hkv->hv", q_t, state), state
+
+
+def packed_reference(
+    inputs: dict,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The conv pool, the state pool and o [num_tokens, H * V] of one packed
+    call, sequence by sequence.
+
+    Sequence s reads read_state_indices[s] + read_offsets[s] and, with read
+    offsets, leaves its conv rows and state after token t in
+    state_indices[s] + t; without, after its last token in state_indices[s].
+    A sequence with no earlier tokens starts from zero.
+    """
+    H, K, V = inputs["n_v"], inputs["d_k"], inputs["d_v"]
+    num_tokens = inputs["qkv"].shape[0]
+    qkv = np.asarray(inputs["qkv"].astype(jnp.float32))
+    b = np.asarray(inputs["b"].astype(jnp.float32), np.float64)
+    beta = b if inputs["beta_is_activated"] else 1.0 / (1.0 + np.exp(-b))
+    _, g, _ = gate_inputs(
+        inputs["g"].reshape(num_tokens, H, K),
+        True,
+        inputs["lower_bound"],
+        inputs["a_log"],
+        inputs["dt_bias"],
+    )
+    g = np.asarray(g, np.float64)
+    read_offsets = inputs["read_offsets"]
+    conv_pool = np.array(inputs["conv_state"])
+    state_pool = np.array(inputs["recurrent_state"], np.float64)
+    out = np.zeros((num_tokens, H * V))
+    bounds = inputs["query_start_loc"]
+    for seq in range(int(inputs["distribution"][2])):
+        start, end = int(bounds[seq]), int(bounds[seq + 1])
+        slot = int(inputs["state_indices"][seq])
+        read_slot = int(inputs["read_state_indices"][seq])
+        if read_offsets is not None:
+            read_slot += int(read_offsets[seq])
+        history = inputs["conv_state"][read_slot]
+        state = inputs["recurrent_state"][read_slot].astype(np.float64)
+        if inputs["seq_lens"][seq] == end - start:
+            history, state = np.zeros_like(history), np.zeros_like(state)
+        window = np.concatenate([history, qkv[start:end]])
+        steps = recurrence_steps(
+            *conv_reference(window, inputs),
+            g[start:end],
+            beta[start:end],
+            state,
+        )
+        for t, (o_t, state) in enumerate(steps):
+            out[start + t] = o_t.reshape(-1)
+            if read_offsets is not None:
+                conv_pool[slot + t] = window[t + 1 : t + KERNEL_SIZE]
+                state_pool[slot + t] = state
+        if read_offsets is None:
+            conv_pool[slot] = window[1 - KERNEL_SIZE :]
+            state_pool[slot] = state
+    return conv_pool, state_pool, out
+
+
+def assert_packed_call(inputs: dict, **kernel_kwargs) -> None:
+    """fused_conv1d_kda on inputs matches packed_reference: o, then the whole
+    conv and state pools."""
+    conv_ref, state_ref, out_ref = packed_reference(inputs)
+    (conv_pool, state_pool), out = KDA.fused(**inputs, **kernel_kwargs)
+    out = np.asarray(out.astype(jnp.float32))
+    np.testing.assert_allclose(out, out_ref, **ACTIVATION_TOLERANCE)
+    np.testing.assert_allclose(conv_pool, conv_ref, **ACTIVATION_TOLERANCE)
+    np.testing.assert_allclose(state_pool, state_ref, **STATE_TOLERANCE)
+
+
+# OLMo 3.5's 256-wide keys and 512-wide values with beta in (0, 2), decodes
+# and prefills in one call: at TP8 one head per chip from zero pools, at TP2
+# four heads per chip resuming from their slots.
+@pytest.mark.parametrize("lower_bound", GATES)
+@pytest.mark.parametrize(
+    ("H", "query_lens", "distribution", "has_context"),
+    [
+        pytest.param(1, (1, 128, 71), (1, 3, 3), False, id="H1-decode1"),
+        pytest.param(4, (1, 1, 128), (2, 3, 3), True, id="H4-decode2-resume"),
+    ],
+)
+def test_mixed_batch_neg_eigval(
+    H: int,
+    query_lens: tuple[int, ...],
+    distribution: tuple[int, int, int],
+    has_context: bool,
+    lower_bound: float | None,
+) -> None:
+    K, V = 256, 512
+    num_tokens = sum(query_lens)
+    num_slots = len(query_lens) + 1
+    dim = 2 * H * K + H * V
+    keys = iter(jax.random.split(jax.random.key(0), 10))
+    draws = dict(
+        qkv=jax.random.normal(next(keys), (num_tokens, dim)),
+        b=jax.random.normal(next(keys), (num_tokens, H)),
+        a=jax.random.normal(next(keys), (num_tokens, H * K)),
+    )
+    if has_context:
+        draws["conv_state"] = jax.random.normal(
+            next(keys), (num_slots, KERNEL_SIZE - 1, dim)
+        )
+        draws["recurrent_state"] = RESUMED_STATE_SCALE * jax.random.normal(
+            next(keys), (num_slots, H, K, V)
+        )
+    else:
+        draws["conv_state"] = jnp.zeros((num_slots, KERNEL_SIZE - 1, dim))
+        draws["recurrent_state"] = jnp.zeros((num_slots, H, K, V))
+    draws.update(
+        conv_weight=jax.random.normal(next(keys), (dim, 1, KERNEL_SIZE)),
+        conv_bias=jax.random.normal(next(keys), (dim,)),
+        a_log=jax.random.normal(next(keys), (H,)),
+        dt_bias=jax.random.normal(next(keys), (H, K)),
+    )
+    assert_packed_call(
+        packed_inputs(
+            draws,
+            query_lens,
+            distribution,
+            np.arange(1, num_slots, dtype=np.int32),
+            has_context,
+            lower_bound,
+            beta_scale=NEG_EIGVAL_BETA_SCALE,
+        )
+    )
+
+
+# Kimi K3's verify windows of up to 8 tokens, ragged and read from non-zero
+# checkpoints: at TP32, three heads per chip and enough sequences for several
+# decode tiles; at TP8, twelve heads, the largest f32 window of states.
+@pytest.mark.parametrize(
+    ("H", "query_lens", "read_offsets"),
+    [
+        pytest.param(
+            3, (1, 6, 3, 8, 5, 2, 7, 4) * 4, (0, 2, 4, 6) * 8, id="H3-seqs32"
+        ),
+        pytest.param(
+            12, (1, 6, 3, 8, 5, 2, 7, 4), (0, 2, 4, 6) * 2, id="H12-seqs8"
+        ),
+    ],
+)
+def test_fused_recurrent_verify_window(
+    H: int, query_lens: tuple[int, ...], read_offsets: tuple[int, ...]
+) -> None:
+    """One call verifies every window from slot + read offset. Token t of a
+    sequence writes its conv rows and state to slot + t; every other slot
+    stays untouched."""
+    D = 128
+    num_seqs = len(query_lens)
+    num_tokens = sum(query_lens)
+    num_slots = 1 + num_seqs * VERIFY_WINDOW
+    dim = 3 * H * D
+    keys = iter(jax.random.split(jax.random.key(11), 8))
+    draws = dict(
+        qkv=jax.random.normal(next(keys), (num_tokens, dim), jnp.bfloat16),
+        b=jax.random.normal(next(keys), (num_tokens, H), jnp.bfloat16),
+        a=jax.random.normal(next(keys), (num_tokens, H * D), jnp.bfloat16),
+        conv_state=jax.random.normal(
+            next(keys), (num_slots, KERNEL_SIZE - 1, dim)
+        ),
+        recurrent_state=jax.random.normal(next(keys), (num_slots, H, D, D)),
+        conv_weight=jax.random.normal(
+            next(keys), (dim, 1, KERNEL_SIZE), jnp.bfloat16
+        ),
+        conv_bias=None,
+        a_log=jax.random.normal(next(keys), (H,)),
+        dt_bias=jax.random.normal(next(keys), (H, D)),
+    )
+    inputs = packed_inputs(
+        draws,
+        query_lens,
+        (num_seqs, num_seqs, num_seqs),
+        (1 + VERIFY_WINDOW * np.arange(num_seqs)).astype(np.int32),
+        True,
+        SAFE_GATE_LOWER_BOUND,
+        read_offsets=read_offsets,
+    )
+    assert_packed_call(inputs, num_spec_tokens=VERIFY_WINDOW - 1)
+
+
+# A prefill of two 128-row chunks, each mixed tile one chunk: Kimi K3 at TP32
+# (three heads per chip) and Kimi-Linear at TP8 (four). A chunk of 128
+# doubles the range of the in-chunk decay sums.
+@pytest.mark.parametrize("lower_bound", GATES)
+@pytest.mark.parametrize("H", [3, 4])
+def test_chunk_size128_small_heads(H: int, lower_bound: float | None) -> None:
+    D = chunk_size = 128
+    num_tokens = 2 * chunk_size
+    num_slots = 2
+    dim = 3 * H * D
+    # Note (david): one seed per row.
+    seed = 10 * H + (lower_bound is not None)
+    keys = iter(jax.random.split(jax.random.key(seed), 8))
+    draws = dict(
+        conv_state=jax.random.normal(
+            next(keys), (num_slots, KERNEL_SIZE - 1, dim)
+        ),
+        recurrent_state=jax.random.normal(next(keys), (num_slots, H, D, D)),
+        qkv=jax.random.normal(next(keys), (num_tokens, dim), jnp.bfloat16),
+        b=jax.random.normal(next(keys), (num_tokens, H), jnp.bfloat16),
+        a=jax.random.normal(next(keys), (num_tokens, H * D), jnp.bfloat16),
+        conv_weight=jax.random.normal(
+            next(keys), (dim, 1, KERNEL_SIZE), jnp.bfloat16
+        ),
+        conv_bias=None,
+        a_log=jax.random.normal(next(keys), (H,)),
+        dt_bias=jax.random.normal(next(keys), (H, D)),
+    )
+    inputs = packed_inputs(
+        draws,
+        (num_tokens,),
+        (0, 1, 1),
+        np.array([1], np.int32),
+        True,
+        lower_bound,
+    )
+    assert_packed_call(inputs, compute_chunk_size=chunk_size)
 
 
 @pytest.mark.parametrize(
@@ -703,3 +1082,48 @@ def test_chunk_varlen_prefill(
     ref, ref_ht = reference(fused, g_ref, beta, h0)
     assert_close("o", ref, tri, ratio)
     assert_close("ht", ref_ht, tri_ht, ratio)
+
+
+# Note (david): the wrapper caps the decode tile by the token count and the
+# mixed tile by the padded batch, so 128 tokens let both reach their defaults.
+COMPILE_NUM_TOKENS = 128
+
+
+def test_verify_window_tile_compiles() -> None:
+    """Kimi-Linear at DP8 holds 32 heads per chip with 4-token verify
+    windows: the decode tile the wrapper sizes from its VMEM estimate
+    compiles."""
+    H, D, window = 32, 128, 4
+    num_seqs = COMPILE_NUM_TOKENS // window
+    num_slots = 1 + num_seqs * window
+    dim = 3 * H * D
+
+    def abstract(
+        shape: tuple[int, ...], dtype: jnp.dtype
+    ) -> jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    per_seq = abstract((num_seqs,), jnp.int32)
+    KDA.fused.lower(
+        qkv=abstract((COMPILE_NUM_TOKENS, dim), jnp.bfloat16),
+        b=abstract((COMPILE_NUM_TOKENS, H), jnp.float32),
+        g=abstract((COMPILE_NUM_TOKENS, H * D), jnp.bfloat16),
+        conv_state=abstract((num_slots, KERNEL_SIZE - 1, dim), jnp.float32),
+        recurrent_state=abstract((num_slots, H, D, D), jnp.float32),
+        conv_weight=abstract((dim, 1, KERNEL_SIZE), jnp.float32),
+        conv_bias=None,
+        a_log=abstract((H,), jnp.float32),
+        dt_bias=abstract((H * D,), jnp.float32),
+        query_start_loc=abstract((num_seqs + 1,), jnp.int32),
+        state_indices=per_seq,
+        distribution=abstract((3,), jnp.int32),
+        seq_lens=per_seq,
+        read_state_indices=per_seq,
+        read_offsets=per_seq,
+        n_kq=H,
+        n_v=H,
+        d_k=D,
+        d_v=D,
+        kernel_size=KERNEL_SIZE,
+        num_spec_tokens=window - 1,
+    ).compile()
