@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Experimental kv-major dense forward for head_dim <= 128.
+"""kv-major dense forward for head_dim <= 128; flash_attn_func runs it
+where dispatch.uses_kvmajor says so.
 
 The q-major kernels compute S = Q K^T and O += P V. At head_dim 128 the PV
 product has only 128 output columns, so it fills half of a 256-wide MXU. This
@@ -46,6 +47,9 @@ LOG2E = math.log2(math.e)
 # Note (deepolar): finite stand-in for -inf; exp2 of it minus any real anchor
 # is exactly 0, and it never wins a max against a real score.
 MASK = -1e30
+# A row of at most this many tokens in one kv block takes a 128-key anchor
+# and finishes in its block's step (see _kernel).
+SHORT_ROW = 4096
 NT_DIMS = (((1,), (1,)), ((), ()))  # a @ b^T
 TN_DIMS = (((0,), (0,)), ((), ()))  # a^T @ b
 
@@ -76,6 +80,7 @@ def _kernel(
     causal,
     guard,
     tau,
+    short,
 ):
     if compact:
         # Note (deepolar): a causal grid walks only the live (query tile, kv
@@ -93,15 +98,6 @@ def _kernel(
     if causal:
         last_block = jnp.minimum(last_block, (q_start + bq - 1) // bkv)
     detect = 2.0**tau  # a row sum above this may hold a score past the guard
-
-    def scores(c, sub):
-        """(fin, bq) scores of rows [c*fkv + sub*fin, +fin) of the block."""
-        off = c * fkv + sub * fin
-        k = k_ref[pl.ds(off, fin), :]
-        s = lax.dot_general(
-            k, qs_ref[...], NT_DIMS, preferred_element_type=jnp.float32
-        )
-        return s, off
 
     def scores_wide(c):
         """(fkv, bq) scores of compute chunk c in one matmul."""
@@ -132,10 +128,22 @@ def _kernel(
             qs_ref.dtype
         )
         # Note (deepolar): the anchor is each query's max over the first fin
-        # keys. Under causal masking key 0 is visible to every query, so the
-        # anchor is always a real score and its own term keeps row sum >= 1.
-        s, off = scores(0, 0)
-        s = mask(s, off, True)
+        # keys, or the first 128 on a short row. Under causal masking key 0 is
+        # visible to every query, so the anchor is always a real score and its
+        # own term keeps row sum >= 1. This K Q^T is extra work, and on a
+        # short row it is a large share: 32 heads, 1K causal on v6e, 56.1 us
+        # with a 512-key anchor, 47.4 with 128 keys and the early finish
+        # below, 51.4 with the early finish alone. Taking the anchor from the
+        # first chunk's own scores instead made the softmax wait on that max
+        # and saved nothing (55.3 us), and cost 20% at 1K non-causal.
+        rows = min(128, fin) if short else fin
+        s = lax.dot_general(
+            k_ref[pl.ds(0, rows), :],
+            qs_ref[...],
+            NT_DIMS,
+            preferred_element_type=jnp.float32,
+        )
+        s = mask(s, 0, True)
         anchor_ref[...] = jnp.broadcast_to(
             s.max(axis=0, keepdims=True), anchor_ref.shape
         )
@@ -267,15 +275,29 @@ def _kernel(
 
         lax.fori_loop(0, rows_steps * (bq // lanes), step, 0)
 
+    def finish():
+        out = acc_ref[write] / sum_ref[write, 0:1, :]
+        o_ref[...] = out.T.astype(o_ref.dtype)
+
     def run_block(masked, diagonal=False):
         row_sum = diag_pass() if diagonal else fixed_pass(masked)
         if guard:
             risk = jnp.logical_not(row_sum <= detect)
             flag_ref[0] = jnp.max(risk.astype(jnp.int32))
+        if short:
+            # Note (deepolar): a short row is one block, so it finishes in the
+            # same step: before the guard's branch, where the finish overlaps
+            # the check's reduction to a scalar, and again after a replay.
+            # 32 heads on v6e: 1K causal 56.1 -> 51.4 us, 2K 122.1 -> 113.0;
+            # at 8K it cost 5% (1052.6 -> 1103.5 us).
+            finish()
+        if guard:
 
             @pl.when(flag_ref[0] > 0)
             def _replay():
                 replay_pass(True if diagonal else masked)
+                if short:
+                    finish()
 
     split_diagonal = causal and bq == bkv and bkv % fin == 0
     if split_diagonal:
@@ -300,11 +322,8 @@ def _kernel(
         pl.when(jnp.logical_not(needs_mask))(lambda: run_block(False))
         pl.when(needs_mask)(lambda: run_block(True))
 
-    @pl.when(j == last_block)
-    def _finish():
-        final = last_block % 2
-        out = acc_ref[final] / sum_ref[final, 0:1, :]
-        o_ref[...] = out.T.astype(o_ref.dtype)
+    if not short:
+        pl.when(j == last_block)(finish)
 
 
 @functools.partial(
@@ -442,6 +461,7 @@ def kvmajor_attention(
         causal=causal,
         guard=guard,
         tau=overflow_guard_threshold(skv),
+        short=last == 0 and bq <= SHORT_ROW,
     )
 
     def q_block(b, i):
