@@ -141,63 +141,19 @@ def inner_kernel(
     replay_gate_in_ref: jax.Array | None,
     replay_gate_out_ref: jax.Array | None,
     recurrent_lo_in_ref: jax.Array | None,
-    wait_flush_in: Callable[[int], None] | None,
+    wait_flush_in: Callable[[], None] | None,
     start_seq_state_out: Callable[[int | jax.Array], None] | None,
     *,
     cfg: config.KDAConfig,
 ) -> None:
     """Compute one tile from its VMEM ring slots and stage its outputs.
 
-    A replay tile reads its checkpoints' hi planes from recurrent_in_ref and
-    owns its flushes' DMAs: wait_flush_in(idx) waits for record idx's lo plane
-    read into recurrent_lo_in_ref and start_flush_out(idx) starts its
-    checkpoint write.
+    In BATCHED mode, sequences run in a runtime fori_loop and start their
+    recurrent state writes mid-tile via start_seq_state_out(idx). A replay tile
+    additionally reads its checkpoints' hi planes from recurrent_in_ref and
+    waits once for its flushes' lo plane reads via wait_flush_in().
     """
     profile_scope = compute_kda.profile_scope
-
-    def _load_tile_states_and_weights():
-        with profile_scope("load_states"):
-            real_sizes, prev_conv, prev_recurrent = (
-                vmem_ldst.load_and_select_states(
-                    metadata_ref=metadata_ref,
-                    p_id=p_id,
-                    conv_state_slot_ref=conv_in_ref,
-                    recurrent_slot_ref=recurrent_in_ref,
-                    recurrent_lo_slot_ref=recurrent_lo_in_ref,
-                    carry_conv_scratch_ref=carry_conv_scratch_ref,
-                    carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
-                    cfg=cfg,
-                    load_recurrent=(
-                        cfg.mode != config.KDAMode.PER_SEQ
-                        or cfg.num_compute_chunks == 1
-                    ),
-                )
-            )
-        conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
-        if weights_ref.conv.bias is None:
-            conv_bias = None
-        else:
-            conv_bias = 0.5 * weights_ref.conv.bias[...].astype(jnp.float32)
-        a_log = jnp.stack(
-            [
-                jnp.full(
-                    (1, cfg.kq_head_dim), weights_ref.kda.a_log[h], jnp.float32
-                )
-                for h in range(cfg.num_v_heads)
-            ],
-            axis=0,
-        )
-        dt_bias = weights_ref.kda.dt_bias[...]
-        return (
-            real_sizes,
-            prev_conv,
-            prev_recurrent,
-            conv_weight,
-            conv_bias,
-            a_log,
-            dt_bias,
-        )
-
     r_base = metadata_ref.get_record(p_id, 0).r_base
     delta = r_base & (config.SUBLANE_ALIGN - 1)
 
@@ -219,157 +175,381 @@ def inner_kernel(
                 carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
 
     if cfg.is_replay:
-        (
-            _,
-            prev_conv,
-            _,
-            conv_weight,
-            conv_bias,
-            a_log,
-            dt_bias,
-        ) = _load_tile_states_and_weights()
-        with profile_scope("load_qkv"):
-            qkv_in = vmem_ldst.load_qkv_realigned(
-                metadata_ref=metadata_ref,
-                p_id=p_id,
-                qkv_slot_ref=qkv_slot_ref,
-                cfg=cfg,
-            )
-            g_in = vmem_ldst.load_qkv_realigned(
-                metadata_ref=metadata_ref,
-                p_id=p_id,
-                qkv_slot_ref=g_slot_ref,
-                cfg=cfg,
-            )
-        with profile_scope("conv1d"):
-            qkv_out, conv_ckpt = compute_conv1d.causal_conv1d(
-                chunk_tokens=qkv_in,
-                prev_conv=prev_conv,
-                conv_weight=conv_weight,
-                conv_bias=conv_bias,
-                cfg=cfg,
-            )
-        with profile_scope("silu"):
-            qkv_out = compute_kda.silu_from_half(qkv_out)
-        q, k, v, b, g = vmem_ldst.load_activation_as_chunked(
-            qkv_vreg=qkv_out, g_vreg=g_in, b_vmem_ref=b_slot_ref, cfg=cfg
-        )
-        record_row_idx = lax.broadcasted_iota(
-            jnp.int32, (cfg.replay_window, cfg.record_dim), 0
-        )
-        gate_row_idx = lax.broadcasted_iota(
-            jnp.int32, (cfg.replay_window, cfg.gate_dim), 0
-        )
+        window_base, _, _, _ = memory_ref.out_window(p_id, metadata_ref, cfg)
+        qkv_block_rows = qkv_slot_ref.shape[1]
+        g_block_rows = g_slot_ref.shape[1]
+        chunk = cfg.compute_chunk_size
+        out_dtype = out_slot_ref.dtype
+        perm_mat = compute_kda.interleave_perm_matrix(cfg.kq_head_dim)
 
-        def _num_records(record):
-            return jnp.where(
-                record.is_first_tile,
-                metadata_ref.s_idx_to_replay_len[record.s_idx],
-                0,
-            )
-
-        def _flush_pass():
-            for idx in range(cfg.seq_tile_size):
-                record = metadata_ref.get_record(p_id, idx)
-
-                @pl.when(metadata_ref.s_idx_to_flush[record.s_idx] != 0)
-                def _flush(idx=idx, record=record):
-                    checkpoint = compute_kda.replay_flush(
-                        records=replay_in_ref[idx].astype(jnp.float32),
-                        gates=replay_gate_in_ref[idx],
-                        num_records=_num_records(record),
-                        checkpoint_hi_ref=recurrent_in_ref.at[idx, 0],
-                        checkpoint_lo_ref=recurrent_lo_in_ref.at[idx, 0],
-                        wait_checkpoint_lo=functools.partial(
-                            wait_flush_in, idx
-                        ),
-                        cfg=cfg,
-                    )
-                    hi_plane, lo_plane = compute_kda.split_checkpoint_planes(
-                        checkpoint
-                    )
-                    recurrent_out_ref[idx, 0, 0] = hi_plane
-                    recurrent_out_ref[idx, 0, 1] = lo_plane
-                    start_seq_state_out(idx)
-
-        def _merge_rows(row_idx, new_rows, rows_in, base, num_new_rows):
-            """rows_in with new_rows' first num_new_rows rows written from row
-            base on."""
-            if cfg.replay_window == cfg.window_size:
-                padded_rows = new_rows
-            else:
-                padded_rows = jnp.concatenate(
-                    [
-                        new_rows,
-                        jnp.zeros(
-                            (
-                                cfg.replay_window - cfg.window_size,
-                                new_rows.shape[-1],
-                            ),
-                            new_rows.dtype,
-                        ),
-                    ],
-                    axis=0,
+        def _extract_rows(block_ref, block_rows, offset, r_size):
+            if chunk == 1:
+                if (
+                    block_ref.dtype == jnp.bfloat16
+                    and block_rows % BF16_TILE_ROWS != 0
+                ):
+                    block = block_ref[0].astype(jnp.float32)
+                else:
+                    block = block_ref[0]
+                shift = (block_rows - offset) % block_rows
+                return jnp.where(
+                    r_size > 0,
+                    pltpu.roll(block, shift, 0)[:1].astype(jnp.float32),
+                    0.0,
                 )
-            shifted = pltpu.roll(padded_rows, base, 0)
-            is_new_row = (row_idx >= base) & (row_idx < base + num_new_rows)
-            return jnp.where(is_new_row, shifted, rows_in)
+            # Zero out unused/padding rows before dot so 0 * NaN in padding
+            # can never contaminate valid extracted tokens.
+            row_idx = lax.broadcasted_iota(jnp.int32, (block_rows, 1), 0)
+            valid_row = (row_idx >= offset) & (row_idx < offset + r_size)
+            block_clean = jnp.where(
+                valid_row, block_ref[0], jnp.array(0, dtype=block_ref.dtype)
+            )
+            t_idx = lax.broadcasted_iota(jnp.int32, (chunk, block_rows), 0)
+            r_idx = lax.broadcasted_iota(jnp.int32, (chunk, block_rows), 1)
+            sel = jnp.where(
+                (t_idx < r_size) & (r_idx == offset + t_idx), 1.0, 0.0
+            )
+            if block_ref.dtype == jnp.float32:
+                return jax.lax.dot(
+                    sel,
+                    block_clean,
+                    precision=jax.lax.Precision.HIGHEST,
+                    preferred_element_type=jnp.float32,
+                )
+            return jax.lax.dot(
+                sel.astype(jnp.bfloat16),
+                block_clean,
+                preferred_element_type=jnp.float32,
+            )
 
-        # Note (david): folding mid tile overlaps the flush's lo plane read
-        # with the steps before it and its writes with the steps after. With
-        # an f32 flush read in place of the lo plane (v6e, B=256, decode, tile
-        # 4) this measured 494.4 us with the flush DMAs at the tile
-        # boundaries and 416.0 us folding after 2 steps.
-        flush_pass_pos = cfg.seq_tile_size // 2
-        seq_outs = []
-        for idx in range(cfg.seq_tile_size):
-            if idx == flush_pass_pos:
-                _flush_pass()
+        # Loop over sequences in a runtime fori_loop with zero large vreg
+        # live-ins and mid-tile flush overlap: sequences [0, half) overlap with
+        # the lo-plane read DMA, then _flush_seq_step flushes all flushing
+        # sequences and starts their checkpoint write DMAs, then sequences
+        # [half, seq_tile_size) overlap with those checkpoint writes.
+        def _replay_seq_step(idx, seq_row_start):
             record = metadata_ref.get_record(p_id, idx)
             s_idx = record.s_idx
-            records_in = replay_in_ref[idx].astype(jnp.float32)
-            gates_in = replay_gate_in_ref[idx]
-            out, new_records, new_gates = compute_kda.replay_kda(
-                q_chunked=q[idx],
-                k_chunked=k[idx],
-                v_chunked=v[idx],
-                b_rows=b[idx],
-                g_chunked=g[idx],
-                num_tokens=record.r_size,
-                num_records=_num_records(record),
-                records=records_in,
-                gates=gates_in,
-                checkpoint_hi_ref=recurrent_in_ref.at[idx, 0],
-                a_log=a_log,
-                dt_bias=dt_bias,
-                cfg=cfg,
+            r_size = record.r_size
+            has_init = metadata_ref.s_idx_has_initial_state[s_idx]
+            num_records = jnp.where(
+                record.is_first_tile,
+                metadata_ref.s_idx_to_replay_len[s_idx],
+                0,
             )
-            seq_outs.append(out)
+
+            # Note (david): zero hi and lo planes are the f32 zero checkpoint.
+            @pl.when(jnp.logical_not(has_init))
+            def _zero_checkpoint():
+                hi_ref = recurrent_in_ref.at[idx, 0]
+                lo_ref = recurrent_lo_in_ref.at[idx, 0]
+                hi_ref[...] = jnp.zeros(hi_ref.shape, hi_ref.dtype)
+                lo_ref[...] = jnp.zeros(lo_ref.shape, lo_ref.dtype)
+
+            offset = jnp.where(r_size > 0, record.r_base - window_base, 0)
+            with profile_scope("load_qkv"):
+                qkv_seq = _extract_rows(
+                    qkv_slot_ref, qkv_block_rows, offset, r_size
+                )[None]
+                g_seq = _extract_rows(g_slot_ref, g_block_rows, offset, r_size)
+            with profile_scope("conv1d"):
+                hbm_conv = conv_in_ref[idx, 0].astype(jnp.float32)
+                prev_conv_seq = jnp.where(has_init, hbm_conv, 0.0)[None]
+                cw = weights_ref.conv.weight[...].astype(jnp.float32)
+                cb = (
+                    None
+                    if weights_ref.conv.bias is None
+                    else 0.5 * weights_ref.conv.bias[...].astype(jnp.float32)
+                )
+                qkv_out, conv_ckpt = compute_conv1d.causal_conv1d(
+                    chunk_tokens=qkv_seq,
+                    prev_conv=prev_conv_seq,
+                    conv_weight=cw,
+                    conv_bias=cb,
+                    cfg=cfg,
+                )
+            with profile_scope("state_store"):
+                conv_out_ref[idx] = conv_ckpt[0].astype(conv_out_ref.dtype)
+            with profile_scope("silu"):
+                qkv_out = compute_kda.silu_from_half(qkv_out)
+
+            q_s, k_s, v_s = vmem_ldst.split_qkv_heads(qkv_out, cfg)
+            d_k = cfg.kq_head_dim
+            g_s = jnp.stack(
+                [
+                    g_seq[:, h * d_k : (h + 1) * d_k]
+                    for h in range(cfg.num_v_heads)
+                ],
+                axis=0,
+            )
+            b_s = jnp.concatenate(
+                [b_slot_ref[idx, t] for t in range(chunk)], axis=0
+            )[None]
+            a_log_2d = jnp.stack(
+                [
+                    jnp.full((d_k,), weights_ref.kda.a_log[h], jnp.float32)
+                    for h in range(cfg.num_v_heads)
+                ],
+                axis=0,
+            )
+            exp_a_log_2d = jnp.exp(a_log_2d)
+            a_log_s = a_log_2d[:, None, :]
+            dt_bias_s = weights_ref.kda.dt_bias[...]
+            exp_a_log_s = exp_a_log_2d[:, None, :]
+
+            records_seq_ref = replay_in_ref.at[idx]
+            gates_seq_ref = replay_gate_in_ref.at[idx]
+            out_seq, new_records, new_gates = compute_kda.replay_kda(
+                q_chunked=q_s[0],
+                k_chunked=k_s[0],
+                v_chunked=v_s[0],
+                b_rows=b_s,
+                g_chunked=g_s,
+                num_tokens=r_size,
+                num_records=num_records,
+                records_ref=records_seq_ref,
+                gates_ref=gates_seq_ref,
+                checkpoint_hi_ref=recurrent_in_ref.at[idx, 0],
+                a_log=a_log_s,
+                dt_bias=dt_bias_s,
+                cfg=cfg,
+                exp_a_log=exp_a_log_s,
+                perm_mat=perm_mat,
+            )
+
             with profile_scope("replay_merge"):
                 base = metadata_ref.replay_base(s_idx)
-                # Note (david): the aligned window replay_out_copy writes also
-                # covers committed rows, so the image keeps the rows it read.
-                # The roll and the merge run on unpacked f32 rows; only the
-                # merged image is cast to the storage dtype.
-                replay_out_ref[idx] = _merge_rows(
-                    record_row_idx, new_records, records_in, base, record.r_size
-                ).astype(replay_out_ref.dtype)
-                replay_gate_out_ref[idx] = _merge_rows(
-                    gate_row_idx, new_gates, gates_in, base, record.r_size
+                if cfg.window_size == 1:
+                    align = config.SUBLANE_ALIGN
+                    win_delta = base & (align - 1)
+                    win_base = pl.multiple_of(base - win_delta, align)
+                    row8 = lax.broadcasted_iota(jnp.int32, (align, 1), 0)
+                    is_new8 = (row8 == win_delta) & (r_size > 0)
+                    if replay_out_ref.dtype == jnp.float32:
+                        rec_win = replay_in_ref[idx, pl.ds(win_base, align)]
+                        replay_out_ref[idx, pl.ds(win_base, align)] = jnp.where(
+                            is_new8, new_records, rec_win
+                        )
+                    else:
+                        row_full = lax.broadcasted_iota(
+                            jnp.int32, (cfg.replay_window, 1), 0
+                        )
+                        replay_out_ref[idx] = jnp.where(
+                            (row_full == base) & (r_size > 0),
+                            new_records.astype(replay_out_ref.dtype),
+                            replay_in_ref[idx],
+                        )
+                    gate_win = replay_gate_in_ref[idx, pl.ds(win_base, align)]
+                    replay_gate_out_ref[idx, pl.ds(win_base, align)] = (
+                        jnp.where(is_new8, new_gates, gate_win)
+                    )
+                else:
+                    # Single-tile cyclic roll: rolling an 8-row f32 tile by
+                    # (base & 7) is ONE hardware vrot.slane per VREG (0 vsel),
+                    # and tiling it across replay_window maps every row
+                    # r in [base, base + r_size) to new_records[r - base] even
+                    # across 8-row boundaries (zero lax.cond barriers).
+                    align = config.SUBLANE_ALIGN
+                    row_full = lax.broadcasted_iota(
+                        jnp.int32, (cfg.replay_window, 1), 0
+                    )
+                    is_new = (row_full >= base) & (row_full < base + r_size)
+
+                    def _cyclic_shift_rows(arr, target_dtype):
+                        tile_rows = (
+                            align
+                            if (
+                                target_dtype == jnp.float32
+                                and cfg.replay_window % align == 0
+                                and cfg.window_size <= align
+                            )
+                            else cfg.replay_window
+                        )
+                        roll_dtype = (
+                            jnp.float32
+                            if (
+                                target_dtype == jnp.bfloat16
+                                and tile_rows % BF16_TILE_ROWS != 0
+                            )
+                            else target_dtype
+                        )
+                        arr_cast = arr.astype(roll_dtype)
+                        pad = tile_rows - cfg.window_size
+                        if pad > 0:
+                            padded = jnp.concatenate(
+                                [
+                                    arr_cast,
+                                    jnp.zeros(
+                                        (pad, arr_cast.shape[1]), roll_dtype
+                                    ),
+                                ],
+                                axis=0,
+                            )
+                        else:
+                            padded = arr_cast
+                        shift = (
+                            jnp.where(r_size > 0, base & (tile_rows - 1), 0)
+                            if tile_rows < cfg.replay_window
+                            else jnp.where(r_size > 0, base, 0)
+                        )
+                        rolled = pltpu.roll(padded, shift, 0).astype(
+                            target_dtype
+                        )
+                        reps = cfg.replay_window // tile_rows
+                        return (
+                            rolled
+                            if reps == 1
+                            else jnp.concatenate([rolled] * reps, axis=0)
+                        )
+
+                    shifted_rec = _cyclic_shift_rows(
+                        new_records, replay_out_ref.dtype
+                    )
+                    shifted_gate = _cyclic_shift_rows(new_gates, jnp.float32)
+                    replay_out_ref[idx] = jnp.where(
+                        is_new, shifted_rec, replay_in_ref[idx]
+                    )
+                    replay_gate_out_ref[idx] = jnp.where(
+                        is_new, shifted_gate, replay_gate_in_ref[idx]
+                    )
+
+            with profile_scope("store_out"):
+                stage = out_slot_ref[...]
+                stage_n = stage.shape[0]
+                if cfg.window_size == 1:
+                    stage_rows = lax.broadcasted_iota(
+                        jnp.int32, (stage_n, 1), 0
+                    )
+                    token_out = jnp.broadcast_to(
+                        out_seq[0:1].astype(out_dtype), stage.shape
+                    )
+                    out_slot_ref[...] = jnp.where(
+                        (stage_rows == seq_row_start) & (r_size > 0),
+                        token_out,
+                        stage,
+                    )
+                else:
+                    stage_rows = lax.broadcasted_iota(
+                        jnp.int32, (stage_n, 1), 0
+                    )
+                    out_tile_rows = (
+                        BF16_TILE_ROWS
+                        if out_dtype == jnp.bfloat16
+                        else config.SUBLANE_ALIGN
+                    )
+                    if (
+                        stage_n % out_tile_rows == 0
+                        and cfg.window_size <= out_tile_rows
+                    ):
+                        pad_t = out_tile_rows - cfg.window_size
+                        out_tile = (
+                            out_seq.astype(out_dtype)
+                            if pad_t == 0
+                            else jnp.concatenate(
+                                [
+                                    out_seq.astype(out_dtype),
+                                    jnp.zeros(
+                                        (pad_t, stage.shape[1]), out_dtype
+                                    ),
+                                ],
+                                axis=0,
+                            )
+                        )
+                        roll_start = jnp.where(
+                            r_size > 0, seq_row_start & (out_tile_rows - 1), 0
+                        )
+                        sh_tile = pltpu.roll(out_tile, roll_start, 0)
+                        reps = stage_n // out_tile_rows
+                        shifted = (
+                            sh_tile
+                            if reps == 1
+                            else jnp.concatenate([sh_tile] * reps, axis=0)
+                        )
+                    else:
+                        out_pad = jnp.concatenate(
+                            [
+                                out_seq.astype(out_dtype),
+                                jnp.zeros(
+                                    (stage_n - cfg.window_size, stage.shape[1]),
+                                    out_dtype,
+                                ),
+                            ],
+                            axis=0,
+                        )
+                        roll_start = jnp.where(r_size > 0, seq_row_start, 0)
+                        shifted = pltpu.roll(out_pad, roll_start, 0)
+                    is_seq_row = (stage_rows >= seq_row_start) & (
+                        stage_rows < seq_row_start + r_size
+                    )
+                    out_slot_ref[...] = jnp.where(is_seq_row, shifted, stage)
+
+            return seq_row_start + r_size
+
+        def _flush_seq_step(idx, lo_waited):
+            record = metadata_ref.get_record(p_id, idx)
+            s_idx = record.s_idx
+            needs_lo = memory_ref.reads_state(
+                record, metadata_ref, only_flushing=True
+            )
+
+            def _wait_lo_once():
+                @pl.when(jnp.logical_and(needs_lo, jnp.logical_not(lo_waited)))
+                def _do_wait():
+                    wait_flush_in()
+
+            @pl.when(metadata_ref.s_idx_to_flush[s_idx] != 0)
+            def _flush():
+                has_init = metadata_ref.s_idx_has_initial_state[s_idx]
+                num_records = jnp.where(
+                    record.is_first_tile,
+                    metadata_ref.s_idx_to_replay_len[s_idx],
+                    0,
                 )
 
-        with profile_scope("store_out"):
-            store_out_rows(
-                out_slot_ref,
-                jnp.stack(seq_outs, axis=0),
-                0,
-                delta,
-                metadata_ref,
-                p_id,
-                cfg,
+                @pl.when(jnp.logical_not(has_init))
+                def _zero_checkpoint_flush():
+                    hi_ref = recurrent_in_ref.at[idx, 0]
+                    lo_ref = recurrent_lo_in_ref.at[idx, 0]
+                    hi_ref[...] = jnp.zeros(hi_ref.shape, hi_ref.dtype)
+                    lo_ref[...] = jnp.zeros(lo_ref.shape, lo_ref.dtype)
+
+                compute_kda.replay_flush_stream(
+                    records_ref=replay_in_ref.at[idx],
+                    gates_ref=replay_gate_in_ref.at[idx],
+                    num_records=num_records,
+                    checkpoint_hi_ref=recurrent_in_ref.at[idx, 0],
+                    checkpoint_lo_ref=recurrent_lo_in_ref.at[idx, 0],
+                    checkpoint_out_hi_ref=recurrent_out_ref.at[idx, 0, 0],
+                    checkpoint_out_lo_ref=recurrent_out_ref.at[idx, 0, 1],
+                    wait_checkpoint_lo=_wait_lo_once,
+                    cfg=cfg,
+                )
+                start_seq_state_out(idx)
+
+            return jnp.logical_or(lo_waited, needs_lo)
+
+        flush_pass_pos = cfg.seq_tile_size // 2
+        if flush_pass_pos == 0:
+            lax.fori_loop(0, cfg.seq_tile_size, _replay_seq_step, delta)
+            lax.fori_loop(
+                0, cfg.seq_tile_size, _flush_seq_step, jnp.bool_(False)
             )
-        with profile_scope("state_store"):
-            conv_out_ref[...] = conv_ckpt
+        else:
+
+            def _replay_half_phase(phase, seq_row_start):
+                @pl.when(phase == 1)
+                def _mid_tile_flush():
+                    lax.fori_loop(
+                        0, cfg.seq_tile_size, _flush_seq_step, jnp.bool_(False)
+                    )
+
+                start_i = jnp.where(phase == 0, 0, flush_pass_pos)
+                end_i = jnp.where(phase == 0, flush_pass_pos, cfg.seq_tile_size)
+                return lax.fori_loop(
+                    start_i, end_i, _replay_seq_step, seq_row_start
+                )
+
+            lax.fori_loop(0, 2, _replay_half_phase, delta)
         return
 
     if cfg.mode == config.KDAMode.BATCHED:
@@ -679,15 +859,33 @@ def inner_kernel(
         return
 
     assert cfg.mode == config.KDAMode.PER_SEQ
-    (
-        _,
-        prev_conv,
-        prev_recurrent,
-        conv_weight,
-        conv_bias,
-        a_log,
-        dt_bias,
-    ) = _load_tile_states_and_weights()
+    with profile_scope("load_states"):
+        _, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
+            metadata_ref=metadata_ref,
+            p_id=p_id,
+            conv_state_slot_ref=conv_in_ref,
+            recurrent_slot_ref=recurrent_in_ref,
+            recurrent_lo_slot_ref=recurrent_lo_in_ref,
+            carry_conv_scratch_ref=carry_conv_scratch_ref,
+            carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+            cfg=cfg,
+            load_recurrent=(cfg.num_compute_chunks == 1),
+        )
+    conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
+    if weights_ref.conv.bias is None:
+        conv_bias = None
+    else:
+        conv_bias = 0.5 * weights_ref.conv.bias[...].astype(jnp.float32)
+    a_log = jnp.stack(
+        [
+            jnp.full(
+                (1, cfg.kq_head_dim), weights_ref.kda.a_log[h], jnp.float32
+            )
+            for h in range(cfg.num_v_heads)
+        ],
+        axis=0,
+    )
+    dt_bias = weights_ref.kda.dt_bias[...]
     halo_rows = compute_conv1d.HALO_ROWS
     compute_chunk = cfg.compute_chunk_size
     seq_record = metadata_ref.get_record(p_id, 0)
@@ -1262,11 +1460,7 @@ def outer_kernel(
         # rows a ragged tile's DMA never writes; 0 * NaN = NaN, so the ring is
         # zeroed once before the first DMA.
         qkv_buf[...] = jnp.zeros(qkv_buf.shape, qkv_buf.dtype)
-        if (
-            cfg.mode == config.KDAMode.BATCHED
-            and not cfg.is_replay
-            and cfg.compute_chunk_size > 1
-        ):
+        if cfg.mode == config.KDAMode.BATCHED and cfg.compute_chunk_size > 1:
             # MXU one-hot row extraction multiplies every row of g_buf by 0/1,
             # so g_buf is zeroed once to prevent 0 * NaN on unwritten tail rows.
             g_buf[...] = jnp.zeros(g_buf.shape, g_buf.dtype)
@@ -1302,14 +1496,14 @@ def outer_kernel(
         def _prefetch_next():
             _start_in(tile_idx + 1, other_slot)
 
-        def _wait_flush_in(idx):
-            memory_ref.wait_flushed_ckpt_in(
+        def _wait_flush_in():
+            memory_ref.wait_state_in(
                 rec_lo_in_buf.at[slot],
                 sems.at[config.STREAM_REC_LO_IN, slot],
                 tile_idx,
-                idx,
                 metadata_ref,
                 cfg,
+                only_flushing=True,
             )
 
         def _start_seq_state_out(idx):
@@ -2095,26 +2289,22 @@ def launch_fused_conv1d_kda(
     decode_tile_size = min(decode_tile_size, num_tokens)
     if replay_window:
         vmem_fraction = DEFAULT_VMEM_FRACTION
-        temporaries_tenths = 17
-        streamed_temporaries = False
+        # Streamed fori_loop keeps temporaries O(1) sequence regardless of
+        # tile_size, letting TPU v7x (64 MiB VMEM) keep decode_tile_size = 4.
+        temporaries_tenths = 25
         record_dtype = replay_state.dtype
     elif num_spec_tokens > 0:
         vmem_fraction = WINDOWED_VMEM_FRACTION
         temporaries_tenths = 25
-        streamed_temporaries = True
         record_dtype = jnp.float32
     else:
         vmem_fraction = DEFAULT_VMEM_FRACTION
-        # Streamed fori_loop keeps temporaries O(1) sequence regardless of
-        # tile_size, letting TPU v7x (64 MiB VMEM) keep decode_tile_size = 4.
         temporaries_tenths = 25
-        streamed_temporaries = True
         record_dtype = jnp.float32
     vmem_limit = int(vmem_fraction * tpu_info.vmem_capacity_bytes)
     state_bytes = n_v * d_k * d_v * F32_BYTES
 
     def decode_tile_vmem_bytes(tile_size: int) -> int:
-        temp_scale = 1 if streamed_temporaries else tile_size
         return (
             _kernel_config(
                 config.KDAMode.BATCHED,
@@ -2123,7 +2313,7 @@ def launch_fused_conv1d_kda(
                 conv_state_dtype=conv_state.dtype,
                 replay_record_dtype=record_dtype,
             ).scratch_vmem_bytes()
-            + temporaries_tenths * temp_scale * state_bytes // 10
+            + temporaries_tenths * state_bytes // 10
         )
 
     while (
