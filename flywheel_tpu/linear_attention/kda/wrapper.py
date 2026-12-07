@@ -142,7 +142,7 @@ def inner_kernel(
     replay_gate_out_ref: jax.Array | None,
     recurrent_lo_in_ref: jax.Array | None,
     wait_flush_in: Callable[[int], None] | None,
-    start_flush_out: Callable[[int], None] | None,
+    start_seq_state_out: Callable[[int | jax.Array], None] | None,
     *,
     cfg: config.KDAConfig,
 ) -> None:
@@ -154,39 +154,50 @@ def inner_kernel(
     checkpoint write.
     """
     profile_scope = compute_kda.profile_scope
-    with profile_scope("load_states"):
-        real_sizes, prev_conv, prev_recurrent = (
-            vmem_ldst.load_and_select_states(
-                metadata_ref=metadata_ref,
-                p_id=p_id,
-                conv_state_slot_ref=conv_in_ref,
-                recurrent_slot_ref=recurrent_in_ref,
-                recurrent_lo_slot_ref=recurrent_lo_in_ref,
-                carry_conv_scratch_ref=carry_conv_scratch_ref,
-                carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
-                cfg=cfg,
-                load_recurrent=(
-                    cfg.mode != config.KDAMode.PER_SEQ
-                    or cfg.num_compute_chunks == 1
-                ),
+
+    def _load_tile_states_and_weights():
+        with profile_scope("load_states"):
+            real_sizes, prev_conv, prev_recurrent = (
+                vmem_ldst.load_and_select_states(
+                    metadata_ref=metadata_ref,
+                    p_id=p_id,
+                    conv_state_slot_ref=conv_in_ref,
+                    recurrent_slot_ref=recurrent_in_ref,
+                    recurrent_lo_slot_ref=recurrent_lo_in_ref,
+                    carry_conv_scratch_ref=carry_conv_scratch_ref,
+                    carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+                    cfg=cfg,
+                    load_recurrent=(
+                        cfg.mode != config.KDAMode.PER_SEQ
+                        or cfg.num_compute_chunks == 1
+                    ),
+                )
             )
+        conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
+        if weights_ref.conv.bias is None:
+            conv_bias = None
+        else:
+            conv_bias = 0.5 * weights_ref.conv.bias[...].astype(jnp.float32)
+        a_log = jnp.stack(
+            [
+                jnp.full(
+                    (1, cfg.kq_head_dim), weights_ref.kda.a_log[h], jnp.float32
+                )
+                for h in range(cfg.num_v_heads)
+            ],
+            axis=0,
+        )
+        dt_bias = weights_ref.kda.dt_bias[...]
+        return (
+            real_sizes,
+            prev_conv,
+            prev_recurrent,
+            conv_weight,
+            conv_bias,
+            a_log,
+            dt_bias,
         )
 
-    conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
-    if weights_ref.conv.bias is None:
-        conv_bias = None
-    else:
-        conv_bias = 0.5 * weights_ref.conv.bias[...].astype(jnp.float32)
-    a_log = jnp.stack(
-        [
-            jnp.full(
-                (1, cfg.kq_head_dim), weights_ref.kda.a_log[h], jnp.float32
-            )
-            for h in range(cfg.num_v_heads)
-        ],
-        axis=0,
-    )
-    dt_bias = weights_ref.kda.dt_bias[...]
     r_base = metadata_ref.get_record(p_id, 0).r_base
     delta = r_base & (config.SUBLANE_ALIGN - 1)
 
@@ -208,6 +219,15 @@ def inner_kernel(
                 carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
 
     if cfg.is_replay:
+        (
+            _,
+            prev_conv,
+            _,
+            conv_weight,
+            conv_bias,
+            a_log,
+            dt_bias,
+        ) = _load_tile_states_and_weights()
         with profile_scope("load_qkv"):
             qkv_in = vmem_ldst.load_qkv_realigned(
                 metadata_ref=metadata_ref,
@@ -270,7 +290,7 @@ def inner_kernel(
                     )
                     recurrent_out_ref[idx, 0, 0] = hi_plane
                     recurrent_out_ref[idx, 0, 1] = lo_plane
-                    start_flush_out(idx)
+                    start_seq_state_out(idx)
 
         def _merge_rows(row_idx, new_rows, rows_in, base, num_new_rows):
             """rows_in with new_rows' first num_new_rows rows written from row
@@ -352,7 +372,147 @@ def inner_kernel(
             conv_out_ref[...] = conv_ckpt
         return
 
+    if cfg.mode == config.KDAMode.BATCHED and cfg.compute_chunk_size == 1:
+        window_base, _, _, _ = memory_ref.out_window(p_id, metadata_ref, cfg)
+        qkv_block_rows = qkv_slot_ref.shape[1]
+        g_block_rows = g_slot_ref.shape[1]
+        out_dtype = out_slot_ref.dtype
+        prev_kernel = cfg.prev_kernel_size
+
+        def _extract_row(block_ref, block_rows, row_pos, is_real):
+            if (
+                block_ref.dtype == jnp.bfloat16
+                and block_rows % BF16_TILE_ROWS != 0
+            ):
+                block = block_ref[0].astype(jnp.float32)
+            else:
+                block = block_ref[0]
+            shift = (block_rows - row_pos) % block_rows
+            return jnp.where(
+                is_real,
+                pltpu.roll(block, shift, 0)[:1].astype(jnp.float32),
+                0.0,
+            )
+
+        def _run_one_token(
+            seq_idx,
+            tok_idx,
+            r_size,
+            has_init,
+            offset,
+            seq_row_start,
+            is_first_token,
+        ):
+            is_real = tok_idx < r_size
+            row_pos = jnp.where(is_real, offset + tok_idx, 0)
+            with profile_scope("conv1d"):
+                if is_first_token:
+                    hbm_conv = conv_in_ref[seq_idx, 0].astype(jnp.float32)
+                    prev_conv_tok = jnp.where(has_init, hbm_conv, 0.0)
+                else:
+                    prev_conv_tok = conv_out_ref[seq_idx, tok_idx - 1].astype(
+                        jnp.float32
+                    )
+                qkv_t = _extract_row(
+                    qkv_slot_ref, qkv_block_rows, row_pos, is_real
+                )
+                cw = weights_ref.conv.weight[...].astype(jnp.float32)
+                conv_out = cw[prev_kernel : prev_kernel + 1] * qkv_t
+                for tap in range(prev_kernel):
+                    conv_out = (
+                        conv_out
+                        + cw[tap : tap + 1] * prev_conv_tok[tap : tap + 1]
+                    )
+                if weights_ref.conv.bias is not None:
+                    conv_out = (
+                        conv_out
+                        + (
+                            0.5 * weights_ref.conv.bias[...].astype(jnp.float32)
+                        )[None]
+                    )
+                new_conv = (
+                    qkv_t
+                    if prev_kernel == 1
+                    else jnp.concatenate([prev_conv_tok[1:], qkv_t], axis=0)
+                )
+                conv_out_ref[seq_idx, tok_idx] = new_conv.astype(
+                    conv_out_ref.dtype
+                )
+            with profile_scope("silu"):
+                qkv_act = compute_kda.silu_from_half(conv_out)
+            g_t = _extract_row(g_slot_ref, g_block_rows, row_pos, is_real)
+            b_t = b_slot_ref[seq_idx, tok_idx]
+            a_log_tok = jnp.stack(
+                [
+                    jnp.full(
+                        (cfg.kq_head_dim,),
+                        weights_ref.kda.a_log[h],
+                        jnp.float32,
+                    )
+                    for h in range(cfg.num_v_heads)
+                ],
+                axis=0,
+            )
+            dt_bias_tok = weights_ref.kda.dt_bias[...][:, 0, :]
+            state_in_ref = (
+                recurrent_in_ref.at[seq_idx, 0]
+                if is_first_token
+                else recurrent_out_ref.at[seq_idx, tok_idx - 1]
+            )
+
+            def _write_out_tok(out_t):
+                with profile_scope("store_out"):
+                    stage = out_slot_ref[...]
+                    stage_rows = lax.broadcasted_iota(
+                        jnp.int32, (stage.shape[0], 1), 0
+                    )
+                    token_out = jnp.broadcast_to(
+                        out_t.astype(out_dtype), stage.shape
+                    )
+                    out_slot_ref[...] = jnp.where(
+                        (stage_rows == seq_row_start + tok_idx) & is_real,
+                        token_out,
+                        stage,
+                    )
+
+            compute_kda.recurrent_kda_single_token(
+                is_real=is_real,
+                qkv_act=qkv_act,
+                g_row=g_t,
+                b_row=b_t,
+                state_in_ref=state_in_ref,
+                state_out_ref=recurrent_out_ref.at[seq_idx, tok_idx],
+                has_initial_state=has_init if is_first_token else None,
+                a_log=a_log_tok,
+                dt_bias=dt_bias_tok,
+                cfg=cfg,
+                on_out=_write_out_tok,
+            )
+
+        def _batched_seq_step(seq_idx, seq_row_start):
+            record = metadata_ref.get_record(p_id, seq_idx)
+            r_size = record.r_size
+            has_init = metadata_ref.s_idx_has_initial_state[record.s_idx]
+            offset = jnp.where(r_size > 0, record.r_base - window_base, 0)
+            _run_one_token(
+                seq_idx, 0, r_size, has_init, offset, seq_row_start, True
+            )
+            start_seq_state_out(seq_idx)
+            return seq_row_start + r_size
+
+        lax.fori_loop(0, cfg.seq_tile_size, _batched_seq_step, delta)
+        return
+
     if cfg.mode == config.KDAMode.BATCHED:
+        (
+            real_sizes,
+            prev_conv,
+            prev_recurrent,
+            conv_weight,
+            conv_bias,
+            a_log,
+            dt_bias,
+        ) = _load_tile_states_and_weights()
         with profile_scope("load_qkv"):
             qkv_in = vmem_ldst.load_qkv_realigned(
                 metadata_ref=metadata_ref,
@@ -397,6 +557,15 @@ def inner_kernel(
         return
 
     assert cfg.mode == config.KDAMode.PER_SEQ
+    (
+        _,
+        prev_conv,
+        prev_recurrent,
+        conv_weight,
+        conv_bias,
+        a_log,
+        dt_bias,
+    ) = _load_tile_states_and_weights()
     halo_rows = compute_conv1d.HALO_ROWS
     compute_chunk = cfg.compute_chunk_size
     seq_record = metadata_ref.get_record(p_id, 0)
@@ -901,8 +1070,8 @@ def outer_kernel(
                 sems.at[config.STREAM_CONV_OUT, slot],
                 *tile_args,
             )
-            # Note (david): a replay tile starts its flushed checkpoint writes
-            # in inner_kernel, right after each fold.
+            # Note (david): replay and decode w=1 tiles start each sequence's
+            # recurrent state write mid-tile inside inner_kernel.
             if cfg.is_replay:
                 memory_ref.start_replay_out(
                     replay_state_ref,
@@ -916,7 +1085,9 @@ def outer_kernel(
                     sems.at[config.STREAM_REPLAY_GATE_OUT, slot],
                     *tile_args,
                 )
-            else:
+            elif (
+                cfg.mode == config.KDAMode.PER_SEQ or cfg.compute_chunk_size > 1
+            ):
                 memory_ref.start_state_out(
                     recurrent_state_ref,
                     rec_out_buf.at[slot],
@@ -1013,15 +1184,26 @@ def outer_kernel(
                 cfg,
             )
 
-        def _start_flush_out(idx):
-            memory_ref.start_flushed_ckpt_out(
-                recurrent_state_ref,
-                rec_out_buf.at[slot],
-                sems.at[config.STREAM_REC_OUT, slot],
-                tile_idx,
-                idx,
-                metadata_ref,
-            )
+        def _start_seq_state_out(idx):
+            if cfg.is_replay:
+                memory_ref.start_flushed_ckpt_out(
+                    recurrent_state_ref,
+                    rec_out_buf.at[slot],
+                    sems.at[config.STREAM_REC_OUT, slot],
+                    tile_idx,
+                    idx,
+                    metadata_ref,
+                )
+            else:
+                memory_ref.start_state_out_seq(
+                    recurrent_state_ref,
+                    rec_out_buf.at[slot],
+                    sems.at[config.STREAM_REC_OUT, slot],
+                    tile_idx,
+                    idx,
+                    metadata_ref,
+                    cfg,
+                )
 
         _wait_in(tile_idx, slot)
         inner_kernel(
@@ -1046,7 +1228,17 @@ def outer_kernel(
             else replay_gate_out_buf.at[slot],
             None if rec_lo_in_buf is None else rec_lo_in_buf.at[slot],
             _wait_flush_in if cfg.is_replay else None,
-            _start_flush_out if cfg.is_replay else None,
+            (
+                _start_seq_state_out
+                if (
+                    cfg.is_replay
+                    or (
+                        cfg.mode == config.KDAMode.BATCHED
+                        and cfg.compute_chunk_size == 1
+                    )
+                )
+                else None
+            ),
             cfg=cfg,
         )
         window_base, _, delta, used_rows = memory_ref.out_window(
@@ -1784,19 +1976,25 @@ def launch_fused_conv1d_kda(
     if replay_window:
         vmem_fraction = DEFAULT_VMEM_FRACTION
         temporaries_tenths = 17
+        streamed_temporaries = False
         record_dtype = replay_state.dtype
     elif num_spec_tokens > 0:
         vmem_fraction = WINDOWED_VMEM_FRACTION
         temporaries_tenths = 10 * (num_spec_tokens + 3)
+        streamed_temporaries = False
         record_dtype = jnp.float32
     else:
         vmem_fraction = DEFAULT_VMEM_FRACTION
-        temporaries_tenths = 17
+        # Streamed fori_loop keeps temporaries O(1) sequence regardless of
+        # tile_size, letting TPU v7x (64 MiB VMEM) keep decode_tile_size = 4.
+        temporaries_tenths = 25
+        streamed_temporaries = True
         record_dtype = jnp.float32
     vmem_limit = int(vmem_fraction * tpu_info.vmem_capacity_bytes)
     state_bytes = n_v * d_k * d_v * F32_BYTES
 
     def decode_tile_vmem_bytes(tile_size: int) -> int:
+        temp_scale = 1 if streamed_temporaries else tile_size
         return (
             _kernel_config(
                 config.KDAMode.BATCHED,
@@ -1805,7 +2003,7 @@ def launch_fused_conv1d_kda(
                 conv_state_dtype=conv_state.dtype,
                 replay_record_dtype=record_dtype,
             ).scratch_vmem_bytes()
-            + temporaries_tenths * tile_size * state_bytes // 10
+            + temporaries_tenths * temp_scale * state_bytes // 10
         )
 
     while (
