@@ -21,6 +21,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from flywheel_tpu import flash_attn_func
+from flywheel_tpu.softmax_attention import dispatch
 from flywheel_tpu.softmax_attention.kernels.fwd_kvmajor import kvmajor_attention
 
 INTERPRET = jax.default_backend() != "tpu"
@@ -117,3 +119,46 @@ def test_guarded_replay_survives_overflow(causal, blocks):
     # Without the guard the same inputs overflow the static anchor.
     unguarded = kvmajor_attention(q, k, v, guard=False, **kwargs)
     assert not bool(jnp.isfinite(unguarded.astype(jnp.float32)).all())
+
+
+MIN_CAUSAL = dispatch.KVMAJOR_MIN_CAUSAL_SEQLEN.get(
+    dispatch.get_device_name(), 4096
+)
+
+
+@pytest.mark.skipif(
+    dispatch.get_device_name() not in dispatch.KVMAJOR_MIN_CAUSAL_SEQLEN,
+    reason="flash_attn_func picks the kv-major kernel on v6e and v7x only",
+)
+@pytest.mark.parametrize(
+    "hq,hkv,seq,d,causal,picked",
+    [
+        (4, 2, MIN_CAUSAL, 128, True, True),
+        # Padded to a multiple of 128 in flash_attn_func.
+        (2, 2, MIN_CAUSAL + 100, 128, True, True),
+        (2, 2, MIN_CAUSAL - 128, 128, True, False),
+        (4, 2, dispatch.KVMAJOR_MIN_SEQLEN, 128, False, True),
+        (2, 2, dispatch.KVMAJOR_MIN_SEQLEN, 64, False, True),
+    ],
+)
+def test_flash_attn_func_dispatch(hq, hkv, seq, d, causal, picked):
+    q, k, v = inputs(2, hq, hkv, seq, d)
+
+    def attn(q, k, v):
+        return flash_attn_func(q, k, v, causal=causal)
+
+    hlo = jax.jit(attn).lower(q, k, v).as_text()
+    assert ("flash_attn_kvmajor_fwd" in hlo) == picked
+    ref = reference(q, k, v, causal)
+    out = jax.jit(attn)(q, k, v).astype(jnp.float32)
+    err = jnp.linalg.norm(out - ref) / jnp.linalg.norm(ref)
+    assert float(err) < 1e-2
+    # Gradients run the q-major forward, whose lse the backward needs.
+    grad_hlo = (
+        jax.jit(
+            jax.grad(lambda q, k, v: attn(q, k, v).astype(jnp.float32).sum())
+        )
+        .lower(q, k, v)
+        .as_text()
+    )
+    assert "flash_attn_kvmajor_fwd" not in grad_hlo

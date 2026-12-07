@@ -1275,6 +1275,42 @@ def make_flash_attn_mha(
         )
 
 
+# Note (deepolar): the kv-major forward (kernels/fwd_kvmajor.py) lifts the
+# MXU cap of head_dim <= 128 from half of a 256-wide MXU to two thirds. It
+# serves plain head-major prefill on v6e and v7x from KVMAJOR_MIN_SEQLEN
+# tokens, and causal (square) rows from the device's
+# KVMAJOR_MIN_CAUSAL_SEQLEN. Kernel time against the q-major kernels, 32
+# heads of 128, batch 1: on v6e 1.46x non-causal at 1K, 1.16x causal at 1K
+# and 1.26-1.44x from 4K to 32K; on v7x 1.13x non-causal at 1K, but causal
+# 0.90x at 1K and 1.00x at 2K, where the q-major short-row kernel is 22%
+# faster than on v6e, then 1.18x at 4K and 0.99x at 16K.
+KVMAJOR_HEAD_DIMS = (64, 128)
+KVMAJOR_MIN_SEQLEN = 1024
+KVMAJOR_MIN_CAUSAL_SEQLEN = {"TPU v6": 1024, "TPU v7": 4096}
+
+
+def uses_kvmajor(
+    *,
+    seqlen_q: int,
+    seqlen_kv: int,
+    head_dim: int,
+    head_dim_v: int,
+    causal: bool,
+    interpret: bool,
+) -> bool:
+    """Whether a plain dense forward (no window, softcap, sinks, RoPE or lse,
+    head-major, batch-outer) runs the kv-major kernel instead of the
+    q-major one. Lengths are the unpadded ones."""
+    min_causal = KVMAJOR_MIN_CAUSAL_SEQLEN.get(get_device_name())
+    if interpret or min_causal is None:
+        return False
+    if head_dim != head_dim_v or head_dim not in KVMAJOR_HEAD_DIMS:
+        return False
+    if causal:
+        return seqlen_q == seqlen_kv and seqlen_q >= min_causal
+    return min(seqlen_q, seqlen_kv) >= KVMAJOR_MIN_SEQLEN
+
+
 @functools.cache
 def get_kernel(
     num_heads: int,

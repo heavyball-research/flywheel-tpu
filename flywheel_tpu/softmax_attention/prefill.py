@@ -37,6 +37,7 @@ from flywheel_tpu.softmax_attention.dispatch import (
     get_kernel,
     make_flash_attn_mha,
     resolve_paged_block_sizes,
+    uses_kvmajor,
 )
 from flywheel_tpu.softmax_attention.inputs import (
     HEAD_MAJOR_PACKED_AXIS,
@@ -51,6 +52,9 @@ from flywheel_tpu.softmax_attention.inputs import (
     pad_axis,
     pad_seqlen,
     parse_qkv,
+)
+from flywheel_tpu.softmax_attention.kernels.fwd_kvmajor import (
+    kvmajor_attention,
 )
 from flywheel_tpu.softmax_attention.kernels.fwd_paged import (
     check_paged_inputs,
@@ -285,6 +289,27 @@ def flash_attn_func(
             kernel_q, kernel_k, kernel_v
         )
     else:
+        # Note (deepolar): outside differentiation a plain head-major call at
+        # head_dim <= 128 runs the kv-major forward; under jax.grad the q-major
+        # forward still runs, as the backward needs its lse. Causal rows here
+        # are square, so q and kv carry the same padding and the padded keys
+        # stay hidden from every real query.
+        if not token_major and uses_kvmajor(
+            seqlen_q=seqlen_q,
+            seqlen_kv=seqlen_k,
+            head_dim=head_dim_qk,
+            head_dim_v=head_dim_v,
+            causal=bool(causal),
+            interpret=bool(interpret),
+        ):
+            primal = functools.partial(
+                _kvmajor_primal,
+                batch=batch,
+                softmax_scale=softmax_scale,
+                causal=bool(causal),
+            )
+        else:
+            primal = None
         kernel_output = attn_with_vjp(
             kernel_q,
             kernel_k,
@@ -294,6 +319,7 @@ def flash_attn_func(
             interpret=bool(interpret),
             token_major=token_major,
             head_dim=head_dim_qk if token_major else None,
+            primal=primal,
         )
     if return_softmax_lse:
         kernel_out, kernel_lse = kernel_output
@@ -339,6 +365,24 @@ def flash_attn_func(
             return out, lse
     else:
         return out
+
+
+def _kvmajor_primal(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    batch: int,
+    softmax_scale: float,
+    causal: bool,
+) -> jax.Array:
+    """kvmajor_attention on the q-major kernel's (batch * heads, seq, dim)
+    operands; the batch split is free in either direction."""
+    q4, k4, v4 = (x.reshape(batch, -1, *x.shape[1:]) for x in (q, k, v))
+    out = kvmajor_attention(
+        q4, k4, v4, softmax_scale=softmax_scale, causal=causal
+    )
+    return out.reshape(q.shape)
 
 
 def _flash_attn_func_pcp_causal_offset(

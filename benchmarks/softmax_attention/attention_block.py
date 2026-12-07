@@ -27,8 +27,10 @@ layout conversion the kernel's input needs, the kernel and the output
 projection are all inside the clock:
 
   flywheel  einsum -> (batch, heads, seq, head_dim) -> flash_attn_func
-  kvmajor   einsum -> (batch, heads, seq, head_dim) -> the experimental
-            kv-major forward (kernels/fwd_kvmajor.py, head_dim <= 128)
+  qmajor    flywheel with the kv-major forward turned off, so every cell
+            runs the q-major kernels
+  kvmajor   einsum -> (batch, heads, seq, head_dim) -> the kv-major forward
+            (kernels/fwd_kvmajor.py, head_dim <= 128) on every cell
   splash    einsum -> (batch, heads, seq, head_dim), heads folded into batch
             -> splash attention
   rpa       einsum -> (batch * seq, heads, head_dim) -> ragged_paged_attention,
@@ -92,7 +94,7 @@ SPLASH_TABLE = pathlib.Path(__file__).with_name("splash_tuned_v6e.json")
 # Chip, as flywheel_tpu names it, -> the suffix of the tables searched on it.
 # There is no default: a chip missing here has no tables.
 TABLE_TAGS = {"TPU v6e": "v6e", "TPU v7": "v7x"}
-IMPLS = ("flywheel", "kvmajor", "splash", "rpa")
+IMPLS = ("flywheel", "qmajor", "kvmajor", "splash", "rpa")
 TRACE_CALLS = 3
 
 
@@ -218,10 +220,12 @@ def make_weights(cell):
     })
 
 
-def build_flywheel(cell, w, args, kvmajor=False):
-    """(step, fresh_state, info) for flash_attn_func on head-major q, k, v,
-    or with kvmajor for the experimental kv-major forward."""
+def build_flywheel(cell, w, args, kvmajor=False, qmajor=False):
+    """(step, fresh_state, info) for flash_attn_func on head-major q, k, v;
+    with kvmajor the kv-major forward on every cell, with qmajor never."""
     del args  # Unused.
+    import unittest.mock
+
     import jax
     import jax.numpy as jnp
 
@@ -239,6 +243,15 @@ def build_flywheel(cell, w, args, kvmajor=False):
         if cell.mask == "runtime_offset":
             offset = jnp.int32(cell.seq - cell.q_len)
             return _flash_attn_func_pcp_causal_offset(q, k, v, offset)
+        if qmajor:
+            # The dispatch rule is read while jit traces this call.
+            with unittest.mock.patch(
+                "flywheel_tpu.softmax_attention.prefill.uses_kvmajor",
+                return_value=False,
+            ):
+                return flash_attn_func(
+                    q, k, v, causal=cell.causal, window_size=cell.window
+                )
         return flash_attn_func(
             q, k, v, causal=cell.causal, window_size=cell.window
         )
@@ -409,6 +422,7 @@ def build_rpa(cell, w, args):
 
 BUILDERS = {
     "flywheel": build_flywheel,
+    "qmajor": functools.partial(build_flywheel, qmajor=True),
     "kvmajor": functools.partial(build_flywheel, kvmajor=True),
     "splash": build_splash,
     "rpa": build_rpa,
@@ -511,7 +525,7 @@ def main(argv=None):
         args.seq if args.q_len is None else args.q_len,
         tuple(args.window),
     )
-    if cell.impl != "flywheel" and (
+    if cell.impl not in ("flywheel", "qmajor") and (
         not cell.is_square_self_attention or cell.mask == "runtime_offset"
     ):
         raise ValueError(
