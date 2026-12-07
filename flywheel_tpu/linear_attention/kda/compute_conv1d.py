@@ -84,54 +84,48 @@ def tap_select_matrix(chunk: int, kernel_size: int) -> jax.Array:
     return jnp.where(is_selected, 1.0, 0.0).astype(jnp.bfloat16)
 
 
-def causal_conv1d_static(
-    qkv_view_ref: jax.Ref,
-    halo: jax.Array,
+def causal_conv1d_lanes(
+    chunk_tokens_ref: jax.Ref,
+    halo_tokens: jax.Array,
     conv_weight: jax.Array,
     conv_bias: jax.Array | None,
     cfg: config.KDAConfig,
+    tap_select: jax.Array | None = None,
 ) -> jax.Array:
-    """Causal conv1d of one compute chunk on the MXU, [1, chunk, dim] f32.
+    """Causal conv1d over a lane-aligned [chunk, width] slice, returning f32.
 
-    qkv_view_ref is the bf16 [1, >= compute_chunk_size, dim] view of the block
-    grid, halo the bf16 [HALO_ROWS, dim] tile whose last prev_kernel_size rows
-    are the tokens before row 0, conv_weight [kernel_size, dim] and conv_bias
-    [dim]. Rows before a sequence's first token are pad: their outputs are
-    garbage but finite and masked downstream. Every row of the block and the
-    halo must be finite, since the one-hot dot multiplies them by 0.
+    chunk_tokens_ref is a [chunk, width] bf16 ref, halo_tokens [HALO_ROWS,
+    width] bf16, conv_weight [kernel_size, width] and conv_bias [width].
     """
     assert cfg.mode == config.KDAMode.PER_SEQ
     prev_kernel = cfg.prev_kernel_size
     chunk = cfg.compute_chunk_size
-    dim = qkv_view_ref.shape[-1]
-    assert halo.shape == (HALO_ROWS, dim), halo.shape
+    dim = chunk_tokens_ref.shape[-1]
+    assert halo_tokens.shape == (HALO_ROWS, dim), halo_tokens.shape
     lanes_per_dot = MXU_LANES if dim % MXU_LANES == 0 else NUM_LANES
     assert dim % lanes_per_dot == 0, dim
-    tap_select = tap_select_matrix(chunk, cfg.kernel_size)
+    if tap_select is None:
+        tap_select = tap_select_matrix(chunk, cfg.kernel_size)
     tap_weights = conv_weight.astype(jnp.bfloat16)
     halo_row = jax.lax.broadcasted_iota(
         jnp.int32, (HALO_ROWS, lanes_per_dot), 0
     )
 
-    # Note (david): per lane slab one dot tap_select @ W, W the kernel_size
-    # tap-scaled copies of the chunk with each copy's unused tail rows holding
-    # the tap-scaled halo, so K is exactly kernel_size * chunk (one 256-deep
-    # MXU pass at chunk 64) and the f32 accumulator does the tap sum. Each tap
-    # product is rounded to bf16 once before it is accumulated.
     slab_outs = []
     for slab in range(dim // lanes_per_dot):
         lanes = slice(slab * lanes_per_dot, (slab + 1) * lanes_per_dot)
-        chunk_tokens = qkv_view_ref[0, :chunk, lanes]
-        halo_tokens = halo[:, lanes]
+        chunk_tokens = chunk_tokens_ref[:, lanes]
+        halo_slab = halo_tokens[:, lanes]
         tap_copies = []
         for tap in range(cfg.kernel_size):
             tap_weight = tap_weights[tap, lanes][jnp.newaxis]
             scaled_chunk = tap_weight * chunk_tokens
-            # Note (david): rows chunk - prev_kernel_size + j, j >= tap, of copy
-            # tap carry halo token j.
+            if tap == prev_kernel:
+                tap_copies.append(scaled_chunk)
+                continue
             copy_tail = jnp.where(
                 halo_row >= HALO_ROWS - prev_kernel + tap,
-                tap_weight * halo_tokens,
+                tap_weight * halo_slab,
                 scaled_chunk[chunk - HALO_ROWS :],
             )
             if chunk == HALO_ROWS:
@@ -151,10 +145,35 @@ def causal_conv1d_static(
         )
     conv_out = jnp.concatenate(slab_outs, axis=-1)
     if conv_bias is None:
-        biased_out = conv_out
-    else:
-        biased_out = conv_out + conv_bias[jnp.newaxis]
-    return biased_out[jnp.newaxis]
+        return conv_out
+    return conv_out + conv_bias[jnp.newaxis]
+
+
+def causal_conv1d_static(
+    qkv_view_ref: jax.Ref,
+    halo: jax.Array,
+    conv_weight: jax.Array,
+    conv_bias: jax.Array | None,
+    cfg: config.KDAConfig,
+    tap_select: jax.Array | None = None,
+) -> jax.Array:
+    """Causal conv1d of one compute chunk on the MXU, [1, chunk, dim] f32.
+
+    qkv_view_ref is the bf16 [1, >= compute_chunk_size, dim] view of the block
+    grid, halo the bf16 [HALO_ROWS, dim] tile whose last prev_kernel_size rows
+    are the tokens before row 0, conv_weight [kernel_size, dim] and conv_bias
+    [dim]. Rows before a sequence's first token are pad: their outputs are
+    garbage but finite and masked downstream. Every row of the block and the
+    halo must be finite, since the one-hot dot multiplies them by 0.
+    """
+    return causal_conv1d_lanes(
+        qkv_view_ref.at[0, pl.ds(0, cfg.compute_chunk_size)],
+        halo,
+        conv_weight,
+        conv_bias,
+        cfg,
+        tap_select=tap_select,
+    )[jnp.newaxis]
 
 
 def make_halo(
