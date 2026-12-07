@@ -97,6 +97,40 @@ def load_squeeze_unit_axis(vmem_ref: jax.Ref) -> jax.Array:
     return jnp.concatenate(lane_slabs, axis=-1).reshape(squeezed_shape)
 
 
+def load_recurrent_state_slice(
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    recurrent_slot_ref: jax.Ref,
+    carry_recurrent_scratch_ref: jax.Ref | None,
+    head_start: int | jax.Array,
+    num_heads: int,
+    cfg: config.KDAConfig,
+) -> jax.Array:
+    """Load [num_heads, kq_head_dim, v_head_dim] starting recurrent state
+    for PER_SEQ sequence 0, heads [head_start, head_start + num_heads)."""
+    record = metadata_ref.get_record(p_id, 0)
+    is_first_tile = record.is_first_tile
+    has_initial_state = metadata_ref.s_idx_has_initial_state[record.s_idx]
+    h_slice = pl.ds(head_start, num_heads)
+    if cfg.split_checkpoint:
+        planes = recurrent_slot_ref[0, 0, :, h_slice]
+        hbm_recurrent_state = compute_kda.merge_checkpoint_planes(
+            planes[0], planes[1]
+        )
+    else:
+        hbm_recurrent_state = recurrent_slot_ref[0, 0, h_slice]
+    initial_recurrent_state = jnp.where(
+        has_initial_state, hbm_recurrent_state, 0
+    )
+    if carry_recurrent_scratch_ref is None:
+        return initial_recurrent_state
+    return jnp.where(
+        is_first_tile,
+        initial_recurrent_state,
+        carry_recurrent_scratch_ref[0, h_slice],
+    )
+
+
 def load_and_select_states(
     metadata_ref: memory_ref.MetadataRef,
     p_id: jax.Array,
@@ -106,6 +140,7 @@ def load_and_select_states(
     carry_conv_scratch_ref: jax.Ref | None,
     carry_recurrent_scratch_ref: jax.Ref | None,
     cfg: config.KDAConfig,
+    load_recurrent: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Pick each sequence's starting conv and recurrent state.
 
@@ -159,7 +194,7 @@ def load_and_select_states(
                 for ref in plane_refs:
                     ref[...] = jnp.zeros(ref.shape, ref.dtype)
 
-        else:
+        elif load_recurrent:
             if cfg.split_checkpoint:
                 planes = recurrent_slot_ref[idx, 0]
                 hbm_recurrent_state = compute_kda.merge_checkpoint_planes(
@@ -180,7 +215,7 @@ def load_and_select_states(
                 )
             recurrent_state_list.append(recurrent_state)
 
-    if cfg.is_replay:
+    if cfg.is_replay or not load_recurrent:
         recurrent_states = None
     else:
         recurrent_states = jnp.stack(recurrent_state_list, axis=0)
