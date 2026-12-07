@@ -172,8 +172,16 @@ def inner_kernel(
     if weights_ref.conv.bias is None:
         conv_bias = None
     else:
-        conv_bias = weights_ref.conv.bias[...].astype(jnp.float32)
-    a_log = weights_ref.kda.a_log[...]
+        conv_bias = 0.5 * weights_ref.conv.bias[...].astype(jnp.float32)
+    a_log = jnp.stack(
+        [
+            jnp.full(
+                (1, cfg.kq_head_dim), weights_ref.kda.a_log[h], jnp.float32
+            )
+            for h in range(cfg.num_v_heads)
+        ],
+        axis=0,
+    )
     dt_bias = weights_ref.kda.dt_bias[...]
     r_base = metadata_ref.get_record(p_id, 0).r_base
     delta = r_base & (config.SUBLANE_ALIGN - 1)
@@ -218,7 +226,7 @@ def inner_kernel(
                 cfg=cfg,
             )
         with profile_scope("silu"):
-            qkv_out = compute_kda.silu(qkv_out)
+            qkv_out = compute_kda.silu_from_half(qkv_out)
         q, k, v, b, g = vmem_ldst.load_activation_as_chunked(
             qkv_vreg=qkv_out, g_vreg=g_in, b_vmem_ref=b_slot_ref, cfg=cfg
         )
@@ -363,7 +371,7 @@ def inner_kernel(
                 cfg=cfg,
             )
         with profile_scope("silu"):
-            qkv_out = compute_kda.silu(qkv_out)
+            qkv_out = compute_kda.silu_from_half(qkv_out)
         q, k, v, b, g = vmem_ldst.load_activation_as_token(
             qkv_vreg=qkv_out, g_vreg=g_in, b_vmem_ref=b_slot_ref, cfg=cfg
         )
@@ -388,6 +396,9 @@ def inner_kernel(
     halo_rows = compute_conv1d.HALO_ROWS
     compute_chunk = cfg.compute_chunk_size
     used_rows = delta + real_sizes[0]
+    tap_select = compute_conv1d.tap_select_matrix(
+        compute_chunk, cfg.kernel_size
+    )
 
     @pl.when(used_rows % halo_rows != 0)
     def _zero_tail():
@@ -418,10 +429,11 @@ def inner_kernel(
                 conv_weight=conv_weight,
                 conv_bias=conv_bias,
                 cfg=cfg,
+                tap_select=tap_select,
             )
         next_halo = qkv_view[0, compute_chunk - halo_rows : compute_chunk, :]
         with profile_scope("silu"):
-            qkv_out = compute_kda.silu(qkv_out)
+            qkv_out = compute_kda.silu_from_half(qkv_out)
         return row_lo, row_hi, qkv_out, next_halo
 
     def _load_act(chunk_idx, qkv_out):
@@ -549,7 +561,11 @@ def inner_kernel(
 
 
 def outer_kernel(
-    metadata_ref: memory_ref.MetadataRef,
+    metadata_ref: (
+        memory_ref.MetadataRef
+        | memory_ref.DecodeSeqRefs
+        | memory_ref.PerSeqRefs
+    ),
     qkv_ref: jax.Array,
     b_ref: jax.Array,
     g_ref: jax.Array,
@@ -557,7 +573,6 @@ def outer_kernel(
     recurrent_state_ref: jax.Array,
     aliased_out_ref: jax.Array | None,
     weights_ref: memory_ref.WeightRefs,
-    pad_start_ref: jax.Array | None,
     replay_state_ref: jax.Array | None,
     replay_gates_ref: jax.Array | None,
     out_ref: jax.Array,
@@ -581,6 +596,10 @@ def outer_kernel(
     out_buf: jax.Array,
     carry_conv_scratch_ref: jax.Array | None,
     carry_recurrent_scratch_ref: jax.Array | None,
+    conv_weight_buf: jax.Array,
+    weight_sems: jax.Array,
+    per_seq_records_buf: jax.Array | None,
+    per_seq_num_tiles_buf: jax.Array | None,
     sems: jax.Array,
     cfg: config.KDAConfig,
 ) -> None:
@@ -593,6 +612,12 @@ def outer_kernel(
     writes it. A replay tile's flushes wait for their checkpoints' lo plane
     reads and start their checkpoint writes inside its compute.
     """
+    if isinstance(metadata_ref, memory_ref.DecodeSeqRefs):
+        metadata_ref = memory_ref.DecodeMetadataRef(metadata_ref, cfg)
+    elif isinstance(metadata_ref, memory_ref.PerSeqRefs):
+        metadata_ref = memory_ref.build_per_seq_metadata(
+            metadata_ref, per_seq_records_buf, per_seq_num_tiles_buf, cfg
+        )
     # Note (david): the tile loop indexes its VMEM rings as t % 2 and 1 - slot.
     assert cfg.num_buffers == config.NUM_BUFFERS, cfg.num_buffers
     # Note (david): aliased_out_ref aliases out_ref and the state outputs alias
@@ -600,6 +625,21 @@ def outer_kernel(
     # recurrent one); the DMAs go through the other ref of each pair.
     del aliased_out_ref, conv_state_out_ref, recurrent_state_out_ref
     del extra_state_out_refs
+
+    # Keep conv_weight in HBM as [kernel_size, 1, dim_size] and flatten into
+    # conv_weight_buf via one row DMA per tap in the prologue.
+    weight_copies = [
+        pltpu.make_async_copy(
+            weights_ref.conv.weight.at[tap],
+            conv_weight_buf.at[pl.ds(tap, 1)],
+            weight_sems.at[tap],
+        )
+        for tap in range(cfg.kernel_size)
+    ]
+    weights_ref = dataclasses.replace(
+        weights_ref,
+        conv=dataclasses.replace(weights_ref.conv, weight=conv_weight_buf),
+    )
 
     align = config.SUBLANE_ALIGN
     stage_tile = config.STAGE_TILE_ROWS
@@ -808,6 +848,8 @@ def outer_kernel(
         # rows a ragged tile's DMA never writes; 0 * NaN = NaN, so the ring is
         # zeroed once before the first DMA.
         qkv_buf[...] = jnp.zeros(qkv_buf.shape, qkv_buf.dtype)
+        for copy in weight_copies:
+            copy.start()
         # Note (david): tile 0's aligned output window starts below its first
         # row, on rows the BATCHED call already wrote (or on row 0 with delta
         # 0, where nothing is read). Seeding the other slot's head with them
@@ -817,9 +859,18 @@ def outer_kernel(
             out_buf.at[1, pl.ds(0, align)],
             sems.at[config.STREAM_OUT, 1],
         )
-        seed_copy.start()
-        seed_copy.wait()
+        first_delta = metadata_ref.get_record(0, 0).r_base & (align - 1)
+
+        @pl.when(first_delta > 0)
+        def _seed():
+            seed_copy.start()
+            seed_copy.wait()
+
         _start_in(0, 0)
+        for copy in weight_copies:
+            copy.wait()
+        # Fold silu's 0.5 factor into conv_weight once per kernel call.
+        conv_weight_buf[...] = 0.5 * conv_weight_buf[...]
 
     def _tile(tile_idx, prev_window_base):
         slot = lax.rem(tile_idx, config.NUM_BUFFERS)
@@ -951,7 +1002,7 @@ def outer_kernel(
         last_tile = num_tiles - 1
         _wait_out(last_tile, lax.rem(last_tile, config.NUM_BUFFERS))
 
-    if cfg.mode == config.KDAMode.PER_SEQ:
+    if cfg.mode == config.KDAMode.PER_SEQ and cfg.zero_initialize_out:
         # Note (david): no tile owns the output rows past the last real token.
         # Zeroing them here costs one DMA per stage of padded rows, where an
         # aliased zeros_like output would broadcast the whole output (about
@@ -959,9 +1010,10 @@ def outer_kernel(
         # and only wrote rows below pad_start. The last tile's DMA already
         # zeroed up to the next SUBLANE_ALIGN row, so the fill starts on the
         # grid the token-major output requires.
-        fill_start = pl.multiple_of(
-            pl.cdiv(pad_start_ref[0], align) * align, align
-        )
+        pad_start = metadata_ref.refs.query_start_loc[
+            metadata_ref.refs.distribution[2]
+        ]
+        fill_start = pl.multiple_of(pl.cdiv(pad_start, align) * align, align)
         rows_per_fill = cfg.out_window_rows - align
         fill_end = pl.cdiv(cfg.batch_size, align) * align
 
@@ -1482,13 +1534,15 @@ def launch_fused_conv1d_kda(
         assert (
             read_offsets is not None
         ), "read_offsets is required when num_spec_tokens > 0"
-    if read_offsets is None:
-        read_offsets = jnp.zeros((num_seqs,), dtype=jnp.int32)
-    else:
+    if read_offsets is not None:
         read_offsets = read_offsets.astype(jnp.int32)
-    assert read_offsets.shape == (num_seqs,)
+        assert read_offsets.shape == (num_seqs,)
     assert read_state_indices.shape == (num_seqs,)
-    read_state_indices = read_state_indices.astype(state_indices.dtype)
+    seq_lens = seq_lens.astype(jnp.int32)
+    query_start_loc = query_start_loc.astype(jnp.int32)
+    state_indices = state_indices.astype(jnp.int32)
+    distribution = distribution.astype(jnp.int32)
+    read_state_indices = read_state_indices.astype(jnp.int32)
     if replay_state is not None:
         # Note (david): the record buffer moves in whole sublane tiles, and a
         # flushed window writes its records from row 0.
@@ -1574,6 +1628,8 @@ def launch_fused_conv1d_kda(
             beta_is_activated=beta_is_activated,
             replay_window=kernel_replay_window,
             split_checkpoint=replay_window > 0,
+            max_seqs=num_seqs,
+            zero_initialize_out=zero_initialize_out,
             dim_size=dim,
             num_kq_heads=n_kq,
             num_v_heads=n_v,
@@ -1647,19 +1703,15 @@ def launch_fused_conv1d_kda(
     num_v_padding = aligned_num_v_heads - n_v
     b = jnp.pad(b, ((0, 0), (0, num_v_padding))).reshape(batch_size, 1, -1)
 
-    conv_weight = (
-        conv_weight.swapaxes(0, 2).reshape(kernel_size, dim).astype(jnp.float32)
-    )
+    def _pin(state):
+        return pltpu.with_memory_space_constraint(state, pltpu.HBM)
+
+    conv_weight = _pin(conv_weight.swapaxes(0, 2).astype(jnp.float32))
     conv_bias = None if conv_bias is None else conv_bias.astype(jnp.float32)
-    # Note (david): the gate parameters take the gate's [n_v, 1, d_k] layout,
-    # one lane-dense row per head, so the kernel broadcasts them over tokens
-    # for free.
     weights = memory_ref.WeightRefs(
         conv=memory_ref.ConvWeightsRef(weight=conv_weight, bias=conv_bias),
         kda=memory_ref.KDAWeightsRef(
-            a_log=jnp.broadcast_to(
-                a_log.astype(jnp.float32)[:, None, None], (n_v, 1, d_k)
-            ),
+            a_log=a_log.astype(jnp.float32),
             dt_bias=dt_bias.astype(jnp.float32).reshape(n_v, 1, d_k),
         ),
     )
@@ -1667,7 +1719,16 @@ def launch_fused_conv1d_kda(
     smem_spec = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
-    weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
+    weights_spec = memory_ref.WeightRefs(
+        conv=memory_ref.ConvWeightsRef(
+            weight=hbm_spec,
+            bias=None if conv_bias is None else vmem_spec,
+        ),
+        kda=memory_ref.KDAWeightsRef(
+            a_log=smem_spec,
+            dt_bias=vmem_spec,
+        ),
+    )
 
     def _call_kernel(
         in_conv_state: jax.Array,
@@ -1696,32 +1757,34 @@ def launch_fused_conv1d_kda(
         )
         window_size = cfg.window_size
 
-        # Note (david): the metadata is rebuilt for every layer; the compiler
-        # CSEs the copies.
         if mode == config.KDAMode.PER_SEQ:
-            seq_metadata = metadata.compute_per_seq_metadata(
-                cfg=cfg,
+            memory_ref.validate_per_seq_packed_limits(
+                seq_lens.shape[0], cfg.tile_size
+            )
+            seq_metadata = memory_ref.PerSeqRefs(
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
                 state_indices=state_indices,
-                start_seq=distribution[0],
-                end_seq=distribution[-1],
                 read_indices=read_state_indices,
+                distribution=distribution,
             )
         else:
-            seq_metadata = metadata.compute_batched_seq_metadata(
-                cfg=cfg,
+            seq_metadata = memory_ref.DecodeSeqRefs(
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
                 state_indices=state_indices,
                 read_offsets=read_offsets,
-                end_seq=distribution[0],
                 read_indices=read_state_indices,
-                replay_lens=replay_lens,
+                distribution=distribution,
+                replay_lens=(
+                    None
+                    if replay_lens is None
+                    else replay_lens.astype(jnp.int32)
+                ),
             )
         metadata_spec = jax.tree.map(lambda _: smem_spec, seq_metadata)
 
-        num_metadata_leaves = len(seq_metadata)
+        num_metadata_leaves = len(jax.tree.leaves(seq_metadata))
         state_aliases = {
             num_metadata_leaves + CONV_STATE_OPERAND: 1,
             num_metadata_leaves + RECURRENT_STATE_OPERAND: 2,
@@ -1738,19 +1801,6 @@ def launch_fused_conv1d_kda(
             input_output_aliases = state_aliases | {
                 num_metadata_leaves + ALIASED_OUT_OPERAND: 0
             }
-
-        # Note (david): the PER_SEQ kernel zero-fills [pad_start, batch_size),
-        # the output rows no sequence owns; pad_start = batch_size turns the
-        # fill off.
-        if mode != config.KDAMode.PER_SEQ:
-            pad_start = None
-            pad_spec = None
-        elif zero_initialize_out:
-            pad_start = query_start_loc[distribution[-1]].reshape(1)
-            pad_spec = smem_spec
-        else:
-            pad_start = jnp.full((1,), batch_size, jnp.int32)
-            pad_spec = smem_spec
 
         if window_size > 1:
             vmem_fraction = WINDOWED_VMEM_FRACTION
@@ -1773,25 +1823,15 @@ def launch_fused_conv1d_kda(
             else:
                 kernel_metadata[key] = str(leaf)
 
-        # Note (david): unpinned, XLA moves any state that fits its VMEM
-        # budget there and back around each call, the whole buffer however
-        # few slots the call touches (v6e, 65 slots, 32 decoding sequences:
-        # 0.47 ms of a 9.55 ms step on the bf16 records of 24 GDN layers),
-        # and a small conv state placed in VMEM makes the one-slot DMAs
-        # through the slot-minor view move the wrong rows (jax 0.11.2).
-        def _pin(state):
-            return pltpu.with_memory_space_constraint(state, pltpu.HBM)
-
         operands = (
             seq_metadata,
-            qkv,
-            b,
-            g,
+            _pin(qkv),
+            _pin(b),
+            _pin(g),
             _pin(in_conv_state),
             _pin(in_recurrent_state),
-            aliased_out,
+            None if aliased_out is None else _pin(aliased_out),
             weights,
-            pad_start,
         )
         in_specs = (
             metadata_spec,
@@ -1802,7 +1842,6 @@ def launch_fused_conv1d_kda(
             hbm_spec,
             aliased_out_spec,
             weights_spec,
-            pad_spec,
         )
         out_shapes = (out_shape, in_conv_state, in_recurrent_state)
         out_specs = (hbm_spec, hbm_spec, hbm_spec)
@@ -1830,6 +1869,7 @@ def launch_fused_conv1d_kda(
             input_output_aliases=input_output_aliases,
             compiler_params=pltpu.CompilerParams(
                 disable_bounds_checks=True,
+                disable_semaphore_checks=True,
                 vmem_limit_bytes=int(
                     vmem_fraction * tpu_info.vmem_capacity_bytes
                 ),
