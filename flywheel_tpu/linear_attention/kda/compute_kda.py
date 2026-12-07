@@ -35,6 +35,7 @@ NUM_STATE_PHASES = 3
 HALF_WORD_BITS = 16
 LOW_HALF_MASK = (1 << HALF_WORD_BITS) - 1
 LOG2E = 1.0 / math.log(2)
+BANDED_BLOCK_SIZE = config.SUBLANE_ALIGN
 
 
 def profile_scope(name: str) -> contextlib.AbstractContextManager[None]:
@@ -177,7 +178,17 @@ def block_diag(packed: jax.Array, block: int) -> jax.Array:
     if cols == block:
         return packed
     else:
-        lane = jax.lax.broadcasted_iota(jnp.int32, (groups, rows, cols), 2)
+        # On TPU v7x+, bf16 uses 16-row tiling matching int16 masks (saves ~25%
+        # VALU per block_diag); on v6e int32 avoids vmmov overhead.
+        mask_dtype = (
+            jnp.int16
+            if (
+                packed.dtype == jnp.bfloat16
+                and pltpu.get_tpu_info().generation >= 7
+            )
+            else jnp.int32
+        )
+        lane = jax.lax.broadcasted_iota(mask_dtype, (groups, rows, cols), 2)
         lane_block = lane >> (block.bit_length() - 1)
         return jnp.concatenate(
             [
@@ -338,12 +349,18 @@ def invert_triangular_matrix(
             product = product + product_times_power
         return product
 
+    iota_dtype = (
+        jnp.int16
+        if (dtype == jnp.bfloat16 and pltpu.get_tpu_info().generation >= 7)
+        else jnp.int32
+    )
+
     def _lane_iota(rows: int) -> jax.Array:
-        lane = jax.lax.broadcasted_iota(jnp.int32, (groups, rows, cols), 2)
+        lane = jax.lax.broadcasted_iota(iota_dtype, (groups, rows, cols), 2)
         return lane & (chunk - 1) if pack > 1 else lane
 
     def _row_iota(rows: int) -> jax.Array:
-        return jax.lax.broadcasted_iota(jnp.int32, (groups, rows, cols), 1)
+        return jax.lax.broadcasted_iota(iota_dtype, (groups, rows, cols), 1)
 
     def _diagonal_blocks(size: int) -> jax.Array:
         if size == chunk:
@@ -439,16 +456,92 @@ def invert_triangular_matrix(
     return inverse
 
 
+def _cumsum_8(increments_4d: jax.Array) -> jax.Array:
+    """Inclusive cumsum along axis 2 (size 8), in f32."""
+    prefix = increments_4d
+    row = jax.lax.broadcasted_iota(jnp.int32, (1, 1, BANDED_BLOCK_SIZE, 1), 2)
+    for shift in (1, 2, 4):
+        prefix = prefix + jnp.where(
+            row >= shift, pltpu.roll(prefix, shift, 2), 0.0
+        )
+    return prefix
+
+
+def _mxu_row_op_3split(mat_bf16: jax.Array, values_f32: jax.Array) -> jax.Array:
+    """Exact-f32 matrix-vector product mat_bf16 @ values_f32 along axis 1.
+
+    mat_bf16 is [out_rows, chunk] bf16 and values_f32 is [heads, chunk, cols]
+    f32 with BF16_TILE_ROWS <= chunk <= 64 and chunk % BF16_TILE_ROWS == 0.
+    Splits each f32 value into 3 bf16 terms (exact 24-bit mantissa) and pairs
+    adjacent heads along lanes so one [out_rows, 3*chunk] @ [3*chunk, 2*cols]
+    MXU dot computes 2 heads with zero XLU/vrot/vsel.
+    """
+    heads, _, cols = values_f32.shape
+    bf16 = jnp.bfloat16
+    m3 = jnp.concatenate([mat_bf16, mat_bf16, mat_bf16], axis=1)
+    g0 = values_f32.astype(bf16)
+    r1 = values_f32 - g0.astype(jnp.float32)
+    g1 = r1.astype(bf16)
+    g2 = (r1 - g1.astype(jnp.float32)).astype(bf16)
+    rhs = jnp.concatenate([g0, g1, g2], axis=1)
+    outs = []
+    for h0 in range(0, heads, 2):
+        if h0 + 1 < heads:
+            r2 = jnp.concatenate([rhs[h0], rhs[h0 + 1]], axis=-1)
+            o2 = jax.lax.dot(m3, r2, preferred_element_type=jnp.float32)
+            outs.append(o2[:, :cols])
+            outs.append(o2[:, cols:])
+        else:
+            outs.append(
+                jax.lax.dot(m3, rhs[h0], preferred_element_type=jnp.float32)
+            )
+    return jnp.stack(outs, axis=0)
+
+
+def _cumsum_mxu_3split(increments_f32: jax.Array) -> jax.Array:
+    """Exact-f32 inclusive cumsum along axis 1 via paired 3-split MXU dot."""
+    chunk = increments_f32.shape[1]
+    r = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 0)
+    c = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 1)
+    lower = jnp.where(r >= c, 1.0, 0.0).astype(jnp.bfloat16)
+    return _mxu_row_op_3split(lower, increments_f32)
+
+
 def cumsum_rows(increments: jax.Array) -> jax.Array:
-    """Inclusive cumsum along axis 1, accumulated in f32."""
-    # Note (david): a log-depth scan of whole-slab sublane rolls, one XLU
-    # rotate per vreg per level; a row-serial add chain is XLU-shuffle bound
-    # (~500 bundles per 64-token tile on v6e). The roll needs 32-bit lanes,
-    # and the tree order fixes the rounding, so another cumsum need not match
-    # it bitwise.
+    """Inclusive cumsum along axis 1, accumulated in exact f32."""
     dtype = increments.dtype
     prefix_sums = increments.astype(jnp.float32)
     chunk = prefix_sums.shape[1]
+    if (
+        prefix_sums.ndim == 3
+        and BF16_TILE_ROWS <= chunk <= 64
+        and chunk % BF16_TILE_ROWS == 0
+    ):
+        return _cumsum_mxu_3split(prefix_sums).astype(dtype)
+    if (
+        prefix_sums.ndim == 3
+        and chunk > BANDED_BLOCK_SIZE
+        and chunk % BANDED_BLOCK_SIZE == 0
+    ):
+        heads, _, cols = prefix_sums.shape
+        num_strips = chunk // BANDED_BLOCK_SIZE
+        local = _cumsum_8(
+            prefix_sums.reshape(heads, num_strips, BANDED_BLOCK_SIZE, cols)
+        )
+        totals = local[:, :, BANDED_BLOCK_SIZE - 1, :]
+        strip_row = jax.lax.broadcasted_iota(jnp.int32, (1, num_strips, 1), 1)
+        shift = 1
+        while shift < num_strips:
+            totals = totals + jnp.where(
+                strip_row >= shift, pltpu.roll(totals, shift, 1), 0.0
+            )
+            shift *= 2
+        strip_offsets = jnp.where(strip_row >= 1, pltpu.roll(totals, 1, 1), 0.0)
+        return (
+            (local + strip_offsets[:, :, None, :])
+            .reshape(heads, chunk, cols)
+            .astype(dtype)
+        )
     row = jax.lax.broadcasted_iota(jnp.int32, prefix_sums.shape, 1)
     shift = 1
     while shift < chunk:
@@ -460,20 +553,27 @@ def cumsum_rows(increments: jax.Array) -> jax.Array:
 
 
 def fused_transpose_broadcast(
-    values: jax.Array, src_dim: int, dst_dim: int
+    values: jax.Array,
+    src_dim: int,
+    dst_dim: int,
+    dst_size: int | None = None,
+    src_offset: int | jax.Array = 0,
 ) -> jax.Array:
     """Moves axis src_dim of values into its size-1 axis dst_dim.
 
     Axis src_dim of the result has size 1; the masked reduction stays in the
-    dtype of values.
+    dtype of values. When dst_size is set, only indices [src_offset,
+    src_offset + dst_size) are extracted along dst_dim.
     """
     assert values.shape[dst_dim] == 1
     dtype = values.dtype
     mask_dtype = get_mask_dtype(dtype)
     mask_shape = list(values.shape)
-    mask_shape[dst_dim] = mask_shape[src_dim]
+    mask_shape[dst_dim] = mask_shape[src_dim] if dst_size is None else dst_size
     src_iota = jax.lax.broadcasted_iota(mask_dtype, mask_shape, src_dim)
     dst_iota = jax.lax.broadcasted_iota(mask_dtype, mask_shape, dst_dim)
+    if not isinstance(src_offset, int) or src_offset != 0:
+        dst_iota = dst_iota + jnp.asarray(src_offset, dtype=mask_dtype)
     is_same_index = src_iota == dst_iota
     return jnp.where(is_same_index, values, 0).sum(
         axis=src_dim, keepdims=True, dtype=dtype
@@ -523,6 +623,10 @@ def prepare_chunk(
     a_log: jax.Array,
     dt_bias: jax.Array,
     cfg: config.KDAConfig,
+    exp_a_log: jax.Array | None = None,
+    mask_lo: bool = True,
+    mask_hi: bool = True,
+    beta_is_prepared: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Masks one chunk to its real rows [row_lo, row_hi) and derives the gates.
 
@@ -533,38 +637,69 @@ def prepare_chunk(
     cfg.aligned_num_v_heads. row_lo is nonzero only for the pad rows before a
     sequence's first token on the block grid. Returns (q, k, v, g, beta) in
     the compute dtype: q, k, v masked but not normalized, the per-key-channel
-    log decay g shaped like g_chunked, and beta shaped like b_chunked.
+    log2 decay g shaped like g_chunked, and beta shaped like b_chunked.
     """
     assert cfg.mode == config.KDAMode.PER_SEQ
 
-    mask_dtype = get_mask_dtype(cfg.dtypes.compute)
-    token_iota = jax.lax.broadcasted_iota(
-        mask_dtype, (cfg.seq_tile_size, 1, cfg.compute_chunk_size, 1), 2
-    )
-    is_real_token = jnp.logical_and(
-        token_iota >= row_lo.reshape(-1, 1, 1, 1).astype(mask_dtype),
-        token_iota < row_hi.reshape(-1, 1, 1, 1).astype(mask_dtype),
-    )
+    compute = cfg.dtypes.compute
+    mask_dtype = get_mask_dtype(compute)
+    if mask_lo or mask_hi:
+        token_iota = jax.lax.broadcasted_iota(
+            mask_dtype, (cfg.seq_tile_size, 1, cfg.compute_chunk_size, 1), 2
+        )
+        if mask_lo and mask_hi:
+            is_real_token = jnp.logical_and(
+                token_iota >= row_lo.reshape(-1, 1, 1, 1).astype(mask_dtype),
+                token_iota < row_hi.reshape(-1, 1, 1, 1).astype(mask_dtype),
+            )
+        elif mask_lo:
+            is_real_token = token_iota >= row_lo.reshape(-1, 1, 1, 1).astype(
+                mask_dtype
+            )
+        else:
+            is_real_token = token_iota < row_hi.reshape(-1, 1, 1, 1).astype(
+                mask_dtype
+            )
+    else:
+        is_real_token = None
 
     with profile_scope("kda_mask"):
-        q = jnp.where(is_real_token, q_chunked.astype(cfg.dtypes.compute), 0)
-        k = jnp.where(is_real_token, k_chunked.astype(cfg.dtypes.compute), 0)
-        v = jnp.where(is_real_token, v_chunked.astype(cfg.dtypes.compute), 0)
+        q = q_chunked.astype(compute)
+        k = k_chunked.astype(compute)
+        v = v_chunked.astype(compute)
+        if is_real_token is not None:
+            q = jnp.where(is_real_token, q, 0)
+            k = jnp.where(is_real_token, k, 0)
+            v = jnp.where(is_real_token, v, 0)
 
-    b_chunked = b_chunked.astype(cfg.dtypes.compute)
-    g_chunked = g_chunked.astype(cfg.dtypes.compute)
+    b_chunked = b_chunked.astype(compute)
+    g_chunked = g_chunked.astype(compute)
 
-    a_log = a_log[None].astype(cfg.dtypes.compute)
-    dt_bias = dt_bias[None].astype(cfg.dtypes.compute)
+    a_log_cast = a_log[None].astype(compute)
+    exp_a_log_cast = (
+        None if exp_a_log is None else exp_a_log[None].astype(jnp.float32)
+    )
+    dt_bias_cast = dt_bias[None].astype(compute)
 
     with profile_scope("gates"):
-        beta = b_chunked if cfg.beta_is_activated else jax.nn.sigmoid(b_chunked)
-        g = log_decay(g_chunked, a_log, dt_bias, cfg.lower_bound)
-
-        beta = jnp.where(is_real_token, beta, 0)
-        # Note (david): pad rows get log decay 0, a decay of exp(0) = 1, so
-        # they carry the previous state through unchanged.
-        g = jnp.where(is_real_token, g, 0)
+        if beta_is_prepared:
+            beta = b_chunked
+        else:
+            beta = b_chunked if cfg.beta_is_activated else sigmoid(b_chunked)
+        g = log_decay(
+            g_chunked,
+            a_log_cast,
+            dt_bias_cast,
+            cfg.lower_bound,
+            base2=True,
+            exp_a_log=exp_a_log_cast,
+        )
+        if is_real_token is not None:
+            if not beta_is_prepared:
+                beta = jnp.where(is_real_token, beta, 0)
+            # Note (david): pad rows get log decay 0, a decay of exp(0) = 1, so
+            # they carry the previous state through unchanged.
+            g = jnp.where(is_real_token, g, 0)
 
     return q, k, v, g, beta
 
@@ -609,6 +744,7 @@ class ChunkKDA:
         g: jax.Array,
         beta: jax.Array,
         cfg: config.KDAConfig,
+        beta_head_offset: int | jax.Array = 0,
     ) -> None:
         self.cfg = cfg
         self.compute_dtype = cfg.dtypes.compute
@@ -620,28 +756,41 @@ class ChunkKDA:
             k_normed = l2_norm(k_chunked)
         # Note (david): repeating the kq heads over their v heads (GQA) along a
         # non lane / sublane dim is free.
-        k_repeat = jnp.repeat(k_normed, cfg.v_per_kq_head, axis=0)
+        self.k_repeat = jnp.repeat(k_normed, cfg.v_per_kq_head, axis=0)
 
         with profile_scope("g_cumsum"):
-            # Note (david): the per-channel cumsum is lane-dense as is, so no
-            # gate here needs a transpose before its exp.
-            g_cumsum = cumsum_rows(g)
-            self.decay_from_start = jnp.exp(g_cumsum)
-            g_last = g_cumsum[:, -1:]
-            decay_to_end = jnp.exp(g_last - g_cumsum)
-            # Note (david): the state decays per key row, so the chunk decay
-            # exp(G_last) moves to [num_v_heads, kq_head_dim, 1].
-            self.decay_chunk = fused_transpose_broadcast(
-                jnp.exp(g_last), src_dim=2, dst_dim=1
+            # With lower_bound >= -5.0, per-step log2 decay is >= -7.213, so a
+            # 16-row causal diagonal block has max span 15 * 7.213 = 108.2
+            # (< 127 bf16 max) and eliminates the b=8 binary level completely.
+            # Otherwise use 8-row causal diagonal blocks; keep g_cumsum
+            # unclamped (-1e6) so inter-block decays and state recurrence stay
+            # exact, and clamp only the local 8-row diagonal scan at -15.0
+            # (7 * 15 = 105 < 127, 2^-15 = 3e-5) to prevent bf16 exp2 overflow.
+            g_f32 = g.astype(jnp.float32)
+            chunk = self.chunk = cfg.compute_chunk_size
+            self.use_binary_banded = (
+                chunk >= BF16_TILE_ROWS and (chunk & (chunk - 1)) == 0
             )
-            beta_col = fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)[
-                : cfg.num_v_heads
-            ]
+            self.use_16_diag = (
+                self.use_binary_banded
+                and 16 <= chunk <= 64
+                and cfg.lower_bound is not None
+                and cfg.lower_bound >= -5.0
+            )
+            self.diag_b = 16 if self.use_16_diag else BANDED_BLOCK_SIZE
+            self.clamp_diag_scan = (
+                self.use_binary_banded
+                and not self.use_16_diag
+                and (cfg.lower_bound is None or cfg.lower_bound < -10.0)
+            )
+            # Clamp scan input at -140.0 (exp2(-140) = 0 in f32 FTZ) so state
+            # and inter-block decays stay exact while consecutive differences
+            # g_cs[t] - g_cs[t-1] retain precision for the local 8-row block.
+            self.g_cumsum = cumsum_rows(jnp.maximum(g_f32, -140.0))
 
         # Note (david): pair matrices are packed as [groups, chunk, pack *
         # chunk], entry [group, i, p * chunk + j] being head group * pack + p at
         # token pair (i, j); block-diagonal weights keep heads from mixing.
-        chunk = self.chunk = cfg.compute_chunk_size
         pack = self.pack = pack_width(chunk, cfg.num_v_heads)
         groups = self.groups = cfg.num_v_heads // pack
         pair_shape = (groups, chunk, pack * chunk)
@@ -653,58 +802,361 @@ class ChunkKDA:
             col_idx = lane_idx & (chunk - 1) if pack > 1 else lane_idx
             self.is_diagonal = row_idx == col_idx
 
-        # Note (david): bf16 MXU operands pack 16 rows per vreg against f32's 8,
-        # and every cast below sets a rounding boundary of the kernel.
-        bf16 = jnp.bfloat16
+        with profile_scope("l2norm_q"):
+            q_normed = l2_norm(q_chunked, scale=cfg.kq_head_dim**-0.5)
+        self.q_repeat = jnp.repeat(q_normed, cfg.v_per_kq_head, axis=0)
+        if self.use_16_diag:
+            # For 16x16 diagonal blocks (lower_bound >= -5.0), precompute exact
+            # f32 Aqk[i, i] = q_i . k_i so 15-step d_q * (1/d_q) bf16 rounding
+            # never perturbs the main diagonal.
+            qk_diag_kq = jnp.sum(
+                q_normed.astype(jnp.float32) * k_normed.astype(jnp.float32),
+                axis=-1,
+                keepdims=True,
+            )
+            self.qk_diag_repeat = jnp.repeat(
+                qk_diag_kq, cfg.v_per_kq_head, axis=0
+            )
+        else:
+            self.qk_diag_repeat = None
 
-        with profile_scope("k_transpose"):
-            # Note (david): k is transposed here, one f32 XLU transpose per
-            # group, because a transposed dot RHS lowers to vmatpush.xpose at 7
-            # cycles per push against 3.
-            self.k_t = self.transposed(k_repeat)
-            self.k_t_weight = block_diag(self.k_t.astype(bf16), chunk)
-            # Note (david): a per-channel gate cannot be folded in after the
-            # transpose, so k is scaled by exp(G_last - G_j) before its own.
-            self.k_decayed_t = self.transposed(k_repeat * decay_to_end).astype(
+        self.v_chunked = v_chunked
+
+        if self.use_binary_banded:
+            self.beta_col = fused_transpose_broadcast(
+                beta,
+                src_dim=2,
+                dst_dim=0,
+                dst_size=cfg.num_v_heads,
+                src_offset=beta_head_offset,
+            )
+            self.q_decayed_bf16_parts: list[jax.Array] = []
+            self.decay_chunk_row_parts: list[jax.Array] = []
+            self.k_decayed_t_parts: list[jax.Array] = []
+            self.uw_rhs_parts: list[jax.Array] = []
+        else:
+            bf16 = jnp.bfloat16
+            beta_col = beta_to_col(beta, cfg.num_v_heads)
+            self.k_beta = self.k_repeat * beta_col
+            self.v_beta = v_chunked * beta_col
+            decay_from_start = jnp.exp2(self.g_cumsum).astype(
+                self.compute_dtype
+            )
+            self.q_decayed_bf16 = (self.q_repeat * decay_from_start).astype(
                 bf16
             )
-
-        with profile_scope("l2norm_q"):
-            q_normed = l2_norm(q_chunked) * cfg.kq_head_dim**-0.5
-        self.q_repeat = jnp.repeat(q_normed, cfg.v_per_kq_head, axis=0)
-
-        k_beta = k_repeat * beta_col
-        # Note (david): one [v beta | k beta exp(G)] weight raises MXU
-        # utilization when v_head_dim is below the MXU size, and the lane
-        # concat / split is free when v_head_dim is a multiple of the lane
-        # count.
-        self.uw_rhs = jnp.concatenate(
-            [v_chunked * beta_col, k_beta * self.decay_from_start], axis=-1
-        ).astype(bf16)
-        with profile_scope("qk_kk_operands"):
-            self.qk_kk_operands = self.prepare_qk_kk_operands(
-                self.q_repeat, k_beta, k_repeat, g_cumsum
+            g_last = self.g_cumsum[:, -1:]
+            decay_to_end = jnp.exp2(g_last - self.g_cumsum).astype(
+                self.compute_dtype
             )
+            self.decay_chunk_tables = _prep_mxu_col_tables(
+                jnp.exp2(g_last[:, 0]), self.compute_dtype
+            )
+            self.k_t = self.transposed(self.k_repeat.astype(bf16))
+            self.k_t_weight = block_diag(self.k_t, chunk)
+            self.k_decayed_t = self.transposed(
+                (self.k_repeat * decay_to_end).astype(bf16)
+            )
+            self.uw_rhs = jnp.concatenate(
+                [self.v_beta, self.k_beta * decay_from_start], axis=-1
+            ).astype(bf16)
+            with profile_scope("qk_kk_operands"):
+                self.qk_kk_operands = self.prepare_qk_kk_operands(
+                    self.q_repeat, self.k_beta, self.k_repeat, self.g_cumsum
+                )
+
         self.akk_parts: list[jax.Array] = []
         self.aqk_parts: list[jax.Array] = []
         self.num_kkt_groups_done = 0
         self.uw_parts: dict[tuple[int, int], list[jax.Array]] = {}
+        self.state_prev_parts: dict[tuple[int, int], jax.Array] = {}
         self.state_read_parts: dict[
             tuple[int, int], tuple[jax.Array, jax.Array]
         ] = {}
         self.out_parts: dict[tuple[int, int], tuple[jax.Array, jax.Array]] = {}
 
-    def transposed(self, per_head: jax.Array) -> jax.Array:
-        """[num_v_heads, chunk, dim] -> [groups, dim, pack * chunk].
+    def transposed(
+        self, per_head: jax.Array, num_groups: int | None = None
+    ) -> jax.Array:
+        """[num_groups * pack, rows, dim] -> [num_groups, dim, pack * rows].
 
         The pack's per-head transposes sit side by side along lanes.
         """
+        num_g = self.groups if num_groups is None else num_groups
+        rows = per_head.shape[1]
         return jnp.swapaxes(
-            per_head.reshape(self.groups, self.pack, self.chunk, -1).reshape(
-                self.groups, self.pack * self.chunk, -1
+            per_head.reshape(num_g, self.pack, rows, -1).reshape(
+                num_g, self.pack * rows, -1
             ),
             1,
             2,
+        )
+
+    def _kkt_qk_binary_banded(self, lo: int, hi: int) -> None:
+        """Exact causal diagonal + binary MXU Akk / Aqk.
+
+        Decomposes the causal lower triangle into disjoint regions on the MXU
+        with bf16 transposes (zero XLU lane sums):
+        - Diagonal blocks of size diag_b (16 when lower_bound >= -5.0, else 8):
+          factored with strictly causal reference g_ref = G[diag_b * m] in ONE
+          stacked MXU dot, reusing the local cumsum from ChunkKDA.__init__.
+        - Binary levels b = diag_b, 2*diag_b, ..., chunk // 2: half-row stacked
+          MXU dots using exp2(-|g_b - g_ref|), sharing k * decay_b between LHS
+          query half and full-lane bf16 RHS (zero lane rolls).
+        Multiplies beta into Akk once at the end, and builds q_decayed_bf16,
+        decay_chunk, k_decayed_t and uw_rhs immediately so q_repeat, k_repeat
+        and decay_from_start do not stay live across tinv.
+        """
+        num_g = hi - lo
+        chunk = self.chunk
+        half = chunk // 2
+        pack = self.pack
+        hs = self.value_head_slice(lo, hi)
+        num_h = num_g * pack
+        key_dim = self.cfg.kq_head_dim
+        num_strips = chunk // BANDED_BLOCK_SIZE
+        bf16 = jnp.bfloat16
+
+        q_s = self.q_repeat[hs].astype(jnp.float32)
+        k_s = self.k_repeat[hs].astype(jnp.float32)
+        q_bf16 = q_s.astype(bf16)
+        k_bf16 = k_s.astype(bf16)
+        beta_s = self.beta_col[hs].astype(jnp.float32)
+        g_cs = self.g_cumsum[hs]
+
+        pair_cols = pack * chunk
+        row_full = jax.lax.broadcasted_iota(jnp.int32, (1, chunk, pair_cols), 1)
+        lane_full = jax.lax.broadcasted_iota(
+            jnp.int32, (1, chunk, pair_cols), 2
+        )
+        col_full = lane_full & (chunk - 1) if pack > 1 else lane_full
+
+        def _pack_col_vec(vec: jax.Array) -> jax.Array:
+            per_head = vec.reshape(num_g, pack, chunk, 1)
+            if pack == 1:
+                return jnp.broadcast_to(
+                    per_head[:, 0], (num_g, chunk, pair_cols)
+                )
+            lane_head = lane_full >> (chunk.bit_length() - 1)
+            packed = per_head[:, pack - 1]
+            for p in reversed(range(pack - 1)):
+                packed = jnp.where(lane_head == p, per_head[:, p], packed)
+            return packed
+
+        # 1. Diagonal blocks (16x16 when lower_bound >= -5.0, else 8x8) in ONE
+        #    stacked MXU dot with strictly causal reference G[diag_b * m]. Keep
+        #    d_q / d_k multiplies in f32 so bf16 rounding never perturbs the
+        #    diagonal; 16x16 blocks add exact f32 q_i . k_i in state().
+        diag_b = self.diag_b
+        diag_shift = diag_b.bit_length() - 1
+        g_blk = g_cs.reshape(num_h, chunk // diag_b, diag_b, key_dim)
+        if self.clamp_diag_scan:
+            # Clamp only the local 8-row diagonal scan at -15.0 (row 0 = 0 so
+            # G[8m+r] - G[8m] stays in [-105, 0], bf16 overflow-free) while
+            # keeping g_cs unclamped for binary levels and state recurrence.
+            row_in_blk = jax.lax.broadcasted_iota(
+                jnp.int32, (1, 1, diag_b, 1), 2
+            )
+            g_step = jnp.where(
+                row_in_blk == 0,
+                0.0,
+                jnp.maximum(g_blk - pltpu.roll(g_blk, 1, 2), -15.0),
+            )
+            g_diag_rel = _cumsum_8(g_step).reshape(num_h, chunk, key_dim)
+        else:
+            g_diag_rel = (g_blk - g_blk[:, :, :1, :]).reshape(
+                num_h, chunk, key_dim
+            )
+        d_q = jnp.exp2(g_diag_rel)
+        d_k = jnp.exp2(-g_diag_rel)
+        if self.use_16_diag:
+            lhs_kd = pack_lanes(
+                (k_s * d_q).astype(bf16).reshape(num_g, pack, chunk, key_dim)
+            )
+            lhs_qd = pack_lanes(
+                (q_s * d_q).astype(bf16).reshape(num_g, pack, chunk, key_dim)
+            )
+            rhs_kd = block_diag(
+                self.transposed((k_s * d_k).astype(bf16), num_g), chunk
+            )
+        else:
+            d_q_bf16 = d_q.astype(bf16)
+            d_k_bf16 = d_k.astype(bf16)
+            lhs_kd = pack_lanes(
+                (k_bf16 * d_q_bf16).reshape(num_g, pack, chunk, key_dim)
+            )
+            lhs_qd = pack_lanes(
+                (q_bf16 * d_q_bf16).reshape(num_g, pack, chunk, key_dim)
+            )
+            rhs_kd = block_diag(
+                self.transposed(k_bf16 * d_k_bf16, num_g), chunk
+            )
+        kkt_d, aqk_d = stacked_dots([lhs_kd, lhs_qd], rhs_kd)
+
+        same_diag = (row_full >> diag_shift) == (col_full >> diag_shift)
+        kkt_full = jnp.where(same_diag & (row_full > col_full), kkt_d, 0.0)
+        if self.qk_diag_repeat is not None:
+            # For 16x16 diagonal blocks, exact f32 q_i . k_i * v_new[i] is
+            # added in state(), so aqk_full stays strictly lower triangular.
+            aqk_full = jnp.where(same_diag & (row_full > col_full), aqk_d, 0.0)
+        else:
+            aqk_full = jnp.where(same_diag & (row_full >= col_full), aqk_d, 0.0)
+
+        # 2. Binary levels b = diag_b, ..., chunk // 2 (half-row LHS, full-lane
+        #    bf16 RHS -> zero lane rolls; k_dec_b shared between LHS & RHS).
+        #    Once b >= BF16_TILE_ROWS (16), pack aqk into 16-row bf16 slabs
+        #    (aqk feeds bf16 MXU directly with no beta multiply) while keeping
+        #    kkt in f32 until beta_packed multiply for negative-eigenvalue
+        #    stability.
+        use_bf16_aqk_slabs = chunk % BF16_TILE_ROWS == 0
+        kkt_strips = [
+            kkt_full[:, s * BANDED_BLOCK_SIZE : (s + 1) * BANDED_BLOCK_SIZE]
+            for s in range(num_strips)
+        ]
+        aqk_strips = [
+            aqk_full[:, s * BANDED_BLOCK_SIZE : (s + 1) * BANDED_BLOCK_SIZE]
+            for s in range(num_strips)
+        ]
+        aqk_slabs: list[jax.Array] | None = None
+        col_strip = col_full[:, :1, :]
+        col_slab = (
+            col_strip.astype(jnp.int16)
+            if (use_bf16_aqk_slabs and pltpu.get_tpu_info().generation >= 7)
+            else col_strip
+        )
+
+        q_decays_first: list[jax.Array] = []
+        k_decays_last: list[jax.Array] = []
+
+        b = diag_b
+        while b <= half:
+            if use_bf16_aqk_slabs and aqk_slabs is None and b >= BF16_TILE_ROWS:
+                aqk_slabs = [
+                    jnp.concatenate(
+                        [aqk_strips[2 * s], aqk_strips[2 * s + 1]], axis=1
+                    ).astype(bf16)
+                    for s in range(chunk // BF16_TILE_ROWS)
+                ]
+            num_blocks = chunk // (2 * b)
+            b_shift = b.bit_length() - 1
+            g_b = g_cs.reshape(num_h, num_blocks, 2, b, key_dim)
+            g_ref = g_b[:, :, 0:1, b - 1 : b, :]
+            # g_cs is non-increasing, so -|g_b - g_ref| equals g_ref - g_b on
+            # the key half and g_b - g_ref on the query half with zero select.
+            decay_b = jnp.exp2(-jnp.abs(g_b - g_ref))
+            q_decay_b = decay_b[:, :, 1]
+            k_decay_b = decay_b[:, :, 0]
+            q_decays_first.append(q_decay_b[:, 0])
+            k_decays_last.append(k_decay_b[:, num_blocks - 1])
+
+            decay_b_bf16 = decay_b.astype(bf16)
+            k_dec_b = k_bf16 * decay_b_bf16.reshape(num_h, chunk, key_dim)
+            k_qry_b = k_dec_b.reshape(num_h, num_blocks, 2, b, key_dim)[
+                :, :, 1
+            ].reshape(num_h, half, key_dim)
+            q_qry_b = (
+                q_bf16.reshape(num_h, num_blocks, 2, b, key_dim)[:, :, 1]
+                * decay_b_bf16[:, :, 1]
+            ).reshape(num_h, half, key_dim)
+
+            lhs_stacked = pack_lanes(
+                jnp.concatenate([k_qry_b, q_qry_b], axis=1).reshape(
+                    num_g, pack, chunk, key_dim
+                )
+            )
+            rhs_kb = block_diag(self.transposed(k_dec_b, num_g), chunk)
+            out_stacked = batched_matmul(lhs_stacked, rhs_kb)
+            kkt_b, aqk_b = jnp.split(out_stacked, 2, axis=1)
+            strips_per_b = b // BANDED_BLOCK_SIZE
+            col_blk = col_strip >> b_shift
+            for m in range(num_blocks):
+                dest_strip_base = (2 * m + 1) * strips_per_b
+                col_mask = (
+                    col_strip < b if num_blocks == 1 else (col_blk == 2 * m)
+                )
+                for sub in range(strips_per_b):
+                    dst_s = dest_strip_base + sub
+                    r_lo = m * b + sub * BANDED_BLOCK_SIZE
+                    r_hi = r_lo + BANDED_BLOCK_SIZE
+                    kkt_strips[dst_s] = jnp.where(
+                        col_mask, kkt_b[:, r_lo:r_hi], kkt_strips[dst_s]
+                    )
+                    if aqk_slabs is None:
+                        aqk_strips[dst_s] = jnp.where(
+                            col_mask, aqk_b[:, r_lo:r_hi], aqk_strips[dst_s]
+                        )
+            if aqk_slabs is not None:
+                aqk_b_bf16 = aqk_b.astype(bf16)
+                slabs_per_b = b // BF16_TILE_ROWS
+                col_blk_s = col_slab >> b_shift
+                for m in range(num_blocks):
+                    dest_slab_base = (2 * m + 1) * slabs_per_b
+                    col_mask_s = (
+                        col_slab < b
+                        if num_blocks == 1
+                        else (col_blk_s == 2 * m)
+                    )
+                    for sub in range(slabs_per_b):
+                        dst_s = dest_slab_base + sub
+                        r_lo = m * b + sub * BF16_TILE_ROWS
+                        r_hi = r_lo + BF16_TILE_ROWS
+                        aqk_slabs[dst_s] = jnp.where(
+                            col_mask_s,
+                            aqk_b_bf16[:, r_lo:r_hi],
+                            aqk_slabs[dst_s],
+                        )
+            b *= 2
+
+        beta_packed = beta_s if pack == 1 else _pack_col_vec(beta_s)
+        self.akk_parts.append(jnp.concatenate(kkt_strips, axis=1) * beta_packed)
+        if aqk_slabs is not None:
+            self.aqk_parts.append(jnp.concatenate(aqk_slabs, axis=1))
+        else:
+            # state_out only consumes aqk in bf16; cast now to halve live vregs
+            # across tinv, uw, and state.
+            self.aqk_parts.append(
+                jnp.concatenate(aqk_strips, axis=1)
+                .astype(self.compute_dtype)
+                .astype(bf16)
+            )
+
+        # 3. Reconstruct decay_from_start and decay_to_end reusing
+        #    q_decays_first and k_decays_last (only diag_b-row boundary exp2s).
+        p_fwd = jnp.exp2(g_cs[:, :diag_b])
+        fwd_parts = [p_fwd]
+        last_fwd = p_fwd[:, -1:]
+        for q_dec_first in q_decays_first:
+            block_fwd = q_dec_first * last_fwd
+            fwd_parts.append(block_fwd)
+            last_fwd = block_fwd[:, -1:]
+        decay_from_start_s = jnp.concatenate(fwd_parts, axis=1)
+
+        g_last = g_cs[:, -1:]
+        p_bwd = jnp.exp2(g_last - g_cs[:, chunk - diag_b :])
+        bwd_parts = [p_bwd]
+        b_cur = diag_b
+        for k_dec_last in k_decays_last:
+            ref_row = chunk - b_cur - 1
+            factor = jnp.exp2(g_last - g_cs[:, ref_row : ref_row + 1])
+            bwd_parts.append(k_dec_last * factor)
+            b_cur *= 2
+        decay_to_end_s = jnp.concatenate(list(reversed(bwd_parts)), axis=1)
+
+        self.q_decayed_bf16_parts.append(
+            q_bf16 * decay_from_start_s.astype(bf16)
+        )
+        self.decay_chunk_row_parts.append(jnp.exp2(g_last[:, 0]))
+        self.k_decayed_t_parts.append(
+            self.transposed((k_s * decay_to_end_s).astype(bf16), num_g)
+        )
+        self.uw_rhs_parts.append(
+            jnp.concatenate(
+                [
+                    self.v_chunked[hs] * beta_s,
+                    (k_s * decay_from_start_s) * beta_s,
+                ],
+                axis=-1,
+            ).astype(bf16)
         )
 
     def prepare_qk_kk_operands(
@@ -714,29 +1166,7 @@ class ChunkKDA:
         k: jax.Array,
         g_cumsum: jax.Array,
     ) -> list[tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
-        """Decayed q / k operands whose masked dots sum to Aqk and Akk.
-
-        q, k_beta = beta * k, k and g_cumsum are [heads, chunk, K]. Every causal
-        pair (i, j) is covered once, at one level of the block hierarchy
-        1 | 4 | 16 | ... | chunk, by a dot of
-
-            q_decayed = q * exp(G_i - G_ref)
-            k_beta_decayed = beta * k * exp(G_i - G_ref)
-            k_decayed_t = (k * exp(G_ref - G_j))^T
-
-        with G_ref the last row of the key's sub-chunk. Returns per dot
-        (q_decayed, k_beta_decayed, k_decayed_t, is_pair_in_dot): operands
-        [groups, chunk, pack * K] bf16, the block-diagonal weight [groups,
-        pack * K, pack * chunk] bf16, and the mask [1, chunk, pack * chunk] of
-        the pairs the dot contributes.
-        """
-        # Note (david): a per-channel gate does not factor out of the dot.
-        # Splitting at G_ref keeps both exponents nonpositive on contributing
-        # pairs, since j <= ref <= i and exact prefix sums of g <= 0 are
-        # non-increasing, whereas exp(-G_j) alone can overflow even when the
-        # gated product is small. Unused exponents are zeroed before the exp.
-        # Gathering only the masked rows would halve the streamed rows but
-        # gains just ~7% end to end (not MXU-stream bound) for a harder read.
+        """Fallback hierarchical operands for non-power-of-2 chunk sizes."""
         chunk, pack = self.chunk, self.pack
         heads, _, key_dim = q.shape
         bf16 = jnp.bfloat16
@@ -768,11 +1198,9 @@ class ChunkKDA:
         for sub_chunk_size, block_size in itertools.pairwise(level_sizes):
             is_bottom_level = sub_chunk_size == 1
             if is_bottom_level:
-                # Note (david): the bottom level's exponent is 0, so its weight
-                # is plain k.
                 k_decayed_t = self.k_t_weight
             else:
-                k_decayed = k * jnp.exp(
+                k_decayed = k * jnp.exp2(
                     _g_reference(sub_chunk_size, sub_chunk_size - 1) - g_cumsum
                 )
                 k_decayed_t = block_diag(
@@ -789,10 +1217,6 @@ class ChunkKDA:
                 row, block_size
             ) == _block_index(col, block_size)
             num_sub_chunks = block_size // sub_chunk_size
-            # Note (david): higher levels cover only pairs across sub-chunks,
-            # so their last key sub-chunk has no later query sub-chunk; the
-            # bottom level also covers i == j, so every causal pair appears
-            # once.
             num_key_sub_chunks = (
                 num_sub_chunks if is_bottom_level else num_sub_chunks - 1
             )
@@ -814,7 +1238,7 @@ class ChunkKDA:
                 g_ref = _g_reference(
                     block_size, sub_chunk_size * (key_sub_chunk_idx + 1) - 1
                 )
-                decay = jnp.exp(
+                decay = jnp.exp2(
                     jnp.where(is_valid_query_row, g_cumsum - g_ref, 0)
                 )
                 q_decayed = pack_lanes(
@@ -839,6 +1263,10 @@ class ChunkKDA:
         if hi <= lo:
             return
         with profile_scope("kkt_qk"):
+            if self.use_binary_banded:
+                self._kkt_qk_binary_banded(lo, hi)
+                self.num_kkt_groups_done = hi
+                return
             for operand_idx, (
                 q_decayed,
                 k_beta_decayed,
@@ -865,21 +1293,42 @@ class ChunkKDA:
         fill(slot, num_slots) runs after each dot of the inversion chain.
         """
         self.kkt_qk()
+        if self.use_binary_banded:
+            self.q_decayed_bf16 = jnp.concatenate(
+                self.q_decayed_bf16_parts, axis=0
+            )
+            self.decay_chunk_tables = _prep_mxu_col_tables(
+                jnp.concatenate(self.decay_chunk_row_parts, axis=0),
+                self.compute_dtype,
+            )
+            self.k_decayed_t = jnp.concatenate(self.k_decayed_t_parts, axis=0)
+            self.uw_rhs = jnp.concatenate(self.uw_rhs_parts, axis=0)
         with profile_scope("kkt_gate"):
             # Note (david): Akk and Aqk arrive gated and lower triangular, so
             # only Akk's k_i . k_i diagonal gives way to T's unit diagonal.
-            akk = jnp.concatenate(self.akk_parts, axis=0).astype(
-                self.compute_dtype
+            # Keep t_in in compute_dtype so invert_triangular_matrix preserves
+            # f32 accumulation while still running MXU dots in bf16.
+            akk_cat = jnp.concatenate(self.akk_parts, axis=0)
+            t_in = jnp.where(
+                self.is_diagonal,
+                jnp.array(1, dtype=self.compute_dtype),
+                akk_cat.astype(self.compute_dtype),
             )
-            t_matrix = jnp.where(self.is_diagonal, 1, akk)
 
         with profile_scope("tinv"):
-            self.t_inv = invert_triangular_matrix(t_matrix, self.pack, fill)
+            self.t_inv = invert_triangular_matrix(t_in, self.pack, fill).astype(
+                jnp.bfloat16
+            )
 
         with profile_scope("qk_gate"):
-            self.aqk = jnp.concatenate(self.aqk_parts, axis=0).astype(
-                self.compute_dtype
-            )
+            if self.use_binary_banded:
+                self.aqk = jnp.concatenate(self.aqk_parts, axis=0)
+            else:
+                self.aqk = (
+                    jnp.concatenate(self.aqk_parts, axis=0)
+                    .astype(self.compute_dtype)
+                    .astype(jnp.bfloat16)
+                )
 
     def value_head_slice(self, lo: int, hi: int) -> slice:
         """Value heads of head groups [lo, hi)."""
@@ -889,7 +1338,7 @@ class ChunkKDA:
         """u = T^-1 (v beta) and w = T^-1 (k beta exp(G)) of groups [lo, hi)."""
         with profile_scope("uw"):
             uw_concat = dot_per_block(
-                self.t_inv[lo:hi].astype(jnp.bfloat16),
+                self.t_inv[lo:hi],
                 self.uw_rhs[self.value_head_slice(lo, hi)],
                 self.chunk,
             ).astype(self.compute_dtype)
@@ -897,44 +1346,60 @@ class ChunkKDA:
                 uw_concat, [self.cfg.v_head_dim], axis=-1
             )
 
-    def state(self, state_prev: jax.Array, lo: int, hi: int) -> None:
+    def state(
+        self,
+        state_prev: jax.Array | Callable[[int, int], jax.Array],
+        lo: int,
+        hi: int,
+    ) -> None:
         """Reads the incoming state S for groups [lo, hi), after their uw.
 
-        out_inter = q exp(G) @ S and v_new = u - w @ S share S's weight push.
+        state_prev may be a full [num_v_heads, d_k, d_v] array or a lazy slice
+        loader (head_start, num_heads) -> [num_heads, d_k, d_v] so incoming
+        state is not loaded and spilled before kkt_qk / tinv finish.
         """
         bf16 = jnp.bfloat16
         head_slice = self.value_head_slice(lo, hi)
-        self.state_prev = state_prev
+        if callable(state_prev):
+            state_slice = state_prev(lo * self.pack, (hi - lo) * self.pack)
+        else:
+            state_slice = state_prev[head_slice]
+        self.state_prev_parts[(lo, hi)] = state_slice
         with profile_scope("state"):
             u, w = self.uw_parts[(lo, hi)]
-            q_decayed = (
-                self.q_repeat[head_slice] * self.decay_from_start[head_slice]
-            )
             # Note (david): only the MXU copy of S is bf16; state_out decays the
             # original S.
             state_reads = batched_matmul(
-                jnp.concatenate([w, q_decayed], axis=1).astype(bf16),
-                state_prev[head_slice].astype(bf16),
+                jnp.concatenate(
+                    [w.astype(bf16), self.q_decayed_bf16[head_slice]], axis=1
+                ),
+                state_slice.astype(bf16),
             )
             w_state, out_inter = jnp.split(state_reads, 2, axis=1)
-            # Note (david): the residual is formed in the compute dtype before
-            # it is rounded to bf16.
-            v_new = (u - w_state.astype(self.compute_dtype)).astype(bf16)
+            v_new_f32 = u - w_state.astype(self.compute_dtype)
+            if self.qk_diag_repeat is not None:
+                out_inter = out_inter + self.qk_diag_repeat[head_slice].astype(
+                    out_inter.dtype
+                ) * v_new_f32.astype(out_inter.dtype)
+            v_new = v_new_f32.astype(bf16)
             self.state_read_parts[(lo, hi)] = (out_inter, v_new)
 
-    def state_out(self, lo: int, hi: int) -> None:
+    def state_out(
+        self,
+        lo: int,
+        hi: int,
+        on_final_state: Callable[[int, jax.Array], None] | None = None,
+    ) -> None:
         """Outgoing state and output of groups [lo, hi), after their state.
 
         S_out = exp(G_last) S + sum_j (k_j exp(G_last - G_j))^T v_new_j, with
         exp(G_last) per key row, and out_i = out_inter_i
         + sum_{j <= i} Aqk[i, j] v_new_j.
         """
-        bf16 = jnp.bfloat16
-        head_slice = self.value_head_slice(lo, hi)
         with profile_scope("state_out"):
             out_inter, v_new = self.state_read_parts[(lo, hi)]
             k_decayed_t = self.k_decayed_t[lo:hi]
-            aqk_operand = self.aqk[lo:hi].astype(bf16)
+            aqk_operand = self.aqk[lo:hi]
             # Note (david): both dots take the weight v_new, so they run as one
             # dot with a stacked LHS against blockdiag(v_new_h), pushing the
             # pack's weights once rather than once per head. A head is a whole
@@ -957,34 +1422,66 @@ class ChunkKDA:
             state_update, out_intra = stacked_dots(
                 [k_decayed_t, aqk_operand], v_new_block_diag
             )
-            state = self.state_prev[head_slice] * self.decay_chunk[
-                head_slice
-            ] + unpack_lanes(state_update, self.pack)
+            d_v = self.cfg.v_head_dim
+            h_start = lo * self.pack
+            h_end = hi * self.pack
+            decay_chunk = jnp.stack(
+                [
+                    _mxu_col_bcast(
+                        self.decay_chunk_tables[h // MXU_COL_BLOCK],
+                        h % MXU_COL_BLOCK,
+                        d_v,
+                        self.compute_dtype,
+                    )
+                    for h in range(h_start, h_end)
+                ],
+                axis=0,
+            )
+            state = self.state_prev_parts[
+                (lo, hi)
+            ] * decay_chunk + unpack_lanes(state_update, self.pack)
             out = out_inter + unpack_lanes(out_intra, self.pack)
-            self.out_parts[(lo, hi)] = (out, state)
+            if on_final_state is not None:
+                on_final_state(h_start, state)
+                self.out_parts[(lo, hi)] = (out, None)  # type: ignore[assignment]
+            else:
+                self.out_parts[(lo, hi)] = (out, state)
 
 
 def run_pipelined(
-    chunks: list[ChunkKDA],
-    state_prev: jax.Array,
-) -> tuple[list[jax.Array], jax.Array]:
+    chunks: list[ChunkKDA | Callable[[], ChunkKDA]],
+    state_prev: jax.Array | Callable[[int, int], jax.Array],
+    on_chunk_out: Callable[[int, jax.Array], None] | None = None,
+    on_final_state: Callable[[int, jax.Array], None] | None = None,
+) -> tuple[list[jax.Array], jax.Array | None]:
     """Runs consecutive chunks of one sequence with their phases interleaved.
 
-    Returns every chunk's out [num_v_heads, chunk, v_head_dim] and the final
-    state [num_v_heads, kq_head_dim, v_head_dim].
+    Entries of `chunks` may be ChunkKDA instances or zero-arg factories built
+    lazily just before their kkt_qk phase. `state_prev` may be a lazy slice
+    loader (head_start, num_heads) -> state_slice so incoming state is not
+    loaded until chunk 0's state phase. When `on_final_state` is given, the
+    last chunk writes each head-group slice directly without materializing the
+    full outgoing state in registers.
     """
-    # Note (david): chunk c's tinv chain waits ~200 cycles between dependent
-    # rounds and the MXU issues in program order, so its gaps take chunk
-    # c + 1's kkt / qk dots, finished one round early so the next chain never
-    # waits on them, and chunk c - 1's uw, state and state_out, each phase
-    # sliced by head group so a dependent phase sits rounds behind. Callers
-    # emit every chunk's conv1d first, so chunk c + 1's norms and transposes
-    # already cover the XLU when the first gap opens.
     chunk_outputs: list[jax.Array] = []
-    state_carry = state_prev
+    state_carry: jax.Array | Callable[[int, int], jax.Array] | None = state_prev
+    resolved: list[ChunkKDA | None] = [
+        c if isinstance(c, ChunkKDA) else None for c in chunks
+    ]
+
+    def _get_chunk(idx: int) -> ChunkKDA:
+        ch = resolved[idx]
+        if ch is None:
+            factory = chunks[idx]
+            assert callable(factory)
+            ch = factory()
+            resolved[idx] = ch
+        return ch
+
+    num_chunks = len(chunks)
 
     def _build_state_steps(
-        chunk: ChunkKDA, num_slots: int
+        chunk: ChunkKDA, chunk_idx: int, num_slots: int
     ) -> list[Callable[[], None]]:
         num_pieces = max(1, num_slots // NUM_STATE_PHASES)
         group_bounds = sorted({
@@ -992,19 +1489,22 @@ def run_pipelined(
             for piece in range(num_pieces + 1)
         })
         group_ranges = list(itertools.pairwise(group_bounds))
-        state_steps = [
-            functools.partial(chunk.uw, lo, hi) for lo, hi in group_ranges
-        ]
-        # Note (david): the incoming state is bound now, since _finish_chunk
-        # rebinds state_carry.
-        state_steps += [
-            functools.partial(chunk.state, state_carry, lo, hi)
-            for lo, hi in group_ranges
-        ]
-        state_steps += [
-            functools.partial(chunk.state_out, lo, hi)
-            for lo, hi in group_ranges
-        ]
+        is_last = chunk_idx == num_chunks - 1
+        final_cb = on_final_state if is_last else None
+        # Order state steps depth-first per piece (uw -> state -> state_out)
+        # so u, w, v_new, and state_prev are consumed immediately instead of
+        # spilling across sibling head-group pieces while keeping the exact
+        # same tinv gap-filling schedule.
+        assert state_carry is not None
+        state_steps: list[Callable[[], None]] = []
+        for lo, hi in group_ranges:
+            state_steps.append(functools.partial(chunk.uw, lo, hi))
+            state_steps.append(
+                functools.partial(chunk.state, state_carry, lo, hi)
+            )
+            state_steps.append(
+                functools.partial(chunk.state_out, lo, hi, final_cb)
+            )
 
         def _finish_chunk() -> None:
             nonlocal state_carry
@@ -1012,31 +1512,35 @@ def run_pipelined(
             assert (
                 sum(hi - lo for lo, hi in done_ranges) == chunk.groups
             ), done_ranges
-            chunk_outputs.append(
-                jnp.concatenate(
-                    [
-                        chunk.out_parts[group_range][0]
-                        for group_range in done_ranges
-                    ],
-                    axis=0,
-                )
-            )
-            state_carry = jnp.concatenate(
+            chunk_out = jnp.concatenate(
                 [
-                    chunk.out_parts[group_range][1]
+                    chunk.out_parts[group_range][0]
                     for group_range in done_ranges
                 ],
                 axis=0,
             )
+            if on_chunk_out is not None:
+                on_chunk_out(chunk_idx, chunk_out)
+            else:
+                chunk_outputs.append(chunk_out)
+            if final_cb is not None:
+                state_carry = None
+            else:
+                state_carry = jnp.concatenate(
+                    [
+                        chunk.out_parts[group_range][1]
+                        for group_range in done_ranges
+                    ],
+                    axis=0,
+                )
 
         return state_steps + [_finish_chunk]
 
-    chunks[0].kkt_qk()
-    for chunk_idx, chunk in enumerate(chunks):
-        previous_chunk = chunks[chunk_idx - 1] if chunk_idx > 0 else None
-        next_chunk = (
-            chunks[chunk_idx + 1] if chunk_idx + 1 < len(chunks) else None
-        )
+    _get_chunk(0).kkt_qk()
+    for chunk_idx in range(num_chunks):
+        chunk = _get_chunk(chunk_idx)
+        previous_chunk = _get_chunk(chunk_idx - 1) if chunk_idx > 0 else None
+        has_next = chunk_idx + 1 < num_chunks
         pending_state_steps: list[Callable[[], None]] | None = None
         pending_kkt_groups: list[int] = []
 
@@ -1052,11 +1556,12 @@ def run_pipelined(
                     pending_state_steps = []
                 else:
                     pending_state_steps = _build_state_steps(
-                        previous_chunk, num_slots
+                        previous_chunk, chunk_idx - 1, num_slots
                     )
-                if next_chunk is not None and num_slots > 1:
+                if has_next and num_slots > 1:
+                    next_groups = _get_chunk(chunk_idx + 1).groups
                     pending_kkt_groups = sorted({
-                        piece * next_chunk.groups // (num_slots - 1)
+                        piece * next_groups // (num_slots - 1)
                         for piece in range(num_slots)
                     })[1:]
                 else:
@@ -1064,7 +1569,7 @@ def run_pipelined(
             if pending_state_steps:
                 pending_state_steps.pop(0)()
             if pending_kkt_groups:
-                next_chunk.kkt_qk(pending_kkt_groups.pop(0))
+                _get_chunk(chunk_idx + 1).kkt_qk(pending_kkt_groups.pop(0))
 
         chunk.tinv(_fill)
         # Note (david): a chain without gaps never calls _fill, so the previous
@@ -1073,15 +1578,17 @@ def run_pipelined(
             remaining_state_steps = pending_state_steps
         elif previous_chunk is not None:
             remaining_state_steps = _build_state_steps(
-                previous_chunk, NUM_STATE_PHASES
+                previous_chunk, chunk_idx - 1, NUM_STATE_PHASES
             )
         else:
             remaining_state_steps = []
         for step in remaining_state_steps:
             step()
-        if next_chunk is not None:
-            next_chunk.kkt_qk()
-    for step in _build_state_steps(chunks[-1], NUM_STATE_PHASES):
+        if has_next:
+            _get_chunk(chunk_idx + 1).kkt_qk()
+    for step in _build_state_steps(
+        _get_chunk(num_chunks - 1), num_chunks - 1, NUM_STATE_PHASES
+    ):
         step()
     return chunk_outputs, state_carry
 
@@ -1098,6 +1605,7 @@ def chunked_kda(
     a_log: jax.Array,
     dt_bias: jax.Array,
     cfg: config.KDAConfig,
+    exp_a_log: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Chunked KDA over [seq, num_heads, chunk, head_dim] inputs.
 
@@ -1117,6 +1625,7 @@ def chunked_kda(
         a_log,
         dt_bias,
         cfg,
+        exp_a_log=exp_a_log,
     )
 
     seq_outs = []
@@ -1191,6 +1700,58 @@ def recurrent_kda_per_seq(
             window_states.append(state)
 
     return jnp.concatenate(token_outs, axis=0), jnp.stack(window_states, axis=0)
+
+
+MXU_COL_BLOCK = BF16_TILE_ROWS
+
+
+def _prep_mxu_col_tables(
+    rows: jax.Array, compute_dtype: jnp.dtype
+) -> list[jax.Array]:
+    """Prepare transposed bf16 tables for row-to-col broadcast on MXU.
+
+    rows is [num_heads, d_k]. In f32 compute mode, splits each value into 2
+    bf16 terms (16-bit mantissa, ~3e-5 relative accuracy) and transposes blocks
+    of 16 heads into [d_k, 32] bf16; in bf16 mode, transposes [d_k, 16] bf16.
+    """
+    block = MXU_COL_BLOCK
+    num_heads = rows.shape[0]
+    is_bf16 = jnp.dtype(compute_dtype) == jnp.bfloat16
+    rows_f32 = rows.astype(jnp.float32)
+    tables = []
+    for h0 in range(0, num_heads, block):
+        chunk = rows_f32[h0 : min(h0 + block, num_heads)]
+        pad = block - chunk.shape[0]
+        if pad:
+            chunk = jnp.pad(chunk, ((0, pad), (0, 0)))
+        if is_bf16:
+            tables.append(jnp.transpose(chunk.astype(jnp.bfloat16)))
+        else:
+            c0 = chunk.astype(jnp.bfloat16)
+            c1 = (chunk - c0.astype(jnp.float32)).astype(jnp.bfloat16)
+            tables.append(jnp.transpose(jnp.concatenate([c0, c1], axis=0)))
+    return tables
+
+
+def _mxu_col_bcast(
+    table: jax.Array,
+    local_head: int,
+    d_v: int,
+    compute_dtype: jnp.dtype,
+) -> jax.Array:
+    """Broadcast head local_head of table to [d_k, d_v] via one MXU dot."""
+    block = MXU_COL_BLOCK
+    idx = jax.lax.broadcasted_iota(jnp.int32, (block, 1), 0)
+    m = (idx == local_head).astype(jnp.bfloat16)
+    if jnp.dtype(compute_dtype) == jnp.bfloat16:
+        mask = jnp.broadcast_to(m, (block, d_v))
+    else:
+        mask = jnp.broadcast_to(
+            jnp.concatenate([m, m], axis=0), (2 * block, d_v)
+        )
+    return jax.lax.dot(table, mask, preferred_element_type=jnp.float32).astype(
+        compute_dtype
+    )
 
 
 def recurrent_kda(

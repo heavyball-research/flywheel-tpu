@@ -165,6 +165,10 @@ def inner_kernel(
                 carry_conv_scratch_ref=carry_conv_scratch_ref,
                 carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
                 cfg=cfg,
+                load_recurrent=(
+                    cfg.mode != config.KDAMode.PER_SEQ
+                    or cfg.num_compute_chunks == 1
+                ),
             )
         )
 
@@ -395,7 +399,8 @@ def inner_kernel(
     assert cfg.mode == config.KDAMode.PER_SEQ
     halo_rows = compute_conv1d.HALO_ROWS
     compute_chunk = cfg.compute_chunk_size
-    used_rows = delta + real_sizes[0]
+    seq_record = metadata_ref.get_record(p_id, 0)
+    used_rows = delta + seq_record.r_size
     tap_select = compute_conv1d.tap_select_matrix(
         compute_chunk, cfg.kernel_size
     )
@@ -411,12 +416,7 @@ def inner_kernel(
         )
         tail_ref[...] = jnp.where(tail_rows < used_rows, tail_ref[...], 0)
 
-    with profile_scope("halo"):
-        initial_halo = compute_conv1d.make_halo(
-            prev_conv[0], delta, qkv_slot_ref.at[0, pl.ds(0, halo_rows)], cfg
-        )
-
-    def _chunk_front(chunk_idx, halo):
+    def _chunk_front(chunk_idx, halo, cw, cb):
         qkv_view = chunk_qkv_view(qkv_slot_ref, chunk_idx, cfg)
         row_lo = jnp.where(chunk_idx == 0, delta, 0)
         row_hi = jnp.clip(
@@ -426,8 +426,8 @@ def inner_kernel(
             qkv_out = compute_conv1d.causal_conv1d_static(
                 qkv_view_ref=qkv_view,
                 halo=halo,
-                conv_weight=conv_weight,
-                conv_bias=conv_bias,
+                conv_weight=cw,
+                conv_bias=cb,
                 cfg=cfg,
                 tap_select=tap_select,
             )
@@ -451,8 +451,10 @@ def inner_kernel(
             qkv_vreg=qkv_out, g_vreg=g_chunk, b_vmem_ref=b_chunk_ref, cfg=cfg
         )
 
-    def _run_chunk(chunk_idx, halo, recurrent_state):
-        row_lo, row_hi, qkv_out, next_halo = _chunk_front(chunk_idx, halo)
+    def _run_chunk(chunk_idx, halo, recurrent_state, cw, cb, al, db, exp_al):
+        row_lo, row_hi, qkv_out, next_halo = _chunk_front(
+            chunk_idx, halo, cw, cb
+        )
         with profile_scope("load_act"):
             q, k, v, b, g = _load_act(chunk_idx, qkv_out)
         out, recurrent_ckpt = compute_kda.chunked_kda(
@@ -464,9 +466,10 @@ def inner_kernel(
             b_chunked=b,
             g_chunked=g,
             state_prev=recurrent_state,
-            a_log=a_log,
-            dt_bias=dt_bias,
+            a_log=al,
+            dt_bias=db,
             cfg=cfg,
+            exp_a_log=exp_al,
         )
         with profile_scope("store_out"):
             store_out_rows(
@@ -479,41 +482,94 @@ def inner_kernel(
         return conv_ckpt, next_halo, recurrent_ckpt
 
     if cfg.num_compute_chunks == 1:
+        with profile_scope("halo"):
+            initial_halo = compute_conv1d.make_halo(
+                prev_conv[0],
+                delta,
+                qkv_slot_ref.at[0, pl.ds(0, halo_rows)],
+                cfg,
+            )
+        exp_a_log = jnp.exp(a_log.astype(jnp.float32))
         conv_ckpt, _, recurrent_ckpt = _run_chunk(
-            0, initial_halo, prev_recurrent
+            0,
+            initial_halo,
+            prev_recurrent,
+            conv_weight,
+            conv_bias,
+            a_log,
+            dt_bias,
+            exp_a_log,
         )
         _store_states(conv_ckpt, recurrent_ckpt)
         return
 
     num_active_chunks = pl.cdiv(used_rows, compute_chunk)
 
-    def _chunk_step(chunk_idx, carry):
-        # Note (david): each chunk rebuilds the conv state from its block rows
-        # and halo, so the carried one is only read after the loop.
-        halo, _, recurrent_state = carry
-        conv_ckpt, next_halo, recurrent_ckpt = _run_chunk(
-            chunk_idx, halo, recurrent_state
-        )
-        return next_halo, conv_ckpt[:, -1], recurrent_ckpt[:, -1]
-
     def _full_tile():
-        chunks = []
-        halo = initial_halo
-        for chunk_idx in range(cfg.num_compute_chunks):
-            row_lo, row_hi, qkv_out, next_halo = _chunk_front(chunk_idx, halo)
-            prev_halo, halo = halo, next_halo
+        last_chunk_idx = cfg.num_compute_chunks - 1
+
+        def _static_conv_state():
+            last_halo = chunk_qkv_view(qkv_slot_ref, last_chunk_idx, cfg)[
+                0, compute_chunk - halo_rows : compute_chunk, :
+            ]
+            return last_halo[halo_rows - cfg.prev_kernel_size :].astype(
+                jnp.float32
+            )
+
+        def _ragged_conv_state():
+            last_row_hi = jnp.clip(
+                used_rows - last_chunk_idx * compute_chunk, 0, compute_chunk
+            )
+            prev_halo = chunk_qkv_view(qkv_slot_ref, last_chunk_idx - 1, cfg)[
+                0, compute_chunk - halo_rows : compute_chunk, :
+            ]
+            return compute_conv1d.conv_state_on_grid(
+                chunk_qkv_view(qkv_slot_ref, last_chunk_idx, cfg),
+                prev_halo,
+                last_row_hi,
+                cfg,
+            )
+
+        with profile_scope("halo"):
+            initial_halo = compute_conv1d.make_halo(
+                prev_conv[0],
+                delta,
+                qkv_slot_ref.at[0, pl.ds(0, halo_rows)],
+                cfg,
+            )
+        exp_a_log = jnp.exp(a_log.astype(jnp.float32))
+
+        def _chunk_halo(chunk_idx: int) -> jax.Array:
+            if chunk_idx == 0:
+                return initial_halo
+            return chunk_qkv_view(qkv_slot_ref, chunk_idx - 1, cfg)[
+                0, compute_chunk - halo_rows : compute_chunk, :
+            ]
+
+        def _make_chunk(chunk_idx: int) -> compute_kda.ChunkKDA:
+            row_lo, row_hi, qkv_out, _ = _chunk_front(
+                chunk_idx, _chunk_halo(chunk_idx), conv_weight, conv_bias
+            )
             with profile_scope("load_act"):
                 q, k, v, b, g = _load_act(chunk_idx, qkv_out)
             q, k, v, g, beta = compute_kda.prepare_chunk(
-                row_lo, row_hi, q, k, v, b, g, a_log, dt_bias, cfg
+                row_lo,
+                row_hi,
+                q,
+                k,
+                v,
+                b,
+                g,
+                a_log,
+                dt_bias,
+                cfg,
+                exp_a_log=exp_a_log,
+                mask_lo=(chunk_idx == 0),
+                mask_hi=(chunk_idx == last_chunk_idx),
             )
-            chunks.append(
-                compute_kda.ChunkKDA(q[0], k[0], v[0], g[0], beta[0], cfg)
-            )
-        chunk_outs, recurrent_state = compute_kda.run_pipelined(
-            chunks, prev_recurrent[0]
-        )
-        for chunk_idx, chunk_out in enumerate(chunk_outs):
+            return compute_kda.ChunkKDA(q[0], k[0], v[0], g[0], beta[0], cfg)
+
+        def _on_chunk_out(chunk_idx: int, chunk_out: jax.Array) -> None:
             with profile_scope("store_out"):
                 store_out_rows(
                     out_slot_ref,
@@ -525,16 +581,44 @@ def inner_kernel(
                     cfg,
                 )
 
-        def _static_conv_state():
-            return halo[halo_rows - cfg.prev_kernel_size :].astype(jnp.float32)
-
-        def _ragged_conv_state():
-            return compute_conv1d.conv_state_on_grid(
-                chunk_qkv_view(qkv_slot_ref, cfg.num_compute_chunks - 1, cfg),
-                prev_halo,
-                row_hi,
-                cfg,
+        def _load_state_full(local_h: int, n_h: int) -> jax.Array:
+            return vmem_ldst.load_recurrent_state_slice(
+                metadata_ref=metadata_ref,
+                p_id=p_id,
+                recurrent_slot_ref=recurrent_in_ref,
+                carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+                head_start=local_h,
+                num_heads=n_h,
+                cfg=cfg,
             )
+
+        def _store_final_state_full(
+            local_h: int, state_slice: jax.Array
+        ) -> None:
+            h_ds = pl.ds(local_h, state_slice.shape[0])
+            with profile_scope("state_store"):
+                if cfg.split_checkpoint:
+                    hi_p, lo_p = compute_kda.split_checkpoint_planes(
+                        state_slice
+                    )
+                    recurrent_out_ref[0, 0, 0, h_ds] = hi_p
+                    recurrent_out_ref[0, 0, 1, h_ds] = lo_p
+                else:
+                    recurrent_out_ref[0, 0, h_ds] = state_slice.astype(
+                        recurrent_out_ref.dtype
+                    )
+                if carry_recurrent_scratch_ref is not None:
+                    carry_recurrent_scratch_ref[0, h_ds] = state_slice
+
+        compute_kda.run_pipelined(
+            [
+                functools.partial(_make_chunk, c)
+                for c in range(cfg.num_compute_chunks)
+            ],
+            _load_state_full,
+            on_chunk_out=_on_chunk_out,
+            on_final_state=_store_final_state_full,
+        )
 
         with profile_scope("conv_state"):
             conv_ckpt = lax.cond(
@@ -542,14 +626,53 @@ def inner_kernel(
                 _static_conv_state,
                 _ragged_conv_state,
             )
-        _store_states(conv_ckpt[None, None], recurrent_state[None, None])
+        with profile_scope("state_store"):
+            conv_out_ref[...] = conv_ckpt[None, None].astype(conv_out_ref.dtype)
+            if carry_conv_scratch_ref is not None:
+                carry_conv_scratch_ref[...] = conv_ckpt[None]
 
     def _tail_tile():
+        with profile_scope("load_states"):
+            tail_prev_recurrent = vmem_ldst.load_recurrent_state_slice(
+                metadata_ref=metadata_ref,
+                p_id=p_id,
+                recurrent_slot_ref=recurrent_in_ref,
+                carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+                head_start=0,
+                num_heads=cfg.num_v_heads,
+                cfg=cfg,
+            )[None]
+
+        with profile_scope("halo"):
+            tail_initial_halo = compute_conv1d.make_halo(
+                prev_conv[0],
+                delta,
+                qkv_slot_ref.at[0, pl.ds(0, halo_rows)],
+                cfg,
+            )
+        exp_al = jnp.exp(a_log.astype(cfg.dtypes.compute))
+
+        def _chunk_step(chunk_idx, carry):
+            # Note (david): each chunk rebuilds the conv state from its block
+            # rows and halo, so the carried one is only read after the loop.
+            halo, _, recurrent_state = carry
+            conv_ckpt, next_halo, recurrent_ckpt = _run_chunk(
+                chunk_idx,
+                halo,
+                recurrent_state,
+                conv_weight,
+                conv_bias,
+                a_log,
+                dt_bias,
+                exp_al,
+            )
+            return next_halo, conv_ckpt[:, -1], recurrent_ckpt[:, -1]
+
         _, conv_state, recurrent_state = lax.fori_loop(
             0,
             num_active_chunks,
             _chunk_step,
-            (initial_halo, prev_conv, prev_recurrent),
+            (tail_initial_halo, prev_conv, tail_prev_recurrent),
         )
         _store_states(conv_state[:, None], recurrent_state[:, None])
 
