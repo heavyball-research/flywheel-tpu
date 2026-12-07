@@ -104,10 +104,14 @@ UNION_PAGE = 256
 UNION_FILL_SLOTS = CHUNK_SLOTS
 NUM_INDEX_BUFFERS = 2
 NUM_TOKEN_BITMAPS = 2
+# Note (deepolar): the union's DMA semaphores in one flat array, one for the
+# union copies: the top-k, union and gather call holds every phase's
+# semaphores at once, which one unused semaphore put past v6e's 128 bytes
+# of SparseCore sync flags.
 SEM_INDEX = 0
-SEM_BITMAP = 1
-SEM_UNION = 2
-NUM_UNION_SEMS = 3
+SEM_BITMAP = SEM_INDEX + NUM_INDEX_BUFFERS
+SEM_UNION = SEM_BITMAP + NUM_TOKEN_BITMAPS
+NUM_UNION_SEMS = SEM_UNION + 1
 UNION_UNROLL = 4
 TOPK_UNION_GATHER = "dsa_topk_union_gather"
 # Note (david): the phases of the top-k, union and gather call run one after
@@ -143,6 +147,7 @@ def union_scratch_shapes(
     union_slots: int,
     num_slabs: int,
     max_seqlen_k: int,
+    num_index_buffers: int = NUM_INDEX_BUFFERS,
 ) -> tuple[tuple[int, ...], ...]:
     """The shapes of the union kernel's int32 VMEM scratch, in UnionRefs
     order."""
@@ -150,7 +155,7 @@ def union_scratch_shapes(
     unions_per_worker = pl.cdiv(num_unions, num_union_workers())
     return (
         (unions_per_worker * UNION_WORDS,),
-        (NUM_INDEX_BUFFERS, union_tokens, top_k),
+        (num_index_buffers, union_tokens, top_k),
         (NUM_TOKEN_BITMAPS, bitmap_rows(num_slabs), NUM_LANES),
         (pl.cdiv(max_seqlen_k, lanes) * lanes,),
         (union_slots,),
@@ -167,12 +172,31 @@ def union_vmem_words(
     union_slots: int,
     num_slabs: int,
     max_seqlen_k: int,
+    num_index_buffers: int = NUM_INDEX_BUFFERS,
 ) -> int:
     """Subcore VMEM words of the union kernel's scratch."""
     shapes = union_scratch_shapes(
-        num_unions, union_tokens, top_k, union_slots, num_slabs, max_seqlen_k
+        num_unions,
+        union_tokens,
+        top_k,
+        union_slots,
+        num_slabs,
+        max_seqlen_k,
+        num_index_buffers,
     )
     return sum(math.prod(shape) for shape in shapes)
+
+
+def union_index_buffers(*sizes: int) -> int:
+    """The union kernel's index buffers at the sizes union_vmem_words takes:
+    NUM_INDEX_BUFFERS, or one where they do not fit a subcore's VMEM."""
+    # Note (deepolar): a v6e subcore holds 64K words, which the second index
+    # buffer passes at 16K positions and top_k 2048. With one, the next
+    # union's index rows load after the union instead of under it. The
+    # routing rule (union_fits) still prices NUM_INDEX_BUFFERS.
+    if union_vmem_words(*sizes) <= sparse_core_vmem_words():
+        return NUM_INDEX_BUFFERS
+    return 1
 
 
 class UnionRefs(NamedTuple):
@@ -235,6 +259,13 @@ class UnionWorker:
         self.rows_per_token = refs.bitmap_vmem.shape[1]
         self.lanes = num_lanes
         self.num_vectors = top_k // num_lanes
+        self.num_index_buffers = refs.index_vmem.shape[0]
+        # Note (deepolar): on chips without MXU accumulators (v6e) a worker
+        # waits each of its copies right after it starts it. On jax 0.11.2 +
+        # libtpu 0.0.50, a v6e SparseCore with a union's copies in flight
+        # halted at random while the union attention loaded HBM. v7x keeps
+        # its copies in flight.
+        self.waits_each_copy = not pltpu.get_tpu_info().num_accumulators
         self.lane = lax.broadcasted_iota(jnp.int32, (num_lanes,), 0)
 
     def row_vector(self, local_union) -> jax.Array:
@@ -255,7 +286,7 @@ class UnionWorker:
         return pltpu.make_async_copy(
             indices_hbm.at[row],
             self.refs.index_vmem.at[buffer, token],
-            self.refs.sems.at[SEM_INDEX, buffer],
+            self.refs.sems.at[SEM_INDEX + buffer],
         )
 
     def index_copies(self, local_union, *, is_start: bool) -> None:
@@ -264,12 +295,14 @@ class UnionWorker:
         refs = self.refs
         row = self.row_vector(local_union)
         num_tokens = row[UNION_NUM_TOKENS]
-        buffer = lax.rem(local_union, NUM_INDEX_BUFFERS)
+        buffer = lax.rem(local_union, self.num_index_buffers)
 
         @pl.loop(0, num_tokens)
         def _token(token):
+            wait = self.index_copy(refs.indices_hbm, 0, buffer, token).wait
             if not is_start:
-                self.index_copy(refs.indices_hbm, 0, buffer, token).wait()
+                if not self.waits_each_copy:
+                    wait()
                 return
             index_row = row[UNION_INDEX_ROW] + token
             pl.when(index_row >= 0)(
@@ -285,13 +318,15 @@ class UnionWorker:
                     token,
                 ).start
             )
+            if self.waits_each_copy:
+                wait()
 
     def bitmap_copy(self, token_row, slot):
         rows = self.rows_per_token
         return pltpu.make_async_copy(
             self.refs.bitmap_vmem.at[slot],
             self.refs.bitmap_hbm.at[pl.ds(token_row * rows, rows)],
-            self.refs.sems.at[SEM_BITMAP, slot],
+            self.refs.sems.at[SEM_BITMAP + slot],
         )
 
     def union_copy(self, local_union, page):
@@ -301,7 +336,7 @@ class UnionWorker:
             self.refs.union_hbm.at[
                 pl.ds(first_slot + page * UNION_PAGE, UNION_PAGE)
             ],
-            self.refs.sems.at[SEM_UNION, 0],
+            self.refs.sems.at[SEM_UNION],
         )
 
     def selected(self, buffer, token, vector, position):
@@ -369,13 +404,17 @@ class UnionWorker:
         def _token(token, carry):
             size, num_issued = carry
             slot = lax.rem(num_issued, NUM_TOKEN_BITMAPS)
-            pl.when(num_issued >= NUM_TOKEN_BITMAPS)(
-                self.bitmap_copy(first_token, slot).wait
-            )
+            if not self.waits_each_copy:
+                pl.when(num_issued >= NUM_TOKEN_BITMAPS)(
+                    self.bitmap_copy(first_token, slot).wait
+                )
             size = self.assign_union_indices(
                 buffer, token, first_position + token, size, slot
             )
-            self.bitmap_copy(first_token + token, slot).start()
+            copy = self.bitmap_copy(first_token + token, slot)
+            copy.start()
+            if self.waits_each_copy:
+                copy.wait()
             return size, num_issued + 1
 
         return lax.fori_loop(0, num_tokens, _token, (jnp.int32(0), num_issued))
@@ -392,7 +431,10 @@ class UnionWorker:
 
         @pl.loop(0, num_pages)
         def _page(page):
-            self.union_copy(local_union, page).start()
+            copy = self.union_copy(local_union, page)
+            copy.start()
+            if self.waits_each_copy:
+                copy.wait()
 
         row = self.row_vector(local_union)
         num_tokens = row[UNION_NUM_TOKENS]
@@ -427,6 +469,9 @@ class UnionWorker:
         return num_pages
 
     def wait_union(self, num_pages):
+        if self.waits_each_copy:
+            return
+
         @pl.loop(0, num_pages)
         def _page(page):
             self.union_copy(0, page).wait()
@@ -447,16 +492,23 @@ class UnionWorker:
     def run_union(self, num_local, local_union, carry):
         num_issued, num_pages = carry
         _, num_tokens, first_position = self.union_row(local_union)
-        buffer = lax.rem(local_union, NUM_INDEX_BUFFERS)
-        pl.when(local_union + 1 < num_local)(
-            functools.partial(self.index_copies, local_union + 1, is_start=True)
+        buffer = lax.rem(local_union, self.num_index_buffers)
+        start_next = functools.partial(
+            pl.when(local_union + 1 < num_local),
+            functools.partial(
+                self.index_copies, local_union + 1, is_start=True
+            ),
         )
+        if self.num_index_buffers > 1:
+            start_next()
         self.index_copies(local_union, is_start=False)
         self.mark_owners(buffer, num_tokens, first_position)
         # Note (david): the union stage is free once the union before's
         # pages have left; they leave while this union marks.
         self.wait_union(num_pages)
         size, num_issued = self.unite(local_union, buffer, num_issued)
+        if self.num_index_buffers == 1:
+            start_next()
         return num_issued, self.finish_union(local_union, size)
 
     def run(self, num_local) -> None:
@@ -470,13 +522,14 @@ class UnionWorker:
             (jnp.int32(0), jnp.int32(0)),
         )
         self.wait_union(num_pages)
-        wait_last_copies(
-            num_issued,
-            NUM_TOKEN_BITMAPS,
-            lambda issued: self.bitmap_copy(
-                0, lax.rem(issued, NUM_TOKEN_BITMAPS)
-            ).wait(),
-        )
+        if not self.waits_each_copy:
+            wait_last_copies(
+                num_issued,
+                NUM_TOKEN_BITMAPS,
+                lambda issued: self.bitmap_copy(
+                    0, lax.rem(issued, NUM_TOKEN_BITMAPS)
+                ).wait(),
+            )
 
         @pl.loop(0, num_local)
         def _store(local_union):
@@ -643,7 +696,7 @@ def union_plan(
         shape.num_slabs,
         shape.max_seqlen_k,
     )
-    scratch_shapes = union_scratch_shapes(
+    sizes = (
         slots,
         shape.union_tokens,
         top_k,
@@ -651,6 +704,7 @@ def union_plan(
         shape.num_slabs,
         shape.max_seqlen_k,
     )
+    scratch_shapes = union_scratch_shapes(*sizes, union_index_buffers(*sizes))
     sparse_core = pltpu.get_tpu_info().sparse_core
     body = functools.partial(
         union_kernel,
@@ -666,9 +720,7 @@ def union_plan(
     )
     scratch_types = (
         *(pltpu.VMEM(scratch, jnp.int32) for scratch in scratch_shapes),
-        pltpu.SemaphoreType.DMA(
-            (NUM_UNION_SEMS, max(NUM_INDEX_BUFFERS, NUM_TOKEN_BITMAPS))
-        ),
+        pltpu.SemaphoreType.DMA((NUM_UNION_SEMS,)),
     )
     return SparseCorePlan(body, out_type, scratch_types)
 
@@ -956,9 +1008,15 @@ def check_union_operands(
     lanes = pltpu.get_tpu_info().sparse_core.num_lanes
     max_size = union_tokens * top_k
     needed_slots = max_size + UNION_FILL_SLOTS
-    vmem_words = union_vmem_words(
-        num_unions, union_tokens, top_k, union_slots, num_slabs, max_seqlen_k
+    sizes = (
+        num_unions,
+        union_tokens,
+        top_k,
+        union_slots,
+        num_slabs,
+        max_seqlen_k,
     )
+    vmem_words = union_vmem_words(*sizes, union_index_buffers(*sizes))
     if table_remainder:
         raise ValueError(
             "The union table must hold whole blocks of a count row and"
