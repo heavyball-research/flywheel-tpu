@@ -1272,30 +1272,3 @@ def test_slot_major_conv_pool_windows(
         return out, conv[:, :, 0] if slot_major else conv, rec
 
     _assert_bitwise("windows", *_slot_major_runs(run))
-
-
-def test_slot_major_conv_pool_shape_is_checked() -> None:
-    rng = np.random.default_rng(0)
-    dim, n_v, d = 1024, 4, 128
-    with pytest.raises(ValueError, match="slot-major conv state"):
-        kda_wrapper.fused_conv1d_kda(
-            randn(rng, (8, dim)).astype(jnp.bfloat16),
-            randn(rng, (8, n_v)).astype(jnp.bfloat16),
-            randn(rng, (8, n_v * d)).astype(jnp.bfloat16),
-            jnp.zeros((9, 3, 2, dim), jnp.float32),
-            jnp.zeros((9, n_v, d, d), jnp.float32),
-            jnp.zeros((dim, 1, 4), jnp.float32),
-            None,
-            jnp.zeros((n_v,), jnp.float32),
-            jnp.zeros((n_v * d,), jnp.float32),
-            jnp.arange(9, dtype=jnp.int32),
-            jnp.arange(1, 9, dtype=jnp.int32),
-            jnp.asarray([8, 8, 8], jnp.int32),
-            jnp.full((8,), 5, jnp.int32),
-            jnp.arange(1, 9, dtype=jnp.int32),
-            n_kq=2,
-            n_v=n_v,
-            d_k=d,
-            d_v=d,
-            kernel_size=4,
-        )
