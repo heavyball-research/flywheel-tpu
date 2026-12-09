@@ -50,6 +50,12 @@ MASK = -1e30
 # A row of at most this many tokens in one kv block takes a 128-key anchor
 # and finishes in its block's step (see _kernel).
 SHORT_ROW = 4096
+# Note (deepolar): the causal grid's two int32 pair tables sit in SMEM next
+# to the scalars Mosaic keeps there. Half of the 1 MiB a core has is the
+# bound; a call over it raises, and dispatch keeps it on the q-major kernels
+# (one query head of a 1M-token causal row on 2048 tiles is 131328 pairs).
+SMEM_BYTES_PER_PAIR = 8
+MAX_SCHEDULE_BYTES = 512 * 1024
 NT_DIMS = (((1,), (1,)), ((), ()))  # a @ b^T
 TN_DIMS = (((0,), (0,)), ((), ()))  # a^T @ b
 
@@ -85,8 +91,10 @@ def _kernel(
     if compact:
         # Note (deepolar): a causal grid walks only the live (query tile, kv
         # block) pairs listed in qi_ref / kj_ref; a grid over every pair spent
-        # a step on each block above the diagonal.
-        t = pl.program_id(1)
+        # a step on each block above the diagonal. The tables hold one query
+        # head's pairs, walked once per head of the group (grid axis 1), and
+        # i is that head's tile, which is all q_start needs.
+        t = pl.program_id(2)
         i, j = qi_ref[t], kj_ref[t]
     else:
         i, j = pl.program_id(1), pl.program_id(2)
@@ -218,9 +226,11 @@ def _kernel(
         # the state before it, raising a query's anchor only when its chunk
         # max passes it by more than tau, so every exp2 stays <= 2^tau. It
         # is rare, so it runs as a rolled loop over replay_rows keys and
-        # replay_lanes queries at a time. Full-width f32 temporaries here
-        # took VMEM from the common path: at block_q 8192 that path ran 2.7x
-        # slower with the replay compiled in, even though it never ran.
+        # replay_lanes queries at a time; replay_lanes divides block_q,
+        # so the steps cover every query of the tile. Full-width f32
+        # temporaries here took VMEM from the common path: at block_q 8192
+        # that path ran 2.7x slower with the replay compiled in, even though
+        # it never ran.
         sum_ref[write, 0:1, :] = sum_ref[read, 0:1, :]
         acc_ref[write] = acc_ref[read]
         lanes = replay_lanes
@@ -326,6 +336,84 @@ def _kernel(
         pl.when(j == last_block)(finish)
 
 
+def choose_tiles(sq, skv, d, causal, vmem, blocks=(None, None, None, None)):
+    """(block_q, block_kv, block_kv_compute, block_kv_inner) of a call; a
+    None entry of blocks takes the default."""
+    block_q, block_kv, block_kv_compute, block_kv_inner = blocks
+    # Note (deepolar): defaults are the fastest tiles measured on v6e by
+    # kernel device time: long non-causal rows amortize the per-step cost
+    # over wide query tiles, causal rows keep block_q == block_kv for the
+    # diagonal split (one block per row up to 16K, below). A tile halves
+    # while padding the sequence to it would add more than 1/16 (Wan 2.1 at
+    # 480p, 32760 tokens: 8192 -> 4096).
+    #
+    # With 64 MiB of VMEM (v7x) the tiles shrink: at head_dim 128 a 8192
+    # query tile ran 2.6x slower than 4096 (Wan 1.3B, 61.8 vs 23.4 ms;
+    # head_dim 64 kept 8192), and a whole 16K causal row did not fit.
+    small_vmem = vmem < 96 * 1024 * 1024
+    wide_q = 4096 if small_vmem and d > 64 else 8192
+    default = (2048, 2048, 512, 256) if causal else (wide_q, 2048, 1024, 512)
+
+    def fit(n, tile):
+        while tile > 128 and -(-n // tile) * tile * 16 > n * 17:
+            tile //= 2
+        return tile
+
+    bq = block_q or fit(sq, default[0])
+    bkv = block_kv or fit(skv, default[1])
+    if causal and not (block_q or block_kv):
+        bq = bkv = min(bq, bkv)
+        # Note (deepolar): up to 16K tokens a causal row is one diagonal
+        # block (one grid step per query head), which beat every multi-block
+        # tiling on v6e: 32 heads, 4K 488 -> 329 us, 8K 1473 -> 1054 us,
+        # 16K 4943 -> 4333 us. Larger diagonal blocks run out of VMEM, and
+        # tiles over 2048 with several kv blocks per row ran 3-6x slower.
+        # Short rows take 512-key softmax chunks (1K 66.8 -> 56.3 us).
+        whole = -(-sq // 512) * 512 if sq > 512 else -(-sq // 128) * 128
+        if whole <= (8192 if small_vmem else 16384):
+            bq = bkv = whole
+            default = default[:3] + ((512,) if whole <= 2048 else default[3:])
+    fkv = min(block_kv_compute or default[2], bkv)
+    fin = min(block_kv_inner or default[3], fkv)
+    if bkv % fkv or fkv % fin:
+        raise ValueError(f"{bkv=} {fkv=} {fin=} must nest.")
+    return bq, bkv, fkv, fin
+
+
+def live_pairs(sq_pad, skv, bq, bkv, causal):
+    """The (query tile, kv block) pairs of one query head that hold a
+    visible key, in grid order."""
+    last = (skv - 1) // bkv
+    return [
+        (i, j)
+        for i in range(sq_pad // bq)
+        for j in range(
+            1 + (min(last, (i * bq + bq - 1) // bkv) if causal else last)
+        )
+    ]
+
+
+def replay_fragment(bq):
+    """Query lanes per replay step: the widest of 2048 down to 128 that
+    divides block_q, so the steps cover the whole query tile."""
+    lanes = 2048
+    while bq % lanes:
+        lanes //= 2
+    return lanes
+
+
+def schedule_bytes(seqlen_q, seqlen_kv, head_dim, causal, vmem=None):
+    """SMEM bytes of the causal pair tables of a call with the default
+    tiles; 0 when the kernel runs the plain grid."""
+    vmem = vmem or default_vmem()
+    bq, bkv, _, _ = choose_tiles(seqlen_q, seqlen_kv, head_dim, causal, vmem)
+    sq_pad = -(-seqlen_q // bq) * bq
+    num_pairs = len(live_pairs(sq_pad, seqlen_kv, bq, bkv, causal))
+    if num_pairs == (sq_pad // bq) * (1 + (seqlen_kv - 1) // bkv):
+        return 0
+    return num_pairs * SMEM_BYTES_PER_PAIR
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -373,44 +461,15 @@ def kvmajor_attention(
         )
     scale = 1.0 / math.sqrt(d) if softmax_scale is None else softmax_scale
     group = hq // hkv
-    # Note (deepolar): defaults are the fastest tiles measured on v6e by
-    # kernel device time: long non-causal rows amortize the per-step cost
-    # over wide query tiles, causal rows keep block_q == block_kv for the
-    # diagonal split (one block per row up to 16K, below). A tile halves
-    # while padding the sequence to it would add more than 1/16 (Wan 2.1 at
-    # 480p, 32760 tokens: 8192 -> 4096).
-    #
-    # With 64 MiB of VMEM (v7x) the tiles shrink: at head_dim 128 a 8192
-    # query tile ran 2.6x slower than 4096 (Wan 1.3B, 61.8 vs 23.4 ms;
-    # head_dim 64 kept 8192), and a whole 16K causal row did not fit.
     vmem = vmem_limit_bytes or default_vmem()
-    small_vmem = vmem < 96 * 1024 * 1024
-    wide_q = 4096 if small_vmem and d > 64 else 8192
-    default = (2048, 2048, 512, 256) if causal else (wide_q, 2048, 1024, 512)
-
-    def fit(n, tile):
-        while tile > 128 and -(-n // tile) * tile * 16 > n * 17:
-            tile //= 2
-        return tile
-
-    bq = block_q or fit(sq, default[0])
-    bkv = block_kv or fit(skv, default[1])
-    if causal and not (block_q or block_kv):
-        bq = bkv = min(bq, bkv)
-        # Note (deepolar): up to 16K tokens a causal row is one diagonal
-        # block (one grid step per query head), which beat every multi-block
-        # tiling on v6e: 32 heads, 4K 488 -> 329 us, 8K 1473 -> 1054 us,
-        # 16K 4943 -> 4333 us. Larger diagonal blocks run out of VMEM, and
-        # tiles over 2048 with several kv blocks per row ran 3-6x slower.
-        # Short rows take 512-key softmax chunks (1K 66.8 -> 56.3 us).
-        whole = -(-sq // 512) * 512 if sq > 512 else -(-sq // 128) * 128
-        if whole <= (8192 if small_vmem else 16384):
-            bq = bkv = whole
-            default = default[:3] + ((512,) if whole <= 2048 else default[3:])
-    fkv = min(block_kv_compute or default[2], bkv)
-    fin = min(block_kv_inner or default[3], fkv)
-    if bkv % fkv or fkv % fin:
-        raise ValueError(f"{bkv=} {fkv=} {fin=} must nest.")
+    bq, bkv, fkv, fin = choose_tiles(
+        sq,
+        skv,
+        d,
+        causal,
+        vmem,
+        (block_q, block_kv, block_kv_compute, block_kv_inner),
+    )
     sq_pad = -(-sq // bq) * bq
     skv_pad = -(-skv // bkv) * bkv
     qs = jnp.pad(q, ((0, 0), (0, 0), (0, sq_pad - sq), (0, 0)))
@@ -422,25 +481,20 @@ def kvmajor_attention(
     # here made XLA write the q projection in another layout and transpose
     # it (GQA 32:8, 4K: +0.26 ms in the projection, +0.04 ms copy).
     tiles_per_head = sq_pad // bq
-    num_q_tiles = group * tiles_per_head
     last = (skv - 1) // bkv
-
-    pairs = [
-        (i, j)
-        for i in range(num_q_tiles)
-        for j in range(
-            1
-            + (
-                min(last, ((i * bq) % sq_pad + bq - 1) // bkv)
-                if causal
-                else last
-            )
-        )
-    ]
+    pairs = live_pairs(sq_pad, skv, bq, bkv, causal)
+    num_pairs = len(pairs)
     # Note (deepolar): the pair grid only when it skips steps: with every
     # pair live (one kv block per query tile) it measured 1.5x slower than
-    # the plain grid on v6e (causal, 2K, GQA 24:8, batch 4).
-    compact = len(pairs) < num_q_tiles * (last + 1)
+    # the plain grid on v6e (causal, 2K, GQA 24:8, batch 4). The tables list
+    # one query head's pairs, which each head of the group walks in turn, so
+    # their size does not grow with the group.
+    compact = num_pairs < tiles_per_head * (last + 1)
+    if compact and num_pairs * SMEM_BYTES_PER_PAIR > MAX_SCHEDULE_BYTES:
+        raise ValueError(
+            f"the kv-major schedule of {num_pairs} pairs takes more than"
+            f" {MAX_SCHEDULE_BYTES} bytes of SMEM; check schedule_bytes first."
+        )
     if not compact:
         pairs = [(0, 0)]
     qi = jnp.asarray([p[0] for p in pairs], jnp.int32)
@@ -451,7 +505,7 @@ def kvmajor_attention(
         scale=scale * LOG2E,
         compact=compact,
         replay_rows=min(fin, 128),
-        replay_lanes=min(bq, 2048),
+        replay_lanes=replay_fragment(bq),
         bq=bq,
         bkv=bkv,
         fkv=fkv,
@@ -470,19 +524,22 @@ def kvmajor_attention(
         return (b // hkv, head, i % tiles_per_head, 0)
 
     if compact:
-        grid = (batch * hkv, len(pairs))
-        semantics = ("parallel", "arbitrary")
+        # Note (deepolar): the group as its own grid axis keeps the index
+        # maps free of a division by num_pairs, which cost 0.3% at causal
+        # 32K and 64K (GQA 32:8 on v6e).
+        grid = (batch * hkv, group, num_pairs)
+        semantics = ("parallel", "arbitrary", "arbitrary")
 
-        def q_map(b, t, qi_ref, kj_ref):
+        def q_map(b, g, t, qi_ref, kj_ref):
             del kj_ref  # Unused.
-            return q_block(b, qi_ref[t])
+            return q_block(b, g * tiles_per_head + qi_ref[t])
 
-        def kv_map(b, t, qi_ref, kj_ref):
-            del qi_ref  # Unused.
+        def kv_map(b, g, t, qi_ref, kj_ref):
+            del g, qi_ref  # Unused.
             return (b // hkv, b % hkv, kj_ref[t], 0)
 
     else:
-        grid = (batch * hkv, num_q_tiles, last + 1)
+        grid = (batch * hkv, group * tiles_per_head, last + 1)
         semantics = ("parallel", "parallel", "arbitrary")
 
         def q_map(b, i, j, qi_ref, kj_ref):

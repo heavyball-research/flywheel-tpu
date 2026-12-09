@@ -78,6 +78,10 @@ from flywheel_tpu.softmax_attention.kernels.fwd_dense import (
     flash_attn_forward,
     flash_attn_forward_runtime_offset,
 )
+from flywheel_tpu.softmax_attention.kernels.fwd_kvmajor import (
+    MAX_SCHEDULE_BYTES,
+    schedule_bytes,
+)
 from flywheel_tpu.softmax_attention.kernels.fwd_paged import estimate_vmem_bytes
 from flywheel_tpu.softmax_attention.kernels.fwd_varlen import (
     flash_attn_forward_varlen,
@@ -1296,18 +1300,29 @@ def uses_kvmajor(
     head_dim: int,
     head_dim_v: int,
     causal: bool,
+    window_size: tuple[int, int],
+    softcap: float,
     interpret: bool,
 ) -> bool:
     """Whether a plain dense forward (no window, softcap, sinks, RoPE or lse,
     head-major, batch-outer) runs the kv-major kernel instead of the
-    q-major one. Lengths are the unpadded ones."""
+    q-major one. Lengths are the unpadded ones. The caller rules out sinks,
+    RoPE, lse and the layouts; the kernel has no window or softcap either,
+    so a call with them stays on the q-major kernels."""
     min_causal = KVMAJOR_MIN_CAUSAL_SEQLEN.get(get_device_name())
     if interpret or min_causal is None:
+        return False
+    if tuple(window_size) != (-1, -1) or softcap != 0.0:
         return False
     if head_dim != head_dim_v or head_dim not in KVMAJOR_HEAD_DIMS:
         return False
     if causal:
-        return seqlen_q == seqlen_kv and seqlen_q >= min_causal
+        return (
+            seqlen_q == seqlen_kv
+            and seqlen_q >= min_causal
+            and schedule_bytes(seqlen_q, seqlen_kv, head_dim, True)
+            <= MAX_SCHEDULE_BYTES
+        )
     return min(seqlen_q, seqlen_kv) >= KVMAJOR_MIN_SEQLEN
 
 

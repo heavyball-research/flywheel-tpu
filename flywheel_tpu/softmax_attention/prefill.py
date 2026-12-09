@@ -300,12 +300,17 @@ def flash_attn_func(
             head_dim=head_dim_qk,
             head_dim_v=head_dim_v,
             causal=bool(causal),
+            window_size=window_size,
+            softcap=float(softcap),
             interpret=bool(interpret),
         ):
+            # Note (deepolar): variant.softmax_scale is the Python float that
+            # make_variant took from the user's scale (a 0-d array included);
+            # the kernel's jit takes it as a static argument.
             primal = functools.partial(
                 _kvmajor_primal,
                 batch=batch,
-                softmax_scale=softmax_scale,
+                softmax_scale=variant.softmax_scale,
                 causal=bool(causal),
             )
         else:
