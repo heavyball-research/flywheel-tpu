@@ -783,9 +783,11 @@ def flash_attn_varlen_func(
     Paged KV cache (block_table given; read-only, as in FlashAttention): k is
     one merged (num_pages, page_size, cache_heads, headdim) pool laid out as
     flash_attn_with_kvcache's (bf16 [k0, v0, k1, v1, ...], or fp8 with
-    k_descale / v_descale and an explicit nheads_k), and v is None; headdim and
-    page_size are multiples of 128, any nheads_k. block_table: (batch,
-    max_pages_per_seq) int, never read past a sequence's own pages.
+    k_descale / v_descale and an explicit nheads_k), and v is None; page_size
+    and headdim are multiples of 128, or headdim is 64 on the head_dim-packed
+    (num_pages, page_size, rows, 128) cache, which needs nheads_k.
+    block_table: (batch, max_pages_per_seq) int, never read past a sequence's
+    own pages.
     cu_seqlens_k must be None and seqused_k ((batch,) int) is each sequence's
     kv length, its new tokens included, which the cache must already hold;
     max_seqlen_k bounds it. q / out stay head-major; token_major, rotary_k=True
