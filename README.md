@@ -58,7 +58,7 @@ kernel, on TPU v6e and v7x.
   with causal or full masks
 
 ### Sparse Attention
-- **DSA in one call** (v7x): `dsa_attention` scores with the lightning
+- **DSA in one call** (v6e, v7x): `dsa_attention` scores with the lightning
   indexer on the TensorCore, takes an exact top-k and gathers the selected
   latents on SparseCore, and runs the sparse MLA, over paged fp8 caches; the
   SparseCore selects one chunk of tokens while the TensorCore scores the next

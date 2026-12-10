@@ -31,6 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.sparse_attention.dsa.kernels.gather import NOPE_WORDS
 from flywheel_tpu.sparse_attention.dsa.kernels.union import (
@@ -54,6 +55,9 @@ from flywheel_tpu.sparse_attention.dsa.kernels.union import (
 from flywheel_tpu.sparse_attention.dsa.kernels.union_attention import (
     UNION_BLOCK_KV,
     dsa_union_attention_pallas,
+)
+from flywheel_tpu.sparse_attention.dsa.kernels.union_attention_vmem import (
+    dsa_union_attention_vmem_pallas,
 )
 from flywheel_tpu.sparse_attention.dsa.masked_dense import bitmap_slabs
 from flywheel_tpu.sparse_attention.dsa.routing import (
@@ -440,7 +444,13 @@ class UnionPass(NamedTuple):
         given."""
         if anchor is not None:
             out = after(out, anchor)
-        return dsa_union_attention_pallas(
+        # Note (deepolar): the explicit MXU pipeline keeps its scores and
+        # P @ V in MXU accumulators, which v7x has and v6e does not.
+        if pltpu.get_tpu_info().num_accumulators:
+            union_attention = dsa_union_attention_pallas
+        else:
+            union_attention = dsa_union_attention_vmem_pallas
+        return union_attention(
             *queries,
             gathered.nope_rows,
             gathered.rope_rows.reshape(-1, NOPE_WORDS),
