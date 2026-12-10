@@ -1768,6 +1768,77 @@ def _xlu_bf16_col(row_1xdk: jax.Array, d_v: int) -> jax.Array:
     )
 
 
+def _wide_state_reads(
+    queries: list[jax.Array] | jax.Array,
+    load_state_bf16: Callable[[int], jax.Array],
+    num_heads: int,
+    d_k: int,
+    d_v: int,
+    out_dtype: jnp.dtype,
+) -> list[jax.Array]:
+    """Compute [M, d_k] @ [d_k, d_v] for each head, packing 4 heads into
+    [4*M, 2*d_k] @ [2*d_k, 2*d_v] or 2 heads into [2*M, d_k] @ [d_k, 2*d_v]
+    on TPU v7x's 256x256 MXU (halving vmatpush/vmatprep and cutting vmatmul
+    by 2x-4x with bit-identical math)."""
+    q0 = queries[0]
+    m_rows = q0.shape[0]
+    tpu_info = pltpu.get_tpu_info()
+    wide_cols = tpu_info.mxu_column_size >= 2 * d_v
+    if (
+        wide_cols
+        and tpu_info.generation >= 7
+        and 2 * d_k <= 256
+        and 4 * m_rows <= BF16_TILE_ROWS
+        and num_heads % 4 == 0
+    ):
+        zeros = jnp.zeros((m_rows, d_k), q0.dtype)
+        outs: list[jax.Array] = []
+        for h in range(0, num_heads, 4):
+            lhs = jnp.concatenate(
+                [
+                    jnp.concatenate([queries[h], zeros], axis=1),
+                    jnp.concatenate([queries[h + 1], zeros], axis=1),
+                    jnp.concatenate([zeros, queries[h + 2]], axis=1),
+                    jnp.concatenate([zeros, queries[h + 3]], axis=1),
+                ],
+                axis=0,
+            )
+            top = jnp.concatenate(
+                [load_state_bf16(h), load_state_bf16(h + 1)], axis=1
+            )
+            bot = jnp.concatenate(
+                [load_state_bf16(h + 2), load_state_bf16(h + 3)], axis=1
+            )
+            rhs = jnp.concatenate([top, bot], axis=0)
+            r = jax.lax.dot(
+                lhs, rhs, preferred_element_type=jnp.float32
+            ).astype(out_dtype)
+            outs.append(r[0:m_rows, :d_v])
+            outs.append(r[m_rows : 2 * m_rows, d_v:])
+            outs.append(r[2 * m_rows : 3 * m_rows, :d_v])
+            outs.append(r[3 * m_rows : 4 * m_rows, d_v:])
+        return outs
+    if wide_cols and 2 * m_rows <= BF16_TILE_ROWS and num_heads % 2 == 0:
+        outs = []
+        for h in range(0, num_heads, 2):
+            lhs = jnp.concatenate([queries[h], queries[h + 1]], axis=0)
+            rhs = jnp.concatenate(
+                [load_state_bf16(h), load_state_bf16(h + 1)], axis=1
+            )
+            r = jax.lax.dot(
+                lhs, rhs, preferred_element_type=jnp.float32
+            ).astype(out_dtype)
+            outs.append(r[0:m_rows, :d_v])
+            outs.append(r[m_rows : 2 * m_rows, d_v:])
+        return outs
+    return [
+        jax.lax.dot(
+            queries[h], load_state_bf16(h), preferred_element_type=jnp.float32
+        ).astype(out_dtype)
+        for h in range(num_heads)
+    ]
+
+
 def _mxu_col_bcast_pair(
     table: jax.Array,
     head_a: int,
@@ -2107,6 +2178,267 @@ def recurrent_kda_single_token(
                     state_out_ref[h, row_sl] = (
                         state_sl * dc + kc * v_news[h]
                     ).astype(rec_out_dtype)
+
+    return out_packed
+
+
+def recurrent_kda_single_seq(
+    real_size: jax.Array,
+    qkv_out: jax.Array,
+    g_in: jax.Array,
+    b_rows: jax.Array,
+    recurrent_in_seq_ref: jax.Ref,
+    recurrent_out_seq_ref: jax.Ref,
+    has_initial_state: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    exp_a_log: jax.Array,
+    cfg: config.KDAConfig,
+    on_out: Callable[[jax.Array], None] | None = None,
+) -> jax.Array:
+    """Streaming recurrent KDA for one sequence inside a BATCHED fori_loop.
+
+    qkv_out is [chunk, dim_size] post-conv/silu, g_in is [chunk, n_v * d_k],
+    b_rows is [chunk, aligned_num_v_heads]. Streams recurrent_in_seq_ref[h]
+    in GQA groups and writes each window checkpoint directly to
+    recurrent_out_seq_ref[w_pos, h], using a single stacked [k*d; q*d] @ S MXU
+    read per token and 3-split bf16 MXU row-to-col broadcasts (near-zero XLU,
+    exact f32). Returns out [chunk, v_dim_size].
+    """
+    assert not cfg.split_checkpoint
+    compute = cfg.dtypes.compute
+    mask_dtype = get_mask_dtype(compute)
+    chunk = cfg.compute_chunk_size
+    num_kq_heads = cfg.num_kq_heads
+    num_v_heads = cfg.num_v_heads
+    v_per_kq = cfg.v_per_kq_head
+    d_k = cfg.kq_head_dim
+    d_v = cfg.v_head_dim
+    rec_out_dtype = recurrent_out_seq_ref.dtype
+
+    k_offset = num_kq_heads * d_k
+    v_offset = 2 * k_offset
+    q_raw = jnp.stack(
+        [qkv_out[:, h * d_k : (h + 1) * d_k] for h in range(num_kq_heads)],
+        axis=0,
+    )
+    k_raw = jnp.stack(
+        [
+            qkv_out[:, k_offset + h * d_k : k_offset + (h + 1) * d_k]
+            for h in range(num_kq_heads)
+        ],
+        axis=0,
+    )
+    v_raw = jnp.stack(
+        [
+            qkv_out[:, v_offset + h * d_v : v_offset + (h + 1) * d_v]
+            for h in range(num_v_heads)
+        ],
+        axis=0,
+    )
+    g_raw = jnp.stack(
+        [g_in[:, h * d_k : (h + 1) * d_k] for h in range(num_v_heads)],
+        axis=0,
+    )
+
+    token_iota = jax.lax.broadcasted_iota(mask_dtype, (1, chunk, 1), 1)
+    is_real_token = token_iota < real_size.astype(mask_dtype)
+
+    q = jnp.where(is_real_token, q_raw.astype(compute), 0)
+    k = jnp.where(is_real_token, k_raw.astype(compute), 0)
+    v = jnp.where(is_real_token, v_raw.astype(compute), 0)
+
+    b_cast = b_rows.astype(compute)
+    beta = b_cast if cfg.beta_is_activated else sigmoid(b_cast)
+    beta = jnp.where(is_real_token[0], beta, 0)
+    beta_col = beta_to_col(beta[None], num_v_heads)
+
+    g = log_decay(
+        g_raw.astype(compute),
+        a_log.astype(compute),
+        dt_bias.astype(compute),
+        cfg.lower_bound,
+        base2=True,
+        exp_a_log=exp_a_log.astype(jnp.float32),
+    )
+    # Note (david): pad rows get log decay 0, a decay of exp2(0) = 1, so they
+    # carry the previous state through unchanged.
+    g = jnp.where(is_real_token, g, 0)
+    decay = jnp.exp2(g).astype(compute)
+    g_cs = g if chunk == 1 else cumsum_rows(g)
+    g_cs_decay = jnp.exp2(g_cs).astype(compute)
+
+    q = l2_norm(q, scale=d_k**-0.5)
+    k = l2_norm(k)
+    q_dot_self_kq = jnp.sum(q * k, axis=-1, keepdims=True)
+    k_repeat = jnp.repeat(k, v_per_kq, axis=0)
+    q_repeat = jnp.repeat(q, v_per_kq, axis=0)
+
+    # Phase 1: hoist all initial-state reads into ONE [2 * chunk, d_k] @ S_0
+    # MXU dot per head (4x fewer S weight pushes at w=4), then solve the exact
+    # f32 intra-window recurrence vectorized across all heads (just like
+    # replay_tokens) so q, v, beta, g_cs, k_dots, q_dots all die before Phase 2.
+    kq_init_all = jnp.concatenate(
+        [k_repeat * g_cs_decay, q_repeat * g_cs_decay], axis=1
+    ).astype(jnp.bfloat16)
+
+    zero_state_bf16 = jnp.zeros((d_k, d_v), jnp.bfloat16)
+
+    def _load_init_state_bf16(h: int) -> jax.Array:
+        return jnp.where(
+            has_initial_state,
+            recurrent_in_seq_ref[h].astype(jnp.bfloat16),
+            zero_state_bf16,
+        )
+
+    init_reads_list = _wide_state_reads(
+        kq_init_all, _load_init_state_bf16, num_v_heads, d_k, d_v, compute
+    )
+    init_reads_all = jnp.stack(init_reads_list, axis=0)
+    residual = v - init_reads_all[:, :chunk]
+    q_reads = init_reads_all[:, chunk:]
+
+    k_dots_by_lag: list[jax.Array] = []
+    q_dots_by_lag: list[jax.Array] = []
+    token_row_i32 = jax.lax.broadcasted_iota(jnp.int32, (1, chunk, 1), 1)
+    for lag in range(1, chunk):
+        g_prev = pltpu.roll(g_cs, lag, 1)
+        k_prev_kq = pltpu.roll(k, lag, 1)
+        decay_lag = jnp.exp2(
+            jnp.where(token_row_i32 >= lag, g_cs - g_prev, 0.0)
+        )
+        k_prev = jnp.repeat(k_prev_kq, v_per_kq, axis=0) * decay_lag
+        kq_prod = jnp.concatenate(
+            [k_repeat * k_prev, q_repeat * k_prev], axis=1
+        )
+        dots_lag = jnp.sum(kq_prod, axis=-1, keepdims=True)
+        k_dots_by_lag.append(dots_lag[:, :chunk])
+        q_dots_by_lag.append(dots_lag[:, chunk:])
+
+    q_dot_self_all = jnp.repeat(q_dot_self_kq, v_per_kq, axis=0)
+    u_rows: list[jax.Array] = []
+    out_rows: list[jax.Array] = []
+    for t in range(chunk):
+        res_t = residual[:, t : t + 1]
+        out_t = q_reads[:, t : t + 1]
+        for prev in range(t):
+            lag_idx = t - prev - 1
+            res_t = res_t - k_dots_by_lag[lag_idx][:, t : t + 1] * u_rows[prev]
+            out_t = out_t + q_dots_by_lag[lag_idx][:, t : t + 1] * u_rows[prev]
+        u_t = beta_col[:, t : t + 1] * res_t
+        u_rows.append(u_t)
+        out_rows.append(out_t + q_dot_self_all[:, t : t + 1] * u_t)
+    out_packed = pack_out(jnp.concatenate(out_rows, axis=1), cfg)
+    if on_out is not None:
+        on_out(out_packed)
+
+    # Phase 2: update S_0 -> S_1 .. S_chunk with zero MXU reads and zero
+    # intra-window dependencies. Split d_k into 64-row halves (8 VREGs each)
+    # when aligned so states[0..v_per_kq-1], kc, and dc fit inside the 32-VREG
+    # file with minimal spills; on 256-col MXU (v7x), pair kc with dc_0 into
+    # one 256-col MXU dot (-33% to -50% Phase 2 MXU dots).
+    wide_cols = pltpu.get_tpu_info().mxu_column_size >= 2 * d_v
+    pack_dk_per_hq = (v_per_kq + 1) * chunk <= MXU_COL_BLOCK
+    use_wide_mxu = pack_dk_per_hq and wide_cols
+
+    row_step = 64 if (d_k >= 128 and d_k % 64 == 0) else d_k
+    state_dtype = jnp.promote_types(recurrent_in_seq_ref.dtype, compute)
+    zero_slice = jnp.zeros((row_step, d_v), state_dtype)
+
+    d_tables: list[list[jax.Array]] = []
+    k_tables: list[list[jax.Array]] = []
+    if not pack_dk_per_hq:
+        d_tables = [
+            _prep_mxu_col_tables(decay[:, t, :], compute) for t in range(chunk)
+        ]
+        k_tables = [
+            _prep_mxu_col_tables(k[:, t, :], compute) for t in range(chunk)
+        ]
+
+    for hq in range(num_kq_heads):
+        dk_tbl: jax.Array | None = None
+        k_blk, k_loc = 0, 0
+        if pack_dk_per_hq:
+            d_hq = decay[hq * v_per_kq : (hq + 1) * v_per_kq].reshape(
+                v_per_kq * chunk, d_k
+            )
+            dk_tbl = _prep_mxu_col_tables(
+                jnp.concatenate([d_hq, k[hq]], axis=0), compute
+            )[0]
+        else:
+            k_blk, k_loc = divmod(hq, MXU_COL_BLOCK)
+
+        for row_lo in range(0, d_k, row_step):
+            row_sl = slice(row_lo, row_lo + row_step)
+            states = [
+                jnp.where(
+                    has_initial_state,
+                    recurrent_in_seq_ref[hq * v_per_kq + g_idx, row_sl].astype(
+                        state_dtype
+                    ),
+                    zero_slice,
+                )
+                for g_idx in range(v_per_kq)
+            ]
+            for t in range(chunk):
+                if use_wide_mxu:
+                    kc, dc0 = _mxu_col_bcast_pair(
+                        dk_tbl[row_sl],
+                        v_per_kq * chunk + t,
+                        t,
+                        d_v,
+                        compute,
+                    )
+                    h0 = hq * v_per_kq
+                    states[0] = states[0] * dc0 + kc * u_rows[t][h0]
+                    if t >= chunk - cfg.window_size:
+                        w_pos = t - (chunk - cfg.window_size)
+                        recurrent_out_seq_ref[w_pos, h0, row_sl] = states[
+                            0
+                        ].astype(rec_out_dtype)
+                    for g_idx in range(1, v_per_kq):
+                        h = hq * v_per_kq + g_idx
+                        dc = _mxu_col_bcast(
+                            dk_tbl[row_sl], g_idx * chunk + t, d_v, compute
+                        )
+                        states[g_idx] = states[g_idx] * dc + kc * u_rows[t][h]
+                        if t >= chunk - cfg.window_size:
+                            w_pos = t - (chunk - cfg.window_size)
+                            recurrent_out_seq_ref[w_pos, h, row_sl] = states[
+                                g_idx
+                            ].astype(rec_out_dtype)
+                else:
+                    if pack_dk_per_hq:
+                        kc = _mxu_col_bcast(
+                            dk_tbl[row_sl],
+                            v_per_kq * chunk + t,
+                            d_v,
+                            compute,
+                        )
+                    else:
+                        kc = _mxu_col_bcast(
+                            k_tables[t][k_blk][row_sl], k_loc, d_v, compute
+                        )
+                    for g_idx in range(v_per_kq):
+                        h = hq * v_per_kq + g_idx
+                        if pack_dk_per_hq:
+                            dc = _mxu_col_bcast(
+                                dk_tbl[row_sl], g_idx * chunk + t, d_v, compute
+                            )
+                        else:
+                            d_blk, d_loc = divmod(h, MXU_COL_BLOCK)
+                            dc = _mxu_col_bcast(
+                                d_tables[t][d_blk][row_sl],
+                                d_loc,
+                                d_v,
+                                compute,
+                            )
+                        states[g_idx] = states[g_idx] * dc + kc * u_rows[t][h]
+                        if t >= chunk - cfg.window_size:
+                            w_pos = t - (chunk - cfg.window_size)
+                            recurrent_out_seq_ref[w_pos, h, row_sl] = states[
+                                g_idx
+                            ].astype(rec_out_dtype)
 
     return out_packed
 
