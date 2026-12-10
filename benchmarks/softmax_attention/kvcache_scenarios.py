@@ -106,12 +106,31 @@ last call fails COS_DIFF_BOUND or INDEX_DEFICIT_BOUND is recorded as
 check_failed. With --dsa-indices, a DSA layer impl runs a layer that reuses
 a selection, its latent cache write and its attention with no indexer, each
 token taking the file's row of its position, and only COS_DIFF_BOUND
-applies. flywheel_dsa_indexer and
-torchtpu_dsa_indexer run the indexer's scores and top-k alone on the same
-calls, every call's keys written before the clock, and only
+applies; sglang_dsa (--sglang-source) runs this layer only.
+flywheel_dsa_indexer and torchtpu_dsa_indexer run the indexer's scores and
+top-k alone on the same calls, every call's keys written before the clock,
+and only
 INDEX_DEFICIT_BOUND applies. With --trace a DSA record also holds
 trace_module_ms, the device span of one call (kernel time), next to
 ms_per_call (wall-clock).
+
+sglang_csa2, vllm_csa2 (--vllm-source) and flywheel_csa2 run one DeepSeek-V4.1
+CSA2 attention op (--csa2-op; benchmarks/common/csa2.py) per cell, a single
+call in which every request ends at position seq - 1: decode (--batch requests
+of one token), verify (--batch of --verify-tokens, or of --verify-lens real
+tokens each in that bucket), chunked_prefill (the last --chunk-token chunk of
+one sequence) and mixed (--batch of one token and that chunk). The caches are
+written before the clock, and every impl takes the call padded to sglang
+serving buckets. A CSA2 record holds wall_ms_per_call (wall-clock) and
+compile_s, and with --trace kernel_ms_per_call, the device time of the op's
+module in one call. A cell whose output misses the cos_diff bound on its check
+rows, or leaves a padding row nonzero, is recorded as check_failed.
+--max-context-len sets the page tables' width and the RoPE table's rows,
+--pool-tokens the record and SWA pool sizes, --sglang-cos-sin-layout the
+baseline's RoPE table layout, --swa-window the SWA window kind; each record
+names what it ran with. A record also times each impl's untimed per-step
+precompute alone: sglang's SWA metadata, flywheel's flatten of the page
+tables and windows (per_step_wall_ms, and per_step_kernel_ms with --trace).
 
 Only the kernel calls are inside the clock: q, k and v are drawn once and
 reused, so a step's inputs cost nothing. With --trace the scenario also runs
@@ -132,9 +151,25 @@ import math
 import os
 import pathlib
 import sys
+import zlib
 
 import numpy as np
 
+from benchmarks.common.csa2 import (
+    CSA2_IMPLS,
+    HEAD_DIM as CSA2_HEAD_DIM,
+    RECORD_BYTES as CSA2_RECORD_BYTES,
+    SWA_PAGE as CSA2_SWA_PAGE,
+    SWA_TOKEN_BYTES as CSA2_SWA_TOKEN_BYTES,
+    add_csa2_arguments,
+    build_csa2_call,
+    cell_spec,
+    csa2_args_error,
+    csa2_cell_fields,
+    csa2_op_tag,
+    csa2_settings_tag,
+    measure_csa2,
+)
 from benchmarks.common.dsa import (
     DSA_BASE_PAGES,
     DSA_CACHE_TOKEN_BYTES,
@@ -144,6 +179,7 @@ from benchmarks.common.dsa import (
     DSA_KV_DTYPE,
     DSA_PAGE,
     FLYWHEEL_DSA,
+    SGLANG_DSA,
     TORCHTPU_DSA_IMPLS,
     DsaKeys,
     DsaRequests,
@@ -189,7 +225,14 @@ from benchmarks.common.rpa import (
 from benchmarks.common.timing import time_call
 from benchmarks.softmax_attention import segments as segments_lib
 
-IMPLS = ("flywheel", "rpa", "batched_rpa", *MLA_PREFILL_IMPLS, *DSA_IMPLS)
+IMPLS = (
+    "flywheel",
+    "rpa",
+    "batched_rpa",
+    *MLA_PREFILL_IMPLS,
+    *DSA_IMPLS,
+    *CSA2_IMPLS,
+)
 SCENARIOS = ("chunked_prefill", "decode", "verify", "mixed")
 DSA_SCENARIOS = ("chunked_prefill", "decode", "mixed")
 # Note (david): MLA v2's kernel is named MLA-<case>-..., flywheel's MLA
@@ -232,6 +275,21 @@ class Cell:
     dsa_route: str | None = None
     # A DSA cell's given indices: a .npy of one request's rows by position.
     dsa_indices: str | None = None
+    # A CSA2 cell's op, its layer's compress ratio (0: SWA only), selection
+    # and the context length that sets its page tables' width.
+    csa2_op: str | None = None
+    compress_ratio: int = 0
+    selection: str | None = None
+    max_context_len: int | None = None
+    # The baseline's RoPE table layout, and the KV pool tokens that size the
+    # record and SWA pools (None: only the pages the call uses).
+    sglang_cos_sin_layout: str | None = None
+    pool_tokens: int | None = None
+    # The CSA2 SWA window kind (benchmarks/common/csa2.py SWA_WINDOW_KINDS).
+    csa2_window: str | None = None
+    # A CSA2 verify cell's real tokens per request, in the bucket of
+    # verify_tokens a request; None: verify_tokens each.
+    verify_lens: tuple[int, ...] | None = None
 
     @property
     def is_mla(self):
@@ -242,7 +300,41 @@ class Cell:
         return self.impl in DSA_IMPLS
 
     @property
+    def is_csa2(self):
+        return self.impl in CSA2_IMPLS
+
+    @property
+    def csa2_key(self):
+        op_tag = csa2_op_tag(
+            op=self.csa2_op,
+            compress_ratio=self.compress_ratio,
+            selection=self.selection,
+        )
+        shape = (
+            f"{self.impl}-{self.scenario}-{op_tag}-h{self.heads}-s{self.seq}"
+        )
+        if self.scenario == "decode":
+            shape += f"-b{self.batch}"
+        elif self.scenario == "verify":
+            shape += f"-b{self.batch}-t{self.verify_tokens}"
+        elif self.scenario == "chunked_prefill":
+            shape += f"-c{self.chunk}"
+        else:
+            shape += f"-b{self.batch}-c{self.chunk}"
+        if self.verify_lens is not None:
+            lens = ",".join(map(str, self.verify_lens)).encode()
+            shape += f"-lens{sum(self.verify_lens)}-{zlib.crc32(lens):08x}"
+        return shape + csa2_settings_tag(
+            max_context_len=self.max_context_len,
+            pool_tokens=self.pool_tokens,
+            sglang_cos_sin_layout=self.sglang_cos_sin_layout,
+            window_kind=self.csa2_window,
+        )
+
+    @property
     def key(self):
+        if self.is_csa2:
+            return self.csa2_key
         if self.sliding_window is None:
             window_tag = ""
         else:
@@ -341,9 +433,16 @@ class Cell:
     @property
     def kv_token_bytes(self):
         """Cache bytes of one token: K and V of every KV head, MLA's one
-        cache row, or DSA's latent and index key."""
+        cache row, DSA's latent and index key, or CSA2's SWA row and its
+        share of a record."""
         if self.is_dsa:
             return DSA_CACHE_TOKEN_BYTES
+        elif self.is_csa2 and self.compress_ratio:
+            return (
+                CSA2_SWA_TOKEN_BYTES + CSA2_RECORD_BYTES // self.compress_ratio
+            )
+        elif self.is_csa2:
+            return CSA2_SWA_TOKEN_BYTES
         elif self.is_mla:
             from flywheel_tpu.softmax_attention.mla.kernels.decode import (
                 CACHE_ROW_DIM,
@@ -629,6 +728,7 @@ def build_dsa_decode(cell, args):
         batch=cell.batch,
         max_seqlen_k=cell.seq,
         torchtpu_source=args.torchtpu_source,
+        sglang_source=args.sglang_source,
         route=cell.dsa_route,
         indices_path=args.dsa_indices,
     )
@@ -688,6 +788,7 @@ def build_dsa_mixed(cell, args):
         batch=cell.num_seqs,
         max_seqlen_k=cell.seq,
         torchtpu_source=args.torchtpu_source,
+        sglang_source=args.sglang_source,
         route=cell.dsa_route,
         indices_path=args.dsa_indices,
     )
@@ -725,6 +826,7 @@ def build_dsa_chunked_prefill(cell, args):
         batch=1,
         max_seqlen_k=cell.seq,
         torchtpu_source=args.torchtpu_source,
+        sglang_source=args.sglang_source,
         route=cell.dsa_route,
         indices_path=args.dsa_indices,
     )
@@ -1290,6 +1392,85 @@ def run_dsa(cell, args):
     return record
 
 
+def csa2_spec(cell):
+    """The cell's single CSA2 call: every request ends at position seq - 1."""
+    bucket_q_len = None
+    if cell.scenario == "decode":
+        q_lens = (1,) * cell.batch
+    elif cell.scenario == "verify" and cell.verify_lens is not None:
+        q_lens, bucket_q_len = cell.verify_lens, cell.verify_tokens
+    elif cell.scenario == "verify":
+        q_lens = (cell.verify_tokens,) * cell.batch
+    elif cell.scenario == "chunked_prefill":
+        q_lens = (cell.chunk,)
+    else:
+        q_lens = (1,) * cell.batch + (cell.chunk,)
+    return cell_spec(
+        cell=cell,
+        q_lens=q_lens,
+        kv_lens=(cell.seq,) * len(q_lens),
+        is_extend=cell.scenario in ("chunked_prefill", "mixed"),
+        bucket_q_len=bucket_q_len,
+    )
+
+
+def run_csa2(cell, args):
+    record = {
+        "key": cell.key,
+        "cell": dataclasses.asdict(cell),
+        "num_calls": 1,
+        "cache_bytes": cell.cache_bytes,
+        "libtpu_init_args": os.environ.get("LIBTPU_INIT_ARGS", ""),
+    }
+    hbm_error = cache_hbm_error(cell)
+    if hbm_error is not None:
+        record.update(status="error", error=hbm_error)
+        return record
+    record.update(
+        csa2_cell_record(
+            cell=cell,
+            spec=csa2_spec(cell),
+            sglang_source=args.sglang_source,
+            vllm_source=args.vllm_source,
+            trace_directory=args.trace,
+        )
+    )
+    return record
+
+
+def csa2_cell_record(
+    *, cell, spec, sglang_source, vllm_source, trace_directory
+):
+    """A CSA2 cell's timing and check of the spec's call, plus with a trace
+    directory its op's device time per call (kernel_ms_per_call), the device
+    time of each op name, and the device time of the impl's untimed per-step
+    precompute (per_step_kernel_ms)."""
+    call, layout, data = build_csa2_call(
+        impl=cell.impl,
+        spec=spec,
+        sglang_source=sglang_source,
+        vllm_source=vllm_source,
+    )
+    record = measure_csa2(spec, layout, data, call)
+    if trace_directory is None:
+        return record
+    per_op = trace_scenario(cell, call.step, call.args, trace_directory)
+    if per_op is None:
+        record["trace_error"] = "no device events in the trace"
+        return record
+    split = segments_lib.segments(segments_lib.load(trace_directory / cell.key))
+    per_step_dir = trace_directory / "per_step"
+    trace_scenario(cell, call.per_step, call.per_step_args, per_step_dir)
+    per_step = segments_lib.segments(segments_lib.load(per_step_dir / cell.key))
+    record.update(
+        kernel_ms_per_call=split["module_ms"] * split["calls"],
+        trace_module_events=split["calls"],
+        trace_ops_ms=dict(sorted(per_op.items(), key=lambda op: -op[1])),
+        per_step_kernel_ms=per_step["module_ms"] * per_step["calls"],
+    )
+    return record
+
+
 def run(cell, args):
     pairs = attention_pairs(cell)
     if cell.is_mla:
@@ -1387,7 +1568,27 @@ def run(cell, args):
     return record
 
 
+def make_csa2_cell(args):
+    return Cell(
+        args.impl,
+        args.scenario,
+        args.heads,
+        1,
+        CSA2_HEAD_DIM,
+        args.seq,
+        args.chunk,
+        args.batch,
+        args.decode_tokens,
+        CSA2_SWA_PAGE,
+        verify_tokens=args.verify_tokens,
+        verify_lens=args.verify_lens,
+        **csa2_cell_fields(args),
+    )
+
+
 def make_cell(args):
+    if args.impl in CSA2_IMPLS:
+        return make_csa2_cell(args)
     is_mla = args.impl in MLA_PREFILL_IMPLS
     is_dsa = args.impl in DSA_IMPLS
     mla_decode = is_mla and args.scenario != "chunked_prefill"
@@ -1431,7 +1632,11 @@ def make_cell(args):
 def main(argv=None):
     args = parse_args(argv)
     cell = make_cell(args)
-    if args.scenario == "chunked_prefill" and args.seq % args.chunk:
+    if (
+        args.scenario == "chunked_prefill"
+        and args.impl not in CSA2_IMPLS
+        and args.seq % args.chunk
+    ):
         raise SystemExit("--seq must be a multiple of --chunk.")
     if cell.pattern != "uniform":
         try:
@@ -1446,19 +1651,75 @@ def main(argv=None):
         return 0
     if cell.impl in TORCHTPU_DSA_IMPLS:
         prepare_torchtpu_process()
-    record = run_dsa(cell, args) if cell.is_dsa else run(cell, args)
+    if cell.is_csa2:
+        record = run_csa2(cell, args)
+    elif cell.is_dsa:
+        record = run_dsa(cell, args)
+    else:
+        record = run(cell, args)
     if args.output:
         write_record(args.output, record)
     print(json.dumps(record))
     return 0 if record["status"] == "ok" else 1
 
 
+def request_lengths(text: str) -> tuple[int, ...]:
+    """A comma list of tokens per request."""
+    return tuple(int(value) for value in text.split(","))
+
+
+def scenario_csa2_args_error(args):
+    """Why the CSA2 arguments do not fit together or the scenario, or
+    None."""
+    error = csa2_args_error(args)
+    if error is not None:
+        return error
+    elif args.impl not in CSA2_IMPLS and args.verify_lens is not None:
+        return f"--impl {args.impl} takes no --verify-lens"
+    elif args.impl not in CSA2_IMPLS:
+        return None
+    elif args.verify_lens is not None and (
+        args.scenario != "verify"
+        or len(args.verify_lens) != args.batch
+        or min(args.verify_lens) < 1
+    ):
+        return "--verify-lens takes --batch values >= 1 on --scenario verify"
+    elif args.scenario in ("decode", "verify") and args.decode_tokens != 1:
+        return f"--impl {args.impl} runs one call: pass --decode-tokens 1"
+    elif args.scenario in ("chunked_prefill", "mixed") and not (
+        1 <= args.chunk <= args.seq
+    ):
+        return f"--impl {args.impl} needs 1 <= --chunk <= --seq"
+    elif args.scenario == "verify" and not 1 <= args.verify_tokens <= args.seq:
+        return f"--impl {args.impl} needs 1 <= --verify-tokens <= --seq"
+    elif args.max_context_len is not None and args.max_context_len < args.seq:
+        return "--max-context-len must cover --seq"
+    elif (
+        args.sliding_window,
+        args.page_size,
+        args.dsa_geometry,
+        args.dsa_route,
+        args.dsa_indices,
+    ) != (None,) * 5 or (args.pattern, args.kv_dtype) != (
+        "uniform",
+        "bfloat16",
+    ):
+        return (
+            f"--impl {args.impl} takes no --sliding-window, --page-size,"
+            " --pattern, --kv-dtype or DSA flags"
+        )
+    return None
+
+
 def scenario_dsa_args_error(args):
     """Why the DSA arguments do not fit together, or None."""
     if args.impl in DSA_IMPLS and args.scenario not in DSA_SCENARIOS:
         return f"--impl {args.impl} runs {', '.join(DSA_SCENARIOS)} only"
-    elif args.scenario == "mixed" and args.impl not in DSA_IMPLS:
-        return "--scenario mixed runs the DSA impls only"
+    elif args.scenario == "mixed" and args.impl not in (
+        *DSA_IMPLS,
+        *CSA2_IMPLS,
+    ):
+        return "--scenario mixed runs the DSA and CSA2 impls only"
     elif args.impl in DSA_IMPLS and args.sliding_window is not None:
         return f"--impl {args.impl} takes no --sliding-window"
     elif args.impl in DSA_IMPLS and args.pattern != "uniform":
@@ -1469,6 +1730,10 @@ def scenario_dsa_args_error(args):
         args.impl not in DSA_IMPLS or args.impl in DSA_INDEXER_IMPLS
     ):
         return f"--impl {args.impl} takes no --dsa-indices"
+    elif args.impl == SGLANG_DSA and (
+        args.dsa_indices is None or args.sglang_source is None
+    ):
+        return f"--impl {args.impl} needs --dsa-indices and --sglang-source"
     return dsa_args_error(args.impl, args.dsa_geometry, args.page_size)
 
 
@@ -1523,6 +1788,15 @@ def parse_args(argv=None):
         help="verify: query tokens per sequence per step",
     )
     parser.add_argument(
+        "--verify-lens",
+        type=request_lengths,
+        help=(
+            "a CSA2 verify cell: each request's real tokens, a comma list of"
+            " --batch values, in the bucket of --verify-tokens a request;"
+            " default: --verify-tokens each"
+        ),
+    )
+    parser.add_argument(
         "--page-size",
         type=int,
         help=(
@@ -1572,6 +1846,14 @@ def parse_args(argv=None):
         help="batched_rpa and the torchtpu DSA impls: a vllm-torchtpu checkout",
     )
     parser.add_argument(
+        "--sglang-source",
+        type=pathlib.Path,
+        help=(
+            "sglang_dsa and sglang_csa2: a sglang-torchtpu checkout at the"
+            " pinned commit"
+        ),
+    )
+    parser.add_argument(
         "--mla-v2-source",
         type=pathlib.Path,
         default=DEFAULT_MLA_V2_SOURCE,
@@ -1600,6 +1882,7 @@ def parse_args(argv=None):
             " top_k on); the layer writes its latent cache and attends them"
         ),
     )
+    add_csa2_arguments(parser=parser, context_default="--seq")
     parser.add_argument("--output", type=pathlib.Path)
     parser.add_argument(
         "--trace",
@@ -1608,9 +1891,11 @@ def parse_args(argv=None):
     )
     args = parser.parse_args(argv)
     is_mla = args.impl in MLA_PREFILL_IMPLS
-    dsa_error = scenario_dsa_args_error(args)
-    if dsa_error is not None:
-        parser.error(dsa_error)
+    scenario_error = scenario_csa2_args_error(args) or scenario_dsa_args_error(
+        args
+    )
+    if scenario_error is not None:
+        parser.error(scenario_error)
     elif args.pattern != "uniform" and args.scenario == "chunked_prefill":
         parser.error(
             "--pattern splits decode and verify batches; chunked_prefill"

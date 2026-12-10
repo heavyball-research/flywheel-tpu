@@ -65,6 +65,20 @@ COS_DIFF_BOUND or INDEX_DEFICIT_BOUND is recorded as check_failed.
 flywheel_dsa_indexer and torchtpu_dsa_indexer score and select alone, the
 batch written before the clock, and only INDEX_DEFICIT_BOUND applies.
 
+sglang_csa2, vllm_csa2 (--vllm-source) and flywheel_csa2 run one DeepSeek-V4.1
+CSA2 attention op (--csa2-op; benchmarks/common/csa2.py) on the batch as one
+extend call, every sequence's tokens at positions 0 .. length - 1 with the
+default sliding window, padded to sglang serving buckets, over caches written
+before the clock. --max-context-len (default: the longest sequence) sets the
+page tables' width. A CSA2 record holds wall_ms_per_call (wall-clock),
+compile_s, each impl's untimed per-step precompute (per_step_wall_ms) and with
+--trace kernel_ms_per_call, the device time of the op's module in one call, and
+per_step_kernel_ms. A CSA2 cell is recorded as check_failed when it leaves a
+padding row nonzero or misses the cos_diff bound on its longest sequence's last
+rows and on those of its first and last rows whose token sees at least
+MIN_CHECK_KEYS keys; the cos_diff of all its first and last rows is recorded
+apart (edge_cos_diff).
+
 Attention work is the causal (query, key) pairs, sum(s (s + 1) / 2), which
 the patterns do not hold constant, so only TFLOP/s compares across patterns.
 Only the call is inside the clock: q, k, v and the metadata are made once.
@@ -80,6 +94,7 @@ import dataclasses
 import functools
 import json
 import math
+import os
 import pathlib
 import sys
 from collections.abc import Callable
@@ -88,6 +103,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from benchmarks.common.csa2 import (
+    CSA2_IMPLS,
+    HEAD_DIM as CSA2_HEAD_DIM,
+    SWA_PAGE as CSA2_SWA_PAGE,
+    add_csa2_arguments,
+    cell_spec,
+    csa2_args_error,
+    csa2_cell_fields,
+    csa2_op_tag,
+    csa2_settings_tag,
+)
 from benchmarks.common.dsa import (
     DSA_GEOMETRIES,
     DSA_IMPLS,
@@ -128,6 +154,7 @@ from benchmarks.common.timing import time_call
 from benchmarks.softmax_attention.attention_block import tuned_table
 from benchmarks.softmax_attention.kvcache_scenarios import (
     KERNEL_MARKERS,
+    csa2_cell_record,
     draw,
     dsa_cell_record,
     trace_scenario,
@@ -148,6 +175,7 @@ IMPLS = (
     "batched_rpa",
     *MLA_PREFILL_IMPLS,
     *DSA_IMPLS,
+    *CSA2_IMPLS,
 )
 
 Step = Callable[[jax.Array], tuple[jax.Array, jax.Array]]
@@ -170,6 +198,14 @@ class Cell:
     # A DSA cell's DSA_GEOMETRIES entry.
     dsa_geometry: str | None = None
     sliding_window: int | None = None
+    # A CSA2 cell's fields (benchmarks/common/csa2.py csa2_cell_fields).
+    csa2_op: str | None = None
+    compress_ratio: int = 0
+    selection: str | None = None
+    max_context_len: int | None = None
+    sglang_cos_sin_layout: str | None = None
+    pool_tokens: int | None = None
+    csa2_window: str | None = None
 
     @property
     def is_mla(self) -> bool:
@@ -180,8 +216,28 @@ class Cell:
         return self.impl in DSA_IMPLS
 
     @property
+    def is_csa2(self) -> bool:
+        return self.impl in CSA2_IMPLS
+
+    @property
     def key(self) -> str:
-        if self.is_dsa:
+        if self.is_csa2:
+            op_tag = csa2_op_tag(
+                op=self.csa2_op,
+                compress_ratio=self.compress_ratio,
+                selection=self.selection,
+            )
+            settings_tag = csa2_settings_tag(
+                max_context_len=self.max_context_len,
+                pool_tokens=self.pool_tokens,
+                sglang_cos_sin_layout=self.sglang_cos_sin_layout,
+                window_kind=self.csa2_window,
+            )
+            return (
+                f"{self.impl}-{op_tag}-h{self.heads}-{self.pattern}"
+                f"-b{self.batch}-t{self.budget}{settings_tag}"
+            )
+        elif self.is_dsa:
             heads_tag = self.dsa_geometry
         elif self.is_mla:
             heads_tag = f"h{self.heads}"
@@ -406,6 +462,34 @@ def run_dsa(cell: Cell, args: argparse.Namespace) -> dict[str, object]:
         )
     )
     return record
+
+
+def run_csa2(cell: Cell, args: argparse.Namespace) -> dict[str, object]:
+    """A CSA2 cell: the batch as one extend call of whole prompts, each
+    sequence's kv_len its length, checked on its longest sequence's last
+    rows."""
+    lengths = cell.lengths
+    spec = cell_spec(
+        cell=cell,
+        q_lens=lengths,
+        kv_lens=lengths,
+        is_extend=True,
+        checks_longest=True,
+    )
+    return {
+        "key": cell.key,
+        "cell": dataclasses.asdict(cell),
+        "lengths": lengths,
+        "max_seqlen": max(lengths),
+        "libtpu_init_args": os.environ.get("LIBTPU_INIT_ARGS", ""),
+        **csa2_cell_record(
+            cell=cell,
+            spec=spec,
+            sglang_source=args.sglang_source,
+            vllm_source=args.vllm_source,
+            trace_directory=args.trace,
+        ),
+    }
 
 
 def build_flywheel(
@@ -728,7 +812,23 @@ def run(cell: Cell, args: argparse.Namespace) -> dict[str, object]:
     return record
 
 
+def make_csa2_cell(args: argparse.Namespace) -> Cell:
+    return Cell(
+        args.impl,
+        args.heads,
+        1,
+        CSA2_HEAD_DIM,
+        args.pattern,
+        args.batch,
+        args.budget,
+        CSA2_SWA_PAGE,
+        **csa2_cell_fields(args),
+    )
+
+
 def make_cell(args: argparse.Namespace) -> Cell:
+    if args.impl in CSA2_IMPLS:
+        return make_csa2_cell(args)
     is_mla = args.impl in MLA_PREFILL_IMPLS
     is_dsa = args.impl in DSA_IMPLS
     if args.page_size is not None:
@@ -774,7 +874,12 @@ def main(argv: list[str] | None = None) -> int:
         prepare_torchtpu_process()
     if cell.impl == "rpa" and args.rpa_table is None:
         args.rpa_table = tuned_table("rpa", jax.devices()[0].device_kind)
-    record = run_dsa(cell, args) if cell.is_dsa else run(cell, args)
+    if cell.is_csa2:
+        record = run_csa2(cell, args)
+    elif cell.is_dsa:
+        record = run_dsa(cell, args)
+    else:
+        record = run(cell, args)
     if args.output:
         write_record(args.output, record)
     print(json.dumps(record))
@@ -852,6 +957,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             " default: full causal"
         ),
     )
+    parser.add_argument(
+        "--sglang-source",
+        type=pathlib.Path,
+        help="sglang_csa2: a sglang-torchtpu checkout at the pinned commit",
+    )
+    add_csa2_arguments(parser=parser, context_default="the longest sequence")
     parser.add_argument("--output", type=pathlib.Path)
     parser.add_argument(
         "--trace",
@@ -860,8 +971,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = parser.parse_args(argv)
     dsa_error = dsa_args_error(args.impl, args.dsa_geometry, args.page_size)
+    csa2_error = csa2_args_error(args)
     if dsa_error is not None:
         parser.error(dsa_error)
+    elif csa2_error is not None:
+        parser.error(csa2_error)
+    elif args.impl in CSA2_IMPLS and args.page_size is not None:
+        parser.error(f"--impl {args.impl} takes no --page-size")
     elif args.impl not in MLA_PREFILL_IMPLS and args.kv_dtype != "bfloat16":
         parser.error(f"--impl {args.impl} takes a bfloat16 cache only")
     else:
