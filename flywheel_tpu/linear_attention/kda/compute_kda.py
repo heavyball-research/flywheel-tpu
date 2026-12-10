@@ -17,6 +17,7 @@
 import contextlib
 import functools
 import itertools
+import math
 import os
 from collections.abc import Callable
 
@@ -33,6 +34,7 @@ BLOCKS_PER_LEVEL = 4
 NUM_STATE_PHASES = 3
 HALF_WORD_BITS = 16
 LOW_HALF_MASK = (1 << HALF_WORD_BITS) - 1
+LOG2E = 1.0 / math.log(2)
 
 
 def profile_scope(name: str) -> contextlib.AbstractContextManager[None]:
@@ -45,13 +47,24 @@ def profile_scope(name: str) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
 
-def l2_norm(vectors: jax.Array) -> jax.Array:
+def l2_norm(vectors: jax.Array, scale: float = 1.0) -> jax.Array:
     # Note (david): rsqrt, since a divide by sqrt lowers to rsqrt + rcp and on
     # the lane-padded [heads, chunk, 1] norms every EUP push costs a whole vreg.
-    return vectors * jax.lax.rsqrt(
-        jnp.sum(vectors * vectors, axis=-1, keepdims=True, dtype=vectors.dtype)
-        + L2_NORM_EPS
+    # Folding scale into the norm's scalar rsqrt avoids a full-tensor multiply.
+    norm_sq = jnp.sum(
+        vectors * vectors, axis=-1, keepdims=True, dtype=vectors.dtype
     )
+    if scale == 1.0:
+        return vectors * jax.lax.rsqrt(norm_sq + L2_NORM_EPS)
+    inv_scale_sq = 1.0 / (scale * scale)
+    return vectors * jax.lax.rsqrt(
+        norm_sq * inv_scale_sq + L2_NORM_EPS * inv_scale_sq
+    )
+
+
+def sigmoid(x: jax.Array) -> jax.Array:
+    """Numerically stable sigmoid in f32, preserving non-zero negative tails."""
+    return jax.nn.sigmoid(x.astype(jnp.float32)).astype(x.dtype)
 
 
 def log_decay(
@@ -59,24 +72,57 @@ def log_decay(
     a_log: jax.Array,
     dt_bias: jax.Array,
     lower_bound: float | None,
+    base2: bool = False,
+    exp_a_log: jax.Array | None = None,
 ) -> jax.Array:
     """Per-key-channel log decay of the KDA gate.
 
     -exp(a_log) * softplus(gate + dt_bias), or, with lower_bound set,
-    lower_bound * sigmoid(exp(a_log) * (gate + dt_bias)).
+    lower_bound * sigmoid(exp(a_log) * (gate + dt_bias)). With base2=True,
+    returns the log2 decay so callers can use exp2 directly without a per-exp
+    log2(e) multiply. Always evaluates softplus/sigmoid in f32 so bf16 inputs
+    do not round 1 + exp2(-|x|) to 1 or tanh(x / 2) to -1.
     """
-    biased_gate = gate + dt_bias
-    decay_rate = jnp.exp(a_log)
+    out_dtype = gate.dtype
+    biased_gate = gate.astype(jnp.float32) + dt_bias.astype(jnp.float32)
+    decay_rate = (
+        jnp.exp(a_log.astype(jnp.float32))
+        if exp_a_log is None
+        else exp_a_log.astype(jnp.float32)
+    )
     if lower_bound is None:
-        return -decay_rate * jax.nn.softplus(biased_gate)
+        if base2:
+            # log2(1 + exp(x)) = max(x*log2e, 0) + log2(1 + exp2(-|x*log2e|)).
+            # When y < 2e-3, 1.0 + y loses f32 mantissa bits (and rounds to 1.0
+            # below 2^-24), so use a 2nd-order Horner polynomial for log2(1+y):
+            # < 3e-5 relative error across all float32 inputs, 0 extra EUP ops.
+            x_log2 = biased_gate * LOG2E
+            y = jnp.exp2(-jnp.abs(x_log2))
+            log2_1py_small = y * (LOG2E + (-0.5 * LOG2E) * y)
+            log2_1py = jnp.where(y < 2e-3, log2_1py_small, jnp.log2(1.0 + y))
+            softplus_log2 = jnp.maximum(x_log2, 0.0) + log2_1py
+            res = (-decay_rate) * softplus_log2
+        else:
+            res = (-decay_rate) * jax.nn.softplus(biased_gate)
     else:
-        return lower_bound * jax.nn.sigmoid(decay_rate * biased_gate)
+        scale = lower_bound * LOG2E if base2 else lower_bound
+        res = scale * jax.nn.sigmoid(decay_rate * biased_gate)
+    return res.astype(out_dtype)
 
 
 def silu(pre_activation: jax.Array) -> jax.Array:
     # Note (david): the tanh form of x * sigmoid(x) is one EUP push, against
     # exp + rcp for jax.nn.silu.
-    return 0.5 * pre_activation * (1.0 + jnp.tanh(0.5 * pre_activation))
+    half = 0.5 * pre_activation
+    return half + half * jnp.tanh(half)
+
+
+def silu_from_half(half_pre_activation: jax.Array) -> jax.Array:
+    """silu(2 * h) = h + h * tanh(h), saving a full-width 0.5 multiply when
+    the 0.5 factor is folded into the preceding conv1d weights and bias."""
+    return half_pre_activation + half_pre_activation * jnp.tanh(
+        half_pre_activation
+    )
 
 
 def get_mask_dtype(dtype: jnp.dtype) -> jnp.dtype:
@@ -432,6 +478,38 @@ def fused_transpose_broadcast(
     return jnp.where(is_same_index, values, 0).sum(
         axis=src_dim, keepdims=True, dtype=dtype
     )
+
+
+def transpose_heads_to_col(values: jax.Array) -> jax.Array:
+    """[num_heads, cols] -> [num_heads, cols, 1] via 2D XLU transpose.
+
+    Pads num_heads to a multiple of SUBLANE_ALIGN so the transpose stays on
+    whole f32 sublane tiles, then slices each head's column.
+    """
+    dtype = values.dtype
+    vals_f32 = values.astype(jnp.float32)
+    num_heads, _ = vals_f32.shape
+    pad_heads = (-num_heads) % config.SUBLANE_ALIGN
+    if pad_heads:
+        vals_f32 = jnp.pad(vals_f32, ((0, pad_heads), (0, 0)))
+    transposed = jnp.transpose(vals_f32)
+    return jnp.stack(
+        [transposed[:, h : h + 1] for h in range(num_heads)], axis=0
+    ).astype(dtype)
+
+
+def beta_to_col(
+    beta: jax.Array, num_v_heads: int, head_start: int = 0
+) -> jax.Array:
+    """[1, chunk, gate_lanes] -> [num_v_heads, chunk, 1] via lane slices."""
+    b_2d = beta[0].astype(jnp.float32)
+    return jnp.stack(
+        [
+            b_2d[:, h : h + 1]
+            for h in range(head_start, head_start + num_v_heads)
+        ],
+        axis=0,
+    ).astype(beta.dtype)
 
 
 def prepare_chunk(
@@ -1134,52 +1212,63 @@ def recurrent_kda(
     kq_head_dim, v_head_dim]. Positions at or past real_sizes repeat the last
     real state and are never written back to HBM.
     """
-    mask_dtype = get_mask_dtype(cfg.dtypes.compute)
+    compute = cfg.dtypes.compute
+    mask_dtype = get_mask_dtype(compute)
+    chunk = cfg.compute_chunk_size
     token_iota = jax.lax.broadcasted_iota(
-        mask_dtype, (cfg.seq_tile_size, 1, cfg.compute_chunk_size, 1, 1), 2
+        mask_dtype, (cfg.seq_tile_size, 1, chunk, 1, 1), 2
     )
     is_real_token = token_iota < real_sizes.reshape(-1, 1, 1, 1, 1).astype(
         mask_dtype
     )
 
-    q_token = jnp.where(is_real_token, q_token.astype(cfg.dtypes.compute), 0)
-    k_token = jnp.where(is_real_token, k_token.astype(cfg.dtypes.compute), 0)
-    v_token = jnp.where(is_real_token, v_token.astype(cfg.dtypes.compute), 0)
+    q_token = jnp.where(is_real_token, q_token.astype(compute), 0)
+    k_token = jnp.where(is_real_token, k_token.astype(compute), 0)
+    v_token = jnp.where(is_real_token, v_token.astype(compute), 0)
 
-    b_token = b_token.astype(cfg.dtypes.compute)
-    g_token = g_token.astype(cfg.dtypes.compute)
+    b_token = b_token.astype(compute)
+    g_token = g_token.astype(compute)
 
-    a_log = a_log[None, :, None].astype(cfg.dtypes.compute)
-    dt_bias = dt_bias[None, :, None].astype(cfg.dtypes.compute)
+    a_log = a_log[None, :, None].astype(compute)
+    dt_bias = dt_bias[None, :, None].astype(compute)
 
-    q_token = l2_norm(q_token) * cfg.kq_head_dim**-0.5
+    q_token = l2_norm(q_token, scale=cfg.kq_head_dim**-0.5)
     k_token = l2_norm(k_token)
-    k_token_t = fused_transpose_broadcast(k_token, src_dim=4, dst_dim=3)
 
-    beta = b_token if cfg.beta_is_activated else jax.nn.sigmoid(b_token)
-    g = log_decay(g_token, a_log, dt_bias, cfg.lower_bound)
+    beta = b_token if cfg.beta_is_activated else sigmoid(b_token)
+    g = log_decay(g_token, a_log, dt_bias, cfg.lower_bound, base2=True)
 
     beta = jnp.where(is_real_token, beta, 0)
-    # Note (david): pad rows get log decay 0, a decay of exp(0) = 1, so they
-    # carry the previous state through unchanged.
     g = jnp.where(is_real_token, g, 0)
-    decay = jnp.exp(g)
-
-    beta = fused_transpose_broadcast(beta, src_dim=4, dst_dim=1)[
-        :, : cfg.num_v_heads
-    ]
-    decay = fused_transpose_broadcast(decay, src_dim=4, dst_dim=3)
+    decay = jnp.exp2(g).astype(compute)
 
     seq_outs = []
     seq_states = []
     for seq_idx in range(cfg.seq_tile_size):
+        k_t_seq = jnp.stack(
+            [
+                transpose_heads_to_col(k_token[seq_idx, :, t, 0, :])
+                for t in range(chunk)
+            ],
+            axis=1,
+        )
+        decay_seq = jnp.stack(
+            [
+                transpose_heads_to_col(decay[seq_idx, :, t, 0, :])
+                for t in range(chunk)
+            ],
+            axis=1,
+        )
+        beta_seq = beta_to_col(beta[seq_idx, :, :, 0, :], cfg.num_v_heads)[
+            :, :, None, :
+        ]
         out, window_states = recurrent_kda_per_seq(
             q_token[seq_idx],
             k_token[seq_idx],
-            k_token_t[seq_idx],
+            k_t_seq,
             v_token[seq_idx],
-            decay[seq_idx],
-            beta[seq_idx],
+            decay_seq,
+            beta_seq,
             state_prev[seq_idx],
             cfg,
         )
