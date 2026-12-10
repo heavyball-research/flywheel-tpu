@@ -167,6 +167,31 @@ def prepare_rotary(
         return q_coefficients, k_coefficients
 
 
+def rotate_heads(
+    heads: jax.Array, coefficients: jax.Array, *, interleaved: bool
+) -> jax.Array:
+    """(..., head_dim) heads rotated outside the kernels as rotate_tile rotates
+    a tile: in f32, rounded once to their dtype. coefficients is
+    prepare_rotary's packed cos/sin plane, broadcasting against heads."""
+    heads_f32 = heads.astype(jnp.float32)
+    packed = coefficients.astype(jnp.float32)
+    if interleaved:
+        cosine, sine = packed[..., 0::2], packed[..., 1::2]
+        first, second = heads_f32[..., 0::2], heads_f32[..., 1::2]
+    else:
+        half = heads.shape[-1] // 2
+        cosine, sine = packed[..., :half], packed[..., half:]
+        first, second = heads_f32[..., :half], heads_f32[..., half:]
+    rotated_first = first * cosine - second * sine
+    rotated_second = second * cosine + first * sine
+    if interleaved:
+        rotated = jnp.stack((rotated_first, rotated_second), axis=-1)
+        rotated = rotated.reshape(*rotated.shape[:-2], -1)
+    else:
+        rotated = jnp.concatenate((rotated_first, rotated_second), axis=-1)
+    return rotated.astype(heads.dtype)
+
+
 def rotate_tile(
     tile: jax.Array,
     coefficients: jax.Array,

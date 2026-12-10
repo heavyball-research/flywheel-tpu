@@ -527,8 +527,8 @@ def test_flash_attn_func_attention_sinks(layout, nheads, nheads_k, mask_kwargs):
     ],
 )
 def test_flash_attn_func_attention_sinks_head_pairs(mask_kwargs):
-    # Note (deepolar): token-major head_dim 64 pairs two heads per block on
-    # every backend, so the second pipeline head must read its own sink.
+    # Note (deepolar): token-major head_dim 64 packs each head's K and V into
+    # one 128-lane row, and every head must still read its own sink.
     q, k, v = random_qkv(0, 2, 256, 4, 4, 64)
     sinks = random_sinks(4)
     out, lse = flash_attn_func(

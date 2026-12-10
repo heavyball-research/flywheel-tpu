@@ -25,7 +25,10 @@ from flywheel_tpu.softmax_attention.kernels.kv_cache_write import (
 )
 from flywheel_tpu.softmax_attention.kv_layout import (
     check_merged_kv_dtype,
+    is_head_dim_packed,
     merged_cache_heads,
+    packed_kv_pairs,
+    resolve_packed_kv_heads,
 )
 
 
@@ -49,7 +52,23 @@ def write_kv_cache_pages(
     i32[3, n] and num_slices i32[1]: column j < num_slices[0] of slices is
     (cache_row_start, new_row_start, length) in rows of the flat (P * S) cache
     view and of k / v, each piece inside one page; later columns are ignored.
+
+    At D = 64 kv_cache is the head_dim-packed cache (P, S, H padded to whole
+    words, 128) (kv_layout.paged_cache_shape), each head's K and V packed into
+    one row; it is written as the merged cache of its packed rows.
     """
+    if v.shape != k.shape:
+        raise ValueError(
+            f"k and v must share one (T, H, D) shape; got {k.shape=},"
+            f" {v.shape=}."
+        )
+    _, _, head_dim = k.shape
+    if is_head_dim_packed(head_dim):
+        resolve_packed_kv_heads(kv_cache.shape, kv_cache.dtype, k.shape[1])
+        k, v = packed_kv_pairs(k, v)
+        return write_kv_cache_pages(
+            k, v, kv_cache, slices, num_slices, interpret=interpret
+        )
     _, num_kv_heads, head_dim = k.shape
     _, _, cache_heads, cache_head_dim = kv_cache.shape
     check_merged_kv_dtype(kv_cache.dtype)
@@ -58,7 +77,7 @@ def write_kv_cache_pages(
             f"k, v and the cache must share one dtype; got {k.dtype},"
             f" {v.dtype}, {kv_cache.dtype}."
         )
-    if v.shape != k.shape or (cache_heads, cache_head_dim) != (
+    if (cache_heads, cache_head_dim) != (
         merged_cache_heads(num_kv_heads, kv_cache.dtype),
         head_dim,
     ):

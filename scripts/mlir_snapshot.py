@@ -349,19 +349,9 @@ def dense_cases() -> list[Case]:
             head_major_qkv(2, 4, 4, 512, 512, 64),
             dict(causal=True),
         ),
-        # Note: 1024 flat heads of d64 at 512 hit the tuned table's seq_minor
-        # layout with transposed PV and a 16-head fold.
+        # Note: Q and K rotate before K and V pack into 128-lane rows.
         Case(
-            "fwd_causal_mha_d64_tuned_seq_minor",
-            api,
-            entry,
-            head_major_qkv(32, 32, 32, 512, 512, 64),
-            dict(causal=True),
-        ),
-        # Note: 256 flat heads of d64 at 2048 hit seq_minor and transposed PV
-        # with no head fold; Q and K rotate on that layout.
-        Case(
-            "fwd_causal_mha_d64_tuned_seq_minor_fold1_rotary",
+            "fwd_causal_mha_d64_rotary",
             api,
             entry,
             head_major_qkv(8, 32, 32, 2048, 2048, 64) | rotary_tables(2048, 64),
@@ -469,7 +459,7 @@ def dense_cases() -> list[Case]:
             dict(causal=True, token_major=True, head_dim=128),
         ),
         Case(
-            "fwd_token_major_causal_mha_d64_paired",
+            "fwd_token_major_causal_mha_d64",
             api,
             entry,
             token_major_qkv(2, 512, 4, 4, 64),
@@ -483,15 +473,6 @@ def dense_cases() -> list[Case]:
             entry,
             token_major_qkv(32, 512, 16, 16, 128) | rotary_tables(512, 128),
             dict(causal=True, token_major=True, head_dim=128),
-        ),
-        # Note: 32 heads of d64 per row at 1024 hit a tuned fold of 4 (two
-        # lane tiles of paired heads) with 4 stages.
-        Case(
-            "fwd_token_major_full_mha_d64_tuned_fold4_stages4",
-            api,
-            entry,
-            token_major_qkv(16, 1024, 32, 32, 64),
-            dict(token_major=True, head_dim=64),
         ),
         Case(
             "fwd_token_major_window_softcap_sink_lse_gqa",
@@ -657,7 +638,7 @@ def backward_cases() -> list[Case]:
             dict(causal=True),
         ),
         Case(
-            "bwd_token_major_causal_mha_d64_paired",
+            "bwd_token_major_causal_mha_d64",
             api,
             entry,
             _with_dout(token_major_qkv(2, 512, 4, 4, 64)),

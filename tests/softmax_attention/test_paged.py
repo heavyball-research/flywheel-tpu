@@ -32,6 +32,7 @@ from flywheel_tpu import flash_attn_varlen_func, flash_attn_with_kvcache
 from flywheel_tpu.softmax_attention.dispatch import resolve_paged_tiles
 from flywheel_tpu.softmax_attention.inputs import make_variant
 from flywheel_tpu.softmax_attention.kernels import fwd_paged
+from flywheel_tpu.softmax_attention.kv_layout import HEAD_DIM_PACKED_KV
 from flywheel_tpu.softmax_attention.mxu.config import paged_uses_mxu_pipeline
 from tests.softmax_attention.util import (
     apply_rotary_emb,
@@ -214,19 +215,32 @@ def ragged_reference(
 
 
 def interleave(kc, vc):
-    """The merged cache of K and V pages (pages, page_size, kv_heads, dim): each
-    token row holds each head's K row then its V row, [k0, v0, k1, v1, ...]."""
+    """The paged cache of K and V pages (pages, page_size, kv_heads, dim): each
+    token row holds each head's K row then its V row, [k0, v0, k1, v1, ...];
+    at HEAD_DIM_PACKED_KV, (pages, page_size, rows, 2 * dim), the bytes of
+    tpu-inference's merge_kv: each head's row is its K then its V, kv_heads
+    padded with zero heads to whole u32 words."""
     num_pages, page_size, kv_heads, head_dim = kc.shape
+    if head_dim == HEAD_DIM_PACKED_KV:
+        # Note (david): a u32 word holds 2 bf16 or 4 fp8 heads.
+        heads_per_word = 4 // kc.dtype.itemsize
+        return jnp.pad(
+            jnp.concatenate((kc, vc), axis=-1),
+            ((0, 0), (0, 0), (0, -kv_heads % heads_per_word), (0, 0)),
+        )
     return jnp.stack((kc, vc), axis=3).reshape(
         num_pages, page_size, 2 * kv_heads, head_dim
     )
 
 
-def deinterleave(kv_cache):
-    """interleave's inverse: the (K pages, V pages) of a merged cache."""
-    num_pages, page_size, cache_heads, head_dim = kv_cache.shape
+def deinterleave(kv_cache, kv_heads, head_dim):
+    """interleave's inverse: the (K pages, V pages) of a paged cache."""
+    if head_dim == HEAD_DIM_PACKED_KV:
+        rows = kv_cache[:, :, :kv_heads]
+        return rows[..., :head_dim], rows[..., head_dim:]
+    num_pages, page_size, cache_heads, cache_head_dim = kv_cache.shape
     pairs = kv_cache.reshape(
-        num_pages, page_size, cache_heads // 2, 2, head_dim
+        num_pages, page_size, cache_heads // 2, 2, cache_head_dim
     )
     return pairs[..., 0, :], pairs[..., 1, :]
 
@@ -253,7 +267,7 @@ def run_extend(
     return (
         attention_outputs[0],
         attention_outputs[1] if return_lse else None,
-        *deinterleave(kv_cache),
+        *deinterleave(kv_cache, *kc.shape[2:]),
     )
 
 
@@ -302,6 +316,7 @@ def run_paged(
         interpret=INTERPRET,
         block_table=table,
         seqused_k=seqused,
+        nheads_k=kc.shape[2],
         **kwargs,
     )
     out, lse = attention_outputs if return_lse else (attention_outputs, None)
@@ -416,22 +431,27 @@ def test_ragged_cache_head_tiles(heads, kv_heads, head_dim):
 
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("heads,kv_heads", [(4, 4), (4, 1), (6, 3)])
+@pytest.mark.parametrize(
+    "heads,kv_heads,head_dim",
+    [(4, 4, 128), (4, 1, 128), (6, 3, 128), (4, 1, HEAD_DIM_PACKED_KV)],
+)
 def test_paged_rotary_q_at_cache_positions(
-    heads, kv_heads, causal, rotary_interleaved
+    heads, kv_heads, head_dim, causal, rotary_interleaved
 ):
     # Note (david): the cache holds K already rotated, so the paged path rotates
     # Q only (rotary_k=False), token t of a request at cache_seqlens + t, as
     # FlashAttention's kvcache test rotates the appended q; under a non-causal
     # mask FlashAttention puts every query at cache_seqlens instead. The tables
-    # are f32, as serving passes them.
+    # are f32, as serving passes them. At head_dim 64 Q rotates before it is
+    # padded to the packed cache's rows.
     q, kc, vc, k, v, cu, lengths, table = random_ragged_case(
         lengths=(3, 1, 130),
         prefixes=(127, 0, 251),
         heads=heads,
         kv_heads=kv_heads,
+        head_dim=head_dim,
     )
-    seqlen_ro, head_dim = table.shape[1] * kc.shape[1], q.shape[-1]
+    seqlen_ro = table.shape[1] * kc.shape[1]
     angle = (
         np.random.default_rng(23).random((seqlen_ro, head_dim // 2))
         * 2
@@ -606,10 +626,18 @@ def test_ragged_cache_prefill_gqa_regression():
 @pytest.mark.parametrize("append", [False, True])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize(
-    "heads,kv_heads,seqlen_q", [(32, 8, 4), (32, 8, 16), (8, 1, 16), (6, 3, 3)]
+    "heads,kv_heads,seqlen_q,head_dim",
+    [
+        (32, 8, 4, 128),
+        (32, 8, 16, 128),
+        (8, 1, 16, 128),
+        (6, 3, 3, 128),
+        (16, 2, 4, HEAD_DIM_PACKED_KV),
+        (24, 3, 3, HEAD_DIM_PACKED_KV),
+    ],
 )
 def test_verify_window_on_the_decode_kernel(
-    heads, kv_heads, seqlen_q, causal, append
+    heads, kv_heads, seqlen_q, head_dim, causal, append
 ):
     # Note (david): the prefixes put windows on, before and across page edges,
     # and the last request is past num_active, so its rows must come back out =
@@ -619,6 +647,7 @@ def test_verify_window_on_the_decode_kernel(
         prefixes=(128, 256 - seqlen_q + 1, 127, 200),
         heads=heads,
         kv_heads=kv_heads,
+        head_dim=head_dim,
         padding=0,
     )
     batch = table.shape[0]
@@ -656,6 +685,7 @@ def test_verify_window_on_the_decode_kernel(
             causal=causal,
             return_softmax_lse=True,
             interpret=INTERPRET,
+            nheads_k=kv_heads,
         )
 
     jaxpr = str(jax.make_jaxpr(_window_attention)(interleave(kc, vc)))
@@ -664,7 +694,7 @@ def test_verify_window_on_the_decode_kernel(
     actual = (
         out.reshape(q.shape),
         lse.transpose(1, 0, 2).reshape(heads, -1),
-        *deinterleave(kv_cache),
+        *deinterleave(kv_cache, *kc.shape[2:]),
     )
     assert_extend_matches(
         actual, expected, cu[: num_active + 1], lengths[:num_active]
@@ -1035,25 +1065,31 @@ def run_decode(q, kc, vc, k, v, cu, lengths, table, **kwargs):
         interpret=INTERPRET,
         **kwargs,
     )
-    return (out[:, 0], lse[:, :, 0].T, *deinterleave(kv_cache))
+    return (out[:, 0], lse[:, :, 0].T, *deinterleave(kv_cache, *kc.shape[2:]))
 
 
 @pytest.mark.parametrize("entry", ["varlen", "kvcache", "decode"])
 @pytest.mark.parametrize(
-    "heads,kv_heads,window_left,softcap",
+    "heads,kv_heads,window_left,softcap,head_dim",
     [
-        (8, 2, None, 0.0),
-        (8, 2, 127, 0.0),
-        (4, 4, None, 30.0),
-        (64, 8, 127, 0.0),
+        (8, 2, None, 0.0, 128),
+        (8, 2, 127, 0.0, 128),
+        (4, 4, None, 30.0, 128),
+        (64, 8, 127, 0.0, 128),
+        (64, 8, 127, 0.0, HEAD_DIM_PACKED_KV),
+        (16, 2, None, 0.0, HEAD_DIM_PACKED_KV),
+        (8, 1, 127, 30.0, HEAD_DIM_PACKED_KV),
     ],
 )
-def test_paged_attention_sinks(entry, heads, kv_heads, window_left, softcap):
+def test_paged_attention_sinks(
+    entry, heads, kv_heads, window_left, softcap, head_dim
+):
     # Note (deepolar): sinks near the rows' lse move a large share of each
     # head's mass off the keys, so a sink dropped from either the output or the
-    # lse fails the check. 64:8 heads with a 128-token window are gpt-oss's
-    # sliding layers. A request with no new tokens owns no rows, so it checks
-    # that the sinks stay with their heads across requests.
+    # lse fails the check. 64:8 heads at head_dim 64 with a 128-token window
+    # are gpt-oss's sliding layers, on vLLM's head_dim-packed cache, and 1 KV
+    # head pads its word. A request with no new tokens owns no rows, so it
+    # checks that the sinks stay with their heads across requests.
     if entry == "decode":
         lengths, prefixes, padding = (1, 1, 1), (0, 300, 900), 0
     else:
@@ -1063,6 +1099,7 @@ def test_paged_attention_sinks(entry, heads, kv_heads, window_left, softcap):
         prefixes=prefixes,
         heads=heads,
         kv_heads=kv_heads,
+        head_dim=head_dim,
         capacity=1024,
         padding=padding,
     )
@@ -1154,7 +1191,7 @@ def test_verify_window_attention_sinks(heads, kv_heads, seqlen_q, append):
     actual = (
         out.reshape(q.shape),
         lse.transpose(1, 0, 2).reshape(heads, -1),
-        *deinterleave(kv_cache),
+        *deinterleave(kv_cache, *kc.shape[2:]),
     )
     assert_extend_matches(
         actual, expected, cu[: num_active + 1], lengths[:num_active]
@@ -1162,20 +1199,25 @@ def test_verify_window_attention_sinks(heads, kv_heads, seqlen_q, append):
 
 
 @pytest.mark.parametrize("window_left", [127, None])
-def test_paged_decode_attention_sinks_gpt_oss(window_left):
-    # Note (deepolar): gpt-oss decodes 64 q heads on 8 kv heads at head_dim 64;
-    # the paged extend kernel still needs head_dim 128, so decode alone runs it.
+@pytest.mark.parametrize(
+    "heads,kv_heads", [(64, 8), (16, 2), (8, 1), (8, 8), (16, 4)]
+)
+def test_paged_decode_attention_sinks_gpt_oss(window_left, heads, kv_heads):
+    # Note (deepolar): gpt-oss decodes 8 q heads per kv head at head_dim 64,
+    # 8 kv heads in all and 2 or 1 per chip under tensor parallelism, on vLLM's
+    # head_dim-packed cache. 1 and 4 q heads per kv head group several kv heads
+    # into one query tile.
     case = random_ragged_case(
         lengths=(1, 1, 1),
         prefixes=(0, 300, 900),
-        heads=64,
-        kv_heads=8,
-        head_dim=64,
+        heads=heads,
+        kv_heads=kv_heads,
+        head_dim=HEAD_DIM_PACKED_KV,
         capacity=1024,
         padding=0,
     )
     sinks = jnp.asarray(
-        np.random.default_rng(3).uniform(-2.0, 8.0, 64), jnp.float32
+        np.random.default_rng(3).uniform(-2.0, 8.0, heads), jnp.float32
     )
     expected = ragged_reference(
         *case, causal=True, window_left=window_left, sinks=sinks
@@ -1190,11 +1232,52 @@ def test_paged_decode_attention_sinks_gpt_oss(window_left):
 
 
 @pytest.mark.parametrize("dtype", [jnp.float8_e4m3fn, jnp.float8_e5m2])
+@pytest.mark.parametrize("entry", ["varlen", "kvcache", "decode"])
+@pytest.mark.parametrize(
+    "heads,kv_heads,window_left",
+    [(64, 8, 127), (8, 1, None), (12, 3, None), (16, 4, 127)],
+)
+def test_paged_fp8_head_dim_packed(dtype, entry, heads, kv_heads, window_left):
+    # Note (david): vLLM's fp8 cache at head_dim 64 packs four heads' (K | V)
+    # rows a word, a head count off a multiple of 4 padded with zero heads; the
+    # unit descales leave the reference on the cached fp8 values.
+    if entry == "decode":
+        lengths, prefixes, padding = (1, 1, 1), (0, 300, 900), 0
+    else:
+        lengths, prefixes, padding = (131, 17, 0), (123, 900, 64), 5
+    q, kc, vc, k, v, cu, lens, table = random_ragged_case(
+        lengths=lengths,
+        prefixes=prefixes,
+        heads=heads,
+        kv_heads=kv_heads,
+        head_dim=HEAD_DIM_PACKED_KV,
+        capacity=1024,
+        padding=padding,
+    )
+    kc, vc, k, v = (x.astype(dtype) for x in (kc, vc, k, v))
+    case = (q, kc, vc, k, v, cu, lens, table)
+    window_size = (-1 if window_left is None else window_left, 0)
+    expected = ragged_reference(*case, causal=True, window_left=window_left)
+    run = {"varlen": run_paged, "kvcache": run_extend, "decode": run_decode}
+    actual = run[entry](*case, causal=True, window_size=window_size)
+    assert_extend_matches(actual, expected, case[5], case[6])
+
+
+@pytest.mark.parametrize("dtype", [jnp.float8_e4m3fn, jnp.float8_e5m2])
 @pytest.mark.parametrize("entry", ["kvcache", "decode"])
 @pytest.mark.parametrize(
-    "heads,kv_heads,window_left", [(8, 2, None), (64, 8, 127), (4, 4, None)]
+    "heads,kv_heads,window_left,head_dim",
+    [
+        (8, 2, None, 128),
+        (64, 8, 127, 128),
+        (4, 4, None, 128),
+        (64, 8, 127, HEAD_DIM_PACKED_KV),
+        (8, 1, None, HEAD_DIM_PACKED_KV),
+    ],
 )
-def test_paged_fp8_attention_sinks(dtype, entry, heads, kv_heads, window_left):
+def test_paged_fp8_attention_sinks(
+    dtype, entry, heads, kv_heads, window_left, head_dim
+):
     # Note (deepolar): a sink joins after the descales, so it must not take the
     # K descale and the V descale must still scale the output. A sink call then
     # equals the plain call exactly: out_s = out * sigmoid(lse - sink) and
@@ -1208,6 +1291,7 @@ def test_paged_fp8_attention_sinks(dtype, entry, heads, kv_heads, window_left):
         prefixes=prefixes,
         heads=heads,
         kv_heads=kv_heads,
+        head_dim=head_dim,
         capacity=1024,
         padding=padding,
     )

@@ -78,6 +78,7 @@ from flywheel_tpu.softmax_attention.dma import advance, fold_row, hbm_window
 from flywheel_tpu.softmax_attention.kv_layout import (
     kv_heads_per_word,
     kv_word_rows,
+    packed_heads_per_word,
 )
 from flywheel_tpu.softmax_attention.mask import apply_packed_bounds_mask
 from flywheel_tpu.softmax_attention.rotary import rotate_tile
@@ -152,49 +153,13 @@ def fold_lane(
     block: int,
     width: int | None,
     layout: QKVLayout,
-) -> tuple[jax.Ref, jax.Array | int | None]:
-    """Pipeline head g's window of a per-slot staging ref, and the half of its
-    lane pair's tile the head holds (None unless the fold is lane-paired).
+) -> jax.Ref:
+    """Pipeline head g's window of a per-slot staging ref.
 
     width is the head's lane width under a lane fold, else None, and layout
     the ref's token axis order.
     """
-    if traits.is_lane_paired:
-        tile_start = (g // traits.heads_per_lane_tile) * NUM_LANES
-        return (
-            stage_ref.at[:, pl.ds(tile_start, NUM_LANES)],
-            g % traits.heads_per_lane_tile,
-        )
-    else:
-        return (
-            fold_row(stage_ref, g, block, traits.head_fold, layout, width),
-            None,
-        )
-
-
-def take_half(
-    value: jax.Array, half: jax.Array | int | None, width: int | None
-) -> jax.Array:
-    """value's lane half half of width lanes; value itself for half None."""
-    if half is None:
-        return value
-    else:
-        return value[..., half * width : (half + 1) * width]
-
-
-def set_half(
-    value: jax.Array, half: int, width: int, new_half: jax.Array
-) -> jax.Array:
-    """value with its lane half half of width lanes replaced by new_half."""
-    # Note (david): jnp .at[].set lowers to scatter, which Pallas TPU lacks,
-    # so replace the half with a static split + concatenate.
-    *_, value_width = value.shape
-    halves = [
-        value[..., i * width : (i + 1) * width]
-        for i in range(value_width // width)
-    ]
-    halves[half] = new_half
-    return jnp.concatenate(halves, axis=-1)
+    return fold_row(stage_ref, g, block, traits.head_fold, layout, width)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -331,7 +296,7 @@ def rotate_staged(
     place by the coefficients of coeff_vmem_ref."""
     lane_width_qk = traits.lane_width_qk
     for g in range(traits.head_fold):
-        head_ref, half = fold_lane(
+        head_ref = fold_lane(
             traits,
             stage_vmem_ref.at[slot],
             g,
@@ -345,18 +310,11 @@ def rotate_staged(
                 traits, head_ref, coeff_vmem_ref.at[slot, coeff_group], block
             )
             continue
-        staged = head_ref[...]
-        head_value = take_half(staged, half, lane_width_qk)
-        rotated = rotate_tile(
-            head_value,
+        head_ref[...] = rotate_tile(
+            head_ref[...],
             coeff_vmem_ref[slot, coeff_group],
             interleaved=traits.rotary_interleaved,
             head_dim_minor=traits.is_head_dim_minor,
-        )
-        head_ref[...] = (
-            rotated
-            if half is None
-            else set_half(staged, half, lane_width_qk, rotated)
         )
 
 
@@ -495,9 +453,8 @@ class KVRefs:
         kv_compute_index: jax.Array | int,
         kv_slot: jax.Array | int,
     ) -> jax.Array:
-        """A fragment's V operand as loaded, before a lane pair's half is
-        picked."""
-        v_ref, _ = fold_lane(
+        """A fragment's V operand as loaded."""
+        v_ref = fold_lane(
             traits,
             self.v_vmem_ref.at[kv_slot],
             g,
@@ -611,13 +568,15 @@ class PagedKVRefs:
     """The paged K and V stream: the merged interleaved cache, the ring
     staging one kv head's word rows of a block, the K and V planes a staged
     block unpacks into (None on an explicit MXU build), and the kernel's DMA
-    semaphores."""
+    semaphores. is_head_dim_packed reads a head_dim-packed cache, whose word
+    holds packed_heads_per_word heads' (K | V) rows."""
 
     # [num_pages, page_size, cache_heads, D] cache dtype, full array, pl.ANY
     cache_hbm_ref: jax.Ref
     pair_vmem_ref: jax.Ref  # [slots, bkv, 1, kv_word_rows, D] cache dtype
     planes_vmem_ref: jax.Ref | None  # [2, bkv, D] bf16
     dma_sems: jax.Ref  # [NUM_SEMS + rotary streams, slots] DMA
+    is_head_dim_packed: bool
 
     @property
     def word_rows(self) -> int:
@@ -625,6 +584,8 @@ class PagedKVRefs:
 
     @property
     def heads_per_word(self) -> int:
+        if self.is_head_dim_packed:
+            return packed_heads_per_word(self.pair_vmem_ref.dtype)
         return kv_heads_per_word(self.pair_vmem_ref.dtype)
 
     @property
@@ -820,7 +781,7 @@ def qk(
             *_, q_width = q_vmem_ref.shape
             q = q_vmem_ref[q_slot, :, slice_q, :].reshape(frag_rows, q_width)
         else:
-            q_ref, _ = fold_lane(
+            q_ref = fold_lane(
                 traits,
                 q_vmem_ref.at[q_slot],
                 g,
@@ -832,7 +793,7 @@ def qk(
         k = paged_fragment(traits, kv_refs, kv_compute_index, 0)
         dim_numbers = NT_DIM_NUMBERS
     else:
-        q_ref, q_half = fold_lane(
+        q_ref = fold_lane(
             traits,
             q_vmem_ref.at[q_slot],
             g,
@@ -840,7 +801,7 @@ def qk(
             lane_width_qk,
             traits.qkv_layout,
         )
-        k_ref, k_half = fold_lane(
+        k_ref = fold_lane(
             traits,
             kv_refs.k_vmem_ref.at[kv_slot],
             g,
@@ -850,8 +811,8 @@ def qk(
         )
         slice_k = pl.ds(kv_compute_index * bkv_compute, bkv_compute)
         if traits.is_head_dim_minor:
-            q = take_half(q_ref[slice_q, :], q_half, lane_width_qk)
-            k = take_half(k_ref[slice_k, :], k_half, lane_width_qk)
+            q = q_ref[slice_q, :]
+            k = k_ref[slice_k, :]
             dim_numbers = NT_DIM_NUMBERS
         else:
             q = q_ref[:, slice_q].T
@@ -1130,12 +1091,11 @@ def pv(
     o_vmem_ref = state.o_vmem_ref
     *_, o_width = o_vmem_ref.shape
     head_rows = pl.ds(g * group_bq, group_bq)
-    v_half = g % traits.heads_per_lane_tile if traits.is_lane_paired else None
 
     if traits.is_head_dim_minor:
         o_curr = lax.dot_general(
             probs,
-            take_half(v_tile, v_half, traits.lane_width_v),
+            v_tile,
             NN_DIM_NUMBERS,
             preferred_element_type=jnp.float32,
         )
@@ -1578,9 +1538,9 @@ def stage_row_out(
             else o_vmem_ref.at[finish.parity, head_rows]
         )
         if gqa_fold > 1:
-            head_o_stage_vmem_ref, o_half = o_stage_vmem_ref.at[out_slot], None
+            head_o_stage_vmem_ref = o_stage_vmem_ref.at[out_slot]
         else:
-            head_o_stage_vmem_ref, o_half = fold_lane(
+            head_o_stage_vmem_ref = fold_lane(
                 traits,
                 o_stage_vmem_ref.at[out_slot],
                 g,
@@ -1611,18 +1571,8 @@ def stage_row_out(
                 head_o_stage_vmem_ref[
                     :, pl.ds(q_compute_index * bq_compute, bq_compute), :
                 ] = o_normalized.reshape(gqa_fold, bq_compute, normalized_width)
-            elif o_half is None:
-                head_o_stage_vmem_ref[tile_index] = o_normalized
             else:
-                # Note (david): the stage tile holds both heads of the pair,
-                # and the head loop is sequential, so the other half is
-                # either untouched or already this step's final value.
-                head_o_stage_vmem_ref[tile_index] = set_half(
-                    head_o_stage_vmem_ref[tile_index],
-                    o_half,
-                    lane_width_v,
-                    o_normalized,
-                )
+                head_o_stage_vmem_ref[tile_index] = o_normalized
             return carry
 
         lax.fori_loop(

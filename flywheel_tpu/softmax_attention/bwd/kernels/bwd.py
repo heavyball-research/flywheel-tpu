@@ -45,7 +45,6 @@ from flywheel_tpu.softmax_attention.config import (
     LOG2E,
     NN_DIM_NUMBERS,
     NT_DIM_NUMBERS,
-    PAIRED_HEAD_DIM,
     BlockSizes,
     QKVLayout,
     TokenMajorInfo,
@@ -502,12 +501,11 @@ def flash_attn_bwd(
         if (
             head_dim is None
             or type(head_dim) is not int
-            or (head_dim % NUM_LANES and head_dim != PAIRED_HEAD_DIM)
+            or head_dim % NUM_LANES
         ):
             raise ValueError(
                 "token-major flash_attn_bwd requires a static head_dim with"
-                " head_dim % 128 == 0, or head_dim == 64 (paired); got"
-                f" {head_dim!r}."
+                f" head_dim % 128 == 0; got {head_dim!r}."
             )
         # Note (david): k/v carry the kv sequence and o/do the q one, so across
         # all five only the rank is shared; a rectangular backward differs in
@@ -544,34 +542,11 @@ def flash_attn_bwd(
             )
         head_dim_qk = head_dim
         head_dim_v = v.shape[-1] // kv_heads_per_row
-        if v.shape[-1] % kv_heads_per_row or (
-            head_dim_v % NUM_LANES and head_dim_v != PAIRED_HEAD_DIM
-        ):
+        if v.shape[-1] % kv_heads_per_row or head_dim_v % NUM_LANES:
             raise ValueError(
                 f"v fused width {v.shape[-1]} must split into"
-                f" {kv_heads_per_row} heads of a 128-multiple (or 64, paired)"
-                " head_dim."
+                f" {kv_heads_per_row} heads of a 128-multiple head_dim."
             )
-        if head_dim_qk % NUM_LANES or head_dim_v % NUM_LANES:
-            # Note (david): a d64 fold must span whole lane tiles on both the q
-            # and kv streams, which the unfolded kv side of GQA/MQA cannot; MLA
-            # cannot fold at all, and an odd per-row head count leaves no pair
-            # to fold.
-            if head_dim_v != head_dim_qk:
-                raise NotImplementedError(
-                    "token-major d64 requires head_dim_v == head_dim (no MLA);"
-                    f" got {head_dim_qk} vs {head_dim_v}."
-                )
-            if kv_heads_per_row != heads_per_row:
-                raise NotImplementedError(
-                    "token-major d64 is MHA-only (GQA/MQA's kv stream cannot be"
-                    " paired); pass head-major inputs instead."
-                )
-            if heads_per_row % 2:
-                raise ValueError(
-                    "token-major d64 requires an even per-row head count; got"
-                    f" {heads_per_row}."
-                )
         # Note (david): o holds one vector per q head whatever the kv head
         # count, so its fused width is heads_per_row * head_dim_v, which matches
         # v's only under MHA.
@@ -677,7 +652,7 @@ def flash_attn_bwd(
     # one kernel, not two.
     chunk_blocks = dq_acc_limit // (dq_acc_bytes // traits.num_q_blocks)
     should_chunk = (
-        (head_fold == 1 or is_gqa or traits.is_lane_paired)
+        (head_fold == 1 or is_gqa)
         and dq_acc_bytes > dq_acc_limit
         and chunk_blocks > 0
     )
@@ -806,10 +781,10 @@ def flash_attn_bwd(
                 " sequence across chips."
             )
         lse_log2, delta = _lse_log2_and_delta()
-        # Note (david): the general kernel runs unfolded for MHA, one kv head's
-        # q group for GQA/MQA, or an even DMA-alignment fold for d64
-        # token-major, so dense_params' group count is num_heads // head_fold.
-        assert head_fold == 1 or is_gqa or traits.is_lane_paired, (
+        # Note (david): the general kernel runs unfolded for MHA or one kv
+        # head's q group for GQA/MQA, so dense_params' group count is
+        # num_heads // head_fold.
+        assert head_fold == 1 or is_gqa, (
             head_fold,
             num_kv_heads,
         )

@@ -60,7 +60,6 @@ from flywheel_tpu.softmax_attention.config import (
     FWD_Q_COMPUTE_BLOCKS,
     MIN_NUM_STAGES,
     MIN_Q_TILES_PER_BLOCK,
-    PAIRED_HEAD_DIM,
     BlockSizes,
     KVCacheConfig,
     QKVLayout,
@@ -82,7 +81,10 @@ from flywheel_tpu.softmax_attention.kernels.fwd_paged import estimate_vmem_bytes
 from flywheel_tpu.softmax_attention.kernels.fwd_varlen import (
     flash_attn_forward_varlen,
 )
-from flywheel_tpu.softmax_attention.kv_layout import MIN_BLOCK_KV
+from flywheel_tpu.softmax_attention.kv_layout import (
+    MIN_BLOCK_KV,
+    merged_cache_view,
+)
 from flywheel_tpu.softmax_attention.mxu.config import (
     LOOP_BODY_TILES,
     MIN_BLOCK_BODIES,
@@ -608,6 +610,7 @@ def resolve_kvcache_config(
     append: bool,
     variant: Variant,
     merged_cache: bool,
+    is_head_dim_packed: bool,
     query_tokens: int,
 ) -> KVCacheConfig:
     """The (block_kv, block_kv_compute, num_kv_stages, items_per_step) of one
@@ -619,7 +622,14 @@ def resolve_kvcache_config(
     sliding_window (the left window bound) and return_lse read from variant;
     num_query_heads counts a folded window's query_tokens as query heads, as
     the kernel does. merged_cache is the kernel's one merged cache operand.
+    A head_dim-packed cache keys on q's head_dim and its KV heads, and sizes
+    the build on its merged view (kv_layout.merged_cache_view), whose
+    head_dim q is padded to.
     """
+    tuned_key_heads, tuned_key_head_dim = num_kv_heads, head_dim
+    num_kv_heads, head_dim = merged_cache_view(
+        num_kv_heads, head_dim, is_packed=is_head_dim_packed
+    )
     # Note (david): only a merged-cache decode, one query token a row, takes
     # the packed default. A window folds its tokens into the query rows, and
     # the packed step's score tiles, which the VMEM model leaves out, grow
@@ -642,8 +652,8 @@ def resolve_kvcache_config(
         has_packed_default=packed_default is not None,
         dtype=dtype,
         num_query_heads=num_query_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
+        num_kv_heads=tuned_key_heads,
+        head_dim=tuned_key_head_dim,
         capacity=capacity,
         batch=batch,
         append=append,
@@ -786,12 +796,6 @@ def resolve_bwd_config(
     # halve to the largest legal group instead of raising.
     while token_major and head_fold > 1 and num_heads % head_fold:
         head_fold //= 2
-    # Note (david): on d64 the fold is the DMA-alignment mechanism (a group must
-    # span whole lane tiles), so it must be even, even where folding does not
-    # pay; 2 always divides the per-row head count, which was checked to be
-    # even.
-    if token_major and head_dim_qk % NUM_LANES and head_fold % 2:
-        head_fold = 2
     return block_sizes, head_fold
 
 
@@ -1066,20 +1070,14 @@ def make_flash_attn_mha(
             " and transposed_pv=False (token axis must stay second-minor)."
         )
     head_dim_v = head_dim if head_dim_v is None else head_dim_v
-    if token_major is None:
-        is_lane_paired = False
-    else:
-        is_lane_paired = (
-            token_major.head_dim_qk % NUM_LANES != 0
-            or token_major.head_dim_v % NUM_LANES != 0
-        )
-        if is_lane_paired and (
-            token_major.head_dim_qk,
-            token_major.head_dim_v,
-        ) != (PAIRED_HEAD_DIM, PAIRED_HEAD_DIM):
+    if token_major is not None:
+        if (
+            token_major.head_dim_qk % NUM_LANES
+            or token_major.head_dim_v % NUM_LANES
+        ):
             raise ValueError(
-                "token-major requires head_dim % 128 == 0, or head_dim =="
-                f" head_dim_v == 64 (paired); got {token_major!r}."
+                "token-major requires head_dim and head_dim_v % 128 == 0; got"
+                f" {token_major!r}."
             )
         # Note (david): the schedule reads num_heads / num_kv_heads while the
         # DMA windows read token_major, so a disagreement would silently address
@@ -1133,11 +1131,6 @@ def make_flash_attn_mha(
         raise TypeError(f"head_fold must be an int, got {type(head_fold)}.")
     if head_fold <= 0:
         raise ValueError(f"head_fold must be positive, got {head_fold}.")
-    if is_lane_paired and head_fold % 2:
-        raise ValueError(
-            "token-major d64 requires an even head_fold (a DMA group must span"
-            f" whole 128-lane tiles); got {head_fold=}."
-        )
     if head_fold > 1:
         if q_heads_per_kv_head != 1:
             raise ValueError(
@@ -1146,13 +1139,10 @@ def make_flash_attn_mha(
             )
         if num_q_heads % head_fold:
             raise ValueError(f"{head_fold=} must divide {num_q_heads=}.")
-        # Note (david): a d64 lane-pair fold is the DMA-alignment mechanism, not
-        # an optimization, so it skips the single-block restriction that is only
-        # a performance heuristic for other dense folds.
         if is_varlen:
             has_foldable_blocks = block_sizes.block_q == block_sizes.block_kv
         else:
-            has_foldable_blocks = is_lane_paired or (
+            has_foldable_blocks = (
                 block_sizes.block_q == seqlen_q
                 and block_sizes.block_kv == seqlen_q
             )
@@ -1401,12 +1391,7 @@ def get_kernel(
                 head_dim,
                 head_dim_v,
             )
-    # Note (david): token-major d64 pairs heads, so the fold is the DMA
-    # alignment unit and an odd fold is bumped to the minimal pair.
-    if token_major and head_dim % NUM_LANES and head_fold % 2:
-        kernel_head_fold = 2
-    else:
-        kernel_head_fold = head_fold
+    kernel_head_fold = head_fold
     if token_major:
         token_major_info = TokenMajorInfo(
             batch=kernel_batch,
@@ -1588,7 +1573,10 @@ def resolve_paged_block_sizes(
     left window bound size the tiles. A pinned block_sizes is only checked
     against the VMEM budget.
     """
-    num_q_heads, total_q, head_dim = q.shape
+    num_q_heads, total_q, _ = q.shape
+    # Note (david): the kernel computes at the cache's row width, q's head_dim
+    # or, on a head_dim-packed cache, the packed row's.
+    *_, head_dim = kv_cache.shape
     page_size = kv_cache.shape[1]
     capacity = jnp.shape(block_table)[1] * page_size
     if rotary is None:

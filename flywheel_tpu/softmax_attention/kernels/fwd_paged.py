@@ -92,10 +92,13 @@ from flywheel_tpu.softmax_attention.fwd_call import (
     rotary_fields,
 )
 from flywheel_tpu.softmax_attention.kv_layout import (
+    HEAD_DIM_PACKED_KV,
+    is_head_dim_packed,
     kv_word_halves,
     kv_word_rows,
     load_staged_words,
     resolve_merged_kv_heads,
+    resolve_packed_kv_heads,
     staged_words,
 )
 from flywheel_tpu.softmax_attention.mxu.config import (
@@ -304,17 +307,31 @@ def unpack_paged_block(
                 bkv_compute,
                 1,
             )
-            k_rows, _ = kv_word_halves(words, kv_head, pair_vmem_ref.dtype)
+            k_rows, _ = kv_word_halves(
+                words,
+                kv_head,
+                pair_vmem_ref.dtype,
+                is_packed=kv_refs.is_head_dim_packed,
+            )
             _, v_rows = kv_word_halves(
-                _valid_only(words), kv_head, pair_vmem_ref.dtype
+                _valid_only(words),
+                kv_head,
+                pair_vmem_ref.dtype,
+                is_packed=kv_refs.is_head_dim_packed,
             )
         else:
+            # Note (david): a head_dim-packed word's rows are two heads' (K |
+            # V) rows, each read as both.
             k_rows, v_rows = (
                 pair_vmem_ref[
                     kv_slot,
                     tile_rows,
                     0,
-                    2 * (kv_head % heads_per_word) + kv_part,
+                    (
+                        kv_head % heads_per_word
+                        if kv_refs.is_head_dim_packed
+                        else 2 * (kv_head % heads_per_word) + kv_part
+                    ),
                     :,
                 ]
                 for kv_part in range(2)
@@ -370,6 +387,7 @@ def split_paged_refs(
             pair_vmem_ref=pair_vmem_ref,
             planes_vmem_ref=planes_vmem_ref,
             dma_sems=dma_sems,
+            is_head_dim_packed=traits.paged.is_head_dim_packed,
         ),
         out_refs=OutRefs(
             o_hbm_ref=o_hbm_ref,
@@ -1209,6 +1227,30 @@ def estimate_vmem_bytes(
     return scratch_bytes + temporary_bytes
 
 
+def resolve_paged_kv_heads(
+    head_dim: int, kv_cache: jax.Array, nheads_k: int | None
+) -> tuple[int, bool]:
+    """(KV heads, is_head_dim_packed) of a paged cache read with q of
+    head_dim: merged, or at kv_layout.HEAD_DIM_PACKED_KV packed along
+    head_dim, its rows twice q's width."""
+    if is_head_dim_packed(head_dim):
+        num_kv_heads = resolve_packed_kv_heads(
+            kv_cache.shape, kv_cache.dtype, nheads_k
+        )
+        return num_kv_heads, True
+    *_, cache_heads, cache_head_dim = kv_cache.shape
+    if cache_head_dim != head_dim or head_dim % NUM_LANES:
+        raise ValueError(
+            f"head_dim must be a multiple of {NUM_LANES} shared by q and the"
+            f" cache, or {HEAD_DIM_PACKED_KV} on a cache packed along"
+            f" head_dim; got q {head_dim}, cache {cache_head_dim}."
+        )
+    num_kv_heads = resolve_merged_kv_heads(
+        cache_heads, kv_cache.dtype, nheads_k
+    )
+    return num_kv_heads, False
+
+
 def check_paged_inputs(
     q: jax.Array,
     kv_cache: jax.Array,
@@ -1236,15 +1278,8 @@ def check_paged_inputs(
             "kv_cache must be one merged (num_pages, page_size, cache_heads,"
             f" head_dim) cache; got {kv_cache.shape}."
         )
-    _, page_size, cache_heads, cache_head_dim = kv_cache.shape
-    num_kv_heads = resolve_merged_kv_heads(
-        cache_heads, kv_cache.dtype, nheads_k
-    )
-    if cache_head_dim != head_dim or head_dim % NUM_LANES:
-        raise ValueError(
-            f"head_dim must be a multiple of {NUM_LANES} shared by q and the"
-            f" cache; got q {head_dim}, cache {cache_head_dim}."
-        )
+    _, page_size, *_ = kv_cache.shape
+    num_kv_heads, _ = resolve_paged_kv_heads(head_dim, kv_cache, nheads_k)
     # Note (david): each page is its own DMA, so smaller pages would leave the
     # kv stream descriptor-bound.
     if page_size % PAGE_SIZE_MULTIPLE:
@@ -1434,7 +1469,10 @@ def flash_attn_varlen_paged(
     merged_cache_heads(nheads_k), head_dim) pool, bf16 or fp8, whose token rows
     interleave the kv heads' K and V rows (kv_layout's merged order); nheads_k
     defaults to half its head axis, and an fp8 pool, which pads an odd head
-    count, needs it. An fp8 pool is widened to bf16 once per staged block;
+    count, needs it. With q at head_dim 64 kv_cache is the head_dim-packed
+    (num_pages, page_size, rows, 128) cache, which needs nheads_k; q is
+    padded to the row width and out keeps q's head_dim. An fp8 pool is
+    widened to bf16 once per staged block;
     k_scale multiplies every score and v_scale the output, both scalars that
     may be traced (variant.has_kv_scales). seqused_k is each sequence's kv
     length with its new tokens, which the cache must already hold; a
@@ -1465,11 +1503,20 @@ def flash_attn_varlen_paged(
         )
     variant.check_sinks_operand(sinks)
     causal = window_right == 0
-    num_q_heads, total_q, head_dim = q.shape
-    _, page_size, cache_heads, _ = kv_cache.shape
-    num_kv_heads = resolve_merged_kv_heads(
-        cache_heads, kv_cache.dtype, nheads_k
+    num_q_heads, total_q, out_head_dim = q.shape
+    _, page_size, _, head_dim = kv_cache.shape
+    num_kv_heads, is_packed_cache = resolve_paged_kv_heads(
+        out_head_dim, kv_cache, nheads_k
     )
+    if is_packed_cache:
+        if rotary is not None:
+            raise NotImplementedError(
+                "fused RoPE rotates every lane of the packed (K | V) row width"
+                " q is padded to; rotate q before the call."
+            )
+        # Note (david): q's zero upper lanes score the packed row's K half
+        # alone, and the output's upper lanes are P @ V.
+        q = jnp.pad(q, ((0, 0), (0, 0), (0, head_dim - out_head_dim)))
     cu_seqlens_q = jnp.asarray(cu_seqlens_q)
     seqused_k = jnp.asarray(seqused_k)
     block_table = jnp.asarray(block_table)
@@ -1493,6 +1540,7 @@ def flash_attn_varlen_paged(
         page_size=page_size,
         pages_per_seq=pages_per_seq,
         is_bitcast_load=not interpret,
+        is_head_dim_packed=is_packed_cache,
     )
 
     padded_total_q = round_up(total_q, bq)
@@ -1568,6 +1616,6 @@ def flash_attn_varlen_paged(
     )
     if variant.return_lse:
         out, lse = outputs
-        return out[:, :total_q], lse[:, :total_q]
+        return out[:, :total_q, head_dim - out_head_dim :], lse[:, :total_q]
     else:
-        return outputs[:, :total_q]
+        return outputs[:, :total_q, head_dim - out_head_dim :]

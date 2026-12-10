@@ -81,6 +81,17 @@ MXU_MIN_PREFETCH_ITEMS = 448
 MXU_MIN_LEAD_BLOCKS = 2
 
 
+def is_mxu_pipeline_chip() -> bool:
+    """Whether the chip runs the explicit MXU pipeline: MXU result
+    accumulators and a tile of scores as wide as an MXU."""
+    if jax.default_backend() != "tpu":
+        return False
+    tpu_info = pltpu.get_tpu_info()
+    return bool(tpu_info.num_accumulators) and (
+        tpu_info.mxu_column_size == MXU_COLUMNS
+    )
+
+
 def mxu_pipeline_applies(
     *,
     block_sizes: BlockSizes,
@@ -88,17 +99,12 @@ def mxu_pipeline_applies(
     head_dim_v: int,
     transposed_pv: bool,
 ) -> bool:
-    """Whether the chip and the shapes allow the explicit MXU pipeline: MXU
-    result accumulators, a tile of scores as wide as an MXU, K and V of one
-    head_dim the pipeline takes, and tokens on sublanes. A kernel adds its
-    own conditions."""
-    if jax.default_backend() != "tpu":
-        return False
-    tpu_info = pltpu.get_tpu_info()
-    if not tpu_info.num_accumulators or tpu_info.mxu_column_size != MXU_COLUMNS:
-        return False
+    """Whether the chip and the shapes allow the explicit MXU pipeline: a chip
+    that runs it, K and V of one head_dim the pipeline takes, and tokens on
+    sublanes. A kernel adds its own conditions."""
     return (
-        head_dim == head_dim_v
+        is_mxu_pipeline_chip()
+        and head_dim == head_dim_v
         and is_mxu_head_dim(head_dim)
         and block_sizes.qkv_layout == QKVLayout.HEAD_DIM_MINOR
         and not transposed_pv

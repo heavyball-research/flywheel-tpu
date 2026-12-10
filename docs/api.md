@@ -56,7 +56,7 @@ Arguments:
     return_softmax_lse: bool. Whether to also return the logsumexp of the scaled, masked
         attention scores.
     head_dim: int. Required with token_major=True, where the fused last axis alone does not
-        give the head split: a multiple of 128, or 64 for MHA with an even nheads.
+        give the head split: a multiple of 128, or 64 with q, k and v all at headdim 64.
     token_major: bool. See above.
     rotary_cos [optional]: (seqlen_ro, headdim / 2), in q's dtype or float32. The cos of the
         rotary embedding applied to q and k inside the kernel. headdim must be divisible by 16.
@@ -128,7 +128,8 @@ Arguments:
     block_table [optional]: (batch_size, max_num_blocks_per_seq), int. Reads k as a paged KV
         cache, read-only: one merged (num_blocks, page_block_size, cache_heads, headdim)
         cache laid out as flash_attn_with_kvcache's, bf16 or fp8, with v and cu_seqlens_k
-        None. page_block_size and headdim are multiples of 128; any nheads_k. q stays
+        None. page_block_size is a multiple of 128; headdim is a multiple of 128, or 64 on
+        the packed (num_blocks, page_block_size, rows, 128) cache; any nheads_k. q stays
         head-major; token_major and rotary_k=True are not supported,
         and window_size takes a right bound of -1 or 0 only (causal forces 0).
     seqused_k [optional]: (batch_size,), int. With block_table, each sequence's kv length,
@@ -136,7 +137,7 @@ Arguments:
     num_active [optional]: int, may be traced. With block_table, only the first num_active
         sequences attend; rows past the last of them return out = 0 and lse = -inf.
     k_descale, v_descale, nheads_k [optional]: with block_table, as in
-        flash_attn_with_kvcache. An fp8 cache needs nheads_k.
+        flash_attn_with_kvcache. An fp8 cache and a headdim 64 cache need nheads_k.
     learnable_sink [optional]: as in flash_attn_func. Padding rows and rows past
         num_active still return out = 0 and lse = -inf.
     The other arguments are as in flash_attn_func.
@@ -200,7 +201,10 @@ Arguments:
         each KV head's K row and V row, [k0, v0, k1, v1, ...] (RPA v3's head order); a
         float8_e4m3fn or float8_e5m2 cache holds each head pair's two K rows then its two
         V rows, [k0, k1, v0, v1, ...], an odd nheads_k padded with one zero head.
-        page_block_size must be a multiple of 128.
+        At headdim 64 the paged cache is (num_blocks, page_block_size, rows, 128): each KV
+        head's K and V share one 128-lane row, K first, and rows is nheads_k rounded up to
+        whole u32 words (a multiple of 2 for bfloat16, of 4 for float8). paged_cache_shape
+        gives the shape. page_block_size must be a multiple of 128.
     v_cache: (batch_size_cache, seqlen_cache, nheads_k, headdim) if there's no block_table,
         or None if there's a block_table.
     k [optional]: (batch_size, seqlen_new, nheads_k, headdim), or (total_q, nheads_k, headdim)
@@ -227,7 +231,8 @@ Arguments:
         (FlashAttention-3's): the cache stores K / k_descale and V / v_descale. k / v
         appends must already be in the cache's dtype. q stays bfloat16.
     nheads_k [optional]: int. The cache's KV head count. Defaults to k's heads, else to
-        half the cache's head axis, so an fp8 cache without k needs it.
+        half the cache's head axis, so an fp8 cache or a headdim 64 paged cache without k
+        needs it.
     cache_seqlens, cache_batch_idx, block_table, num_active, cu_seqlens_q, k_descale,
     v_descale and learnable_sink may be traced.
 

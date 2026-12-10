@@ -44,6 +44,7 @@ INTERNAL_EXPORTS = {
     "FWD_BLOCKS": "flywheel_tpu.softmax_attention.config",
     "NUM_LANES": "flywheel_tpu.core.tpu",
     "merged_cache_heads": "flywheel_tpu.softmax_attention.kv_layout",
+    "paged_cache_shape": "flywheel_tpu.softmax_attention.kv_layout",
     "write_kv_cache_pages": "flywheel_tpu.softmax_attention.page",
 }
 

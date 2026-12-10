@@ -43,7 +43,12 @@ from flywheel_tpu.softmax_attention.kernels.fwd_paged import (
     flash_attn_varlen_paged,
 )
 from flywheel_tpu.softmax_attention.kernels.kv_append import append_ragged
-from flywheel_tpu.softmax_attention.kv_layout import resolve_merged_kv_heads
+from flywheel_tpu.softmax_attention.kv_layout import (
+    is_head_dim_packed,
+    packed_kv_pairs,
+    resolve_merged_kv_heads,
+    resolve_packed_kv_heads,
+)
 from flywheel_tpu.softmax_attention.variant import Variant, fused_q_scale
 
 # Note (david): the paged varlen kernel pads every request to a 128-token q
@@ -76,9 +81,11 @@ def flash_attn_kvcache_varlen(
 
     q is (total_q, nheads, head_dim) packed by cu_seqlens_q; kv_cache is the
     merged interleaved (num_pages, page_size, merged_cache_heads(nheads_k),
-    head_dim) cache and block_table its flat (batch * pages_per_seq,) page
-    table. max_seqlen_q is dispatch.resolve_paged_block_sizes's; variant,
-    nheads_k, k_scale, v_scale and sinks are flash_attn_varlen_paged's.
+    head_dim) cache, or at head_dim 64 the head_dim-packed (num_pages,
+    page_size, rows, 128) cache, and block_table its flat (batch *
+    pages_per_seq,) page table. max_seqlen_q is
+    dispatch.resolve_paged_block_sizes's; variant, nheads_k, k_scale, v_scale
+    and sinks are flash_attn_varlen_paged's.
     Returns (out, kv_cache) plus lse (nheads, total_q) float32 when
     variant.return_lse.
     """
@@ -101,6 +108,8 @@ def flash_attn_kvcache_varlen(
         ).reshape(1)
         has_new = k is not None
         if has_new:
+            if is_head_dim_packed(q.shape[-1]):
+                k, v = packed_kv_pairs(k, v)
             updated_kv_cache = append_ragged(
                 kv_cache,
                 k,
@@ -225,10 +234,14 @@ def flash_attn_with_kvcache(
       holds each KV head's K then its V, [k0, v0, k1, v1, ...] (RPA v3's head
       order): cache_heads = 2 * nheads_k for bf16; a float8_e4m3fn or
       float8_e5m2 pool pads an odd nheads_k with one zero head (cache_heads =
-      2 * nheads_k rounded up to a multiple of 4). block_table: (batch,
-      max_pages_per_seq) int mapping each row's positions to pages;
-      cache_batch_idx must be None. Pages an append writes must be private to
-      the request.
+      2 * nheads_k rounded up to a multiple of 4). At head_dim 64 the pool is
+      (num_pages, page_size, rows, 128), each KV head's K and V packed into
+      one 128-lane row, K first, nheads_k rounded up to rows of whole u32
+      words, 2 heads a word for bf16 and 4 for fp8
+      (kv_layout.paged_cache_shape); nheads_k is required without k.
+      block_table: (batch, max_pages_per_seq) int mapping each row's
+      positions to pages; cache_batch_idx must be None. Pages an append
+      writes must be private to the request.
 
     An fp8 pool stores K / k_descale and V / v_descale (FlashAttention-3's
     descales, here one per-tensor scalar each, default 1, which may be traced:
@@ -348,17 +361,23 @@ def flash_attn_with_kvcache(
                 "block_table and cache_batch_idx are mutually exclusive: the"
                 " block table already maps each query row to its pages."
             )
-        if k_cache.ndim != 4:
+        if nheads_k is None and k is not None:
+            nheads_k = k.shape[-2]
+        is_packed_cache = is_head_dim_packed(head_dim)
+        if is_packed_cache:
+            pool_heads = resolve_packed_kv_heads(
+                k_cache.shape, k_cache.dtype, nheads_k
+            )
+        elif k_cache.ndim != 4:
             raise ValueError(
                 "With block_table, k_cache must be (num_pages, page_size,"
                 " cache_heads, head_dim), the KV heads' K and V rows"
                 f" interleaved; got {k_cache.shape=}."
             )
-        if nheads_k is None and k is not None:
-            nheads_k = k.shape[-2]
-        pool_heads = resolve_merged_kv_heads(
-            k_cache.shape[2], k_cache.dtype, nheads_k
-        )
+        else:
+            pool_heads = resolve_merged_kv_heads(
+                k_cache.shape[2], k_cache.dtype, nheads_k
+            )
         # Note (david): each page is its own DMA, so smaller pages would leave
         # the decode kernel descriptor-bound.
         if k_cache.shape[1] % PAGE_SIZE_MULTIPLE:
@@ -378,7 +397,7 @@ def flash_attn_with_kvcache(
                 f" {block_table.shape}."
             )
         flat_block_table = block_table.astype(jnp.int32).reshape(-1)
-        cache_shape = (*k_cache.shape[:2], pool_heads, k_cache.shape[3])
+        cache_shape = (*k_cache.shape[:2], pool_heads, head_dim)
         cache_operands = (k_cache,)
     else:
         if v_cache is None:
@@ -401,6 +420,7 @@ def flash_attn_with_kvcache(
         flat_block_table = None
         cache_shape = k_cache.shape
         cache_operands = (k_cache, v_cache)
+        is_packed_cache = False
     nheads_k = cache_shape[2]
     if cache_shape[3] != head_dim:
         raise ValueError(
@@ -526,10 +546,14 @@ def flash_attn_with_kvcache(
             # Note (david): the decode kernel appends one token per row, so a
             # window's K/V go in by the ragged append.
             if has_new:
+                window_k = k.reshape(-1, nheads_k, head_dim)
+                window_v = v.reshape(-1, nheads_k, head_dim)
+                if is_packed_cache:
+                    window_k, window_v = packed_kv_pairs(window_k, window_v)
                 k_cache = append_ragged(
                     k_cache,
-                    k.reshape(-1, nheads_k, head_dim),
-                    v.reshape(-1, nheads_k, head_dim),
+                    window_k,
+                    window_v,
                     jnp.arange(batch + 1, dtype=jnp.int32) * seqlen_q,
                     row_cache_seqlens,
                     flat_block_table,
@@ -573,6 +597,7 @@ def flash_attn_with_kvcache(
             append=kernel_has_new,
             variant=variant,
             merged_cache=is_paged,
+            is_head_dim_packed=is_packed_cache,
             query_tokens=seqlen_q if is_folded else 1,
         )
         kernel_outputs = flash_attn_kvcache_pallas(

@@ -49,6 +49,7 @@ from flywheel_tpu.softmax_attention.kv_layout import (
     kv_heads_per_word,
     kv_word_rows,
     merged_cache_heads,
+    merged_cache_view,
 )
 from flywheel_tpu.softmax_attention.rotary import ROTARY_DIM_MULTIPLE
 from flywheel_tpu.softmax_attention.softmax import overflow_guard_threshold
@@ -140,25 +141,6 @@ class QKVTraits:
     def is_lane_fold(self) -> bool:
         return self.token_major is not None and self.head_fold > 1
 
-    @property
-    def is_lane_paired(self) -> bool:
-        # Note (david): a sub-tile lane width (d64) breaks two Mosaic rules: a
-        # slot-sliced scratch ref only takes lane windows at whole-tile offset
-        # and size, and the head's half of the loaded tile must then be a static
-        # value slice. So scratch is sliced per 128-lane pair and g must be a
-        # Python int.
-        # Note (david): Mosaic takes a lane window of a scratch ref only at
-        # whole-tile offset and size once another axis is sliced too, so
-        # 64-wide heads are addressed a lane tile (a head pair) at a time:
-        # loads take the head's half out of the value and stores go through a
-        # tile-wide read-modify-write. The head loop is sequential Python, so
-        # the partner half is never stale.
-        return self.is_lane_fold and self.width_qk % NUM_LANES != 0
-
-    @property
-    def heads_per_lane_tile(self) -> int:
-        return NUM_LANES // self.width_qk if self.is_lane_paired else 1
-
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class FwdTraits(QKVTraits):
@@ -205,17 +187,12 @@ class FwdTraits(QKVTraits):
             raise ValueError(
                 f"per-seq {bq=} must be a multiple of {BF16_TILE_ROWS}."
             )
-        if (
-            self.token_major is not None
-            and head_dim_v % NUM_LANES
-            and (head_fold * head_dim_v) % NUM_LANES
+        if self.token_major is not None and (
+            head_dim_qk % NUM_LANES or head_dim_v % NUM_LANES
         ):
-            # Note (david): a sub-tile head_dim (d64) relies on an even
-            # head_fold so every DMA group spans whole 128-lane tiles.
             raise ValueError(
-                "token-major requires head_dim_v % 128 == 0, or a head_fold"
-                " that pads the DMA group to a 128-lane multiple; got"
-                f" {head_dim_v=}, {head_fold=}."
+                "token-major requires head_dim and head_dim_v % 128 == 0; got"
+                f" {head_dim_qk=}, {head_dim_v=}."
             )
         if head_fold > 1 and head_dim_v != head_dim_qk:
             # Note (david): v_buf, o_stage and the f32 o_scratch all scale with
@@ -438,8 +415,11 @@ class DecodeTraits:
     reads one cache whose token rows interleave the KV heads' K and V rows,
     else a K / V pair of cache_dtype. is_cache_head_major stages tokens on the
     sublane axis, and is_bitcast_load reads staged head pairs as u32 words,
-    which only the TPU build supports. has_new appends one token per row.
-    capacity is a row's token capacity, which every row's keys stay within.
+    which only the TPU build supports. is_head_dim_packed reads a merged
+    cache packed along head_dim (kv_layout.HEAD_DIM_PACKED_KV), each KV head's
+    (K | V) row head_dim wide, with q padded to it. has_new appends one token
+    per row. capacity is a row's token capacity, which every row's keys stay
+    within.
     page_size and pages_per_seq, the flat block table's pages per row padded
     to whole blocks, are None for an unpaged cache.
     """
@@ -454,6 +434,7 @@ class DecodeTraits:
     is_merged_cache: bool
     is_cache_head_major: bool
     is_bitcast_load: bool
+    is_head_dim_packed: bool
     has_new: bool
     capacity: int
     page_size: int | None
@@ -488,6 +469,10 @@ class DecodeTraits:
                     " carries two bf16 heads per u32 lane); got"
                     f" {num_kv_heads=}."
                 )
+        if self.is_head_dim_packed and not self.is_merged_cache:
+            raise NotImplementedError(
+                "a head_dim-packed cache is one merged cache, not a K/V pair."
+            )
         if self.head_dim not in DECODE_HEAD_DIMS:
             raise ValueError(
                 f"head_dim must be one of {DECODE_HEAD_DIMS}; got"
@@ -534,7 +519,10 @@ class DecodeTraits:
         # Note (david): a merged build stages whole token rows, every KV head's
         # (K, V) pair (and an fp8 cache's zero pad head).
         if self.is_merged_cache:
-            return merged_cache_heads(self.num_kv_heads, self.cache_dtype)
+            view_kv_heads, _ = merged_cache_view(
+                self.num_kv_heads, 0, is_packed=self.is_head_dim_packed
+            )
+            return merged_cache_heads(view_kv_heads, self.cache_dtype)
         else:
             return self.num_kv_heads
 
@@ -555,11 +543,13 @@ class DecodeTraits:
     # fragment.
     # Note: an fp8 merged word holds a head pair, each head's K byte then its
     # V byte in one 16-bit half, so the pair rides one fragment like the bf16
-    # head-pair bitcast.
+    # head-pair bitcast. A head_dim-packed word pairs two heads too, but its
+    # build unpacks one head per fragment.
     @property
     def is_pair_word_fragment(self) -> bool:
         return (
             self.is_merged_cache
+            and not self.is_head_dim_packed
             and kv_heads_per_word(self.cache_dtype) == 2
             and NUM_SUBLANES // 2
             < 2 * self.query_heads_per_kv_head
@@ -730,4 +720,4 @@ class BwdTraits(QKVTraits):
 
     @property
     def is_single_block_fold(self) -> bool:
-        return self.head_fold > 1 and not (self.is_gqa or self.is_lane_paired)
+        return self.head_fold > 1 and not self.is_gqa
