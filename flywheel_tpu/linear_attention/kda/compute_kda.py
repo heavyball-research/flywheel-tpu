@@ -23,6 +23,7 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.core.tpu import BF16_TILE_ROWS, NUM_LANES
@@ -35,6 +36,7 @@ NUM_STATE_PHASES = 3
 HALF_WORD_BITS = 16
 LOW_HALF_MASK = (1 << HALF_WORD_BITS) - 1
 LOG2E = 1.0 / math.log(2)
+LN2 = math.log(2)
 BANDED_BLOCK_SIZE = config.SUBLANE_ALIGN
 
 
@@ -465,6 +467,47 @@ def _cumsum_8(increments_4d: jax.Array) -> jax.Array:
             row >= shift, pltpu.roll(prefix, shift, 2), 0.0
         )
     return prefix
+
+
+def _mxu_row_op_2split(mat_bf16: jax.Array, values_f32: jax.Array) -> jax.Array:
+    """16-bit accuracy (~3e-5) matrix-vector product mat_bf16 @ values_f32
+    along axis 1 via paired 2-split bf16 MXU dots."""
+    heads, _, cols = values_f32.shape
+    bf16 = jnp.bfloat16
+    m2 = jnp.concatenate([mat_bf16, mat_bf16], axis=1)
+    g0 = values_f32.astype(bf16)
+    g1 = (values_f32 - g0.astype(jnp.float32)).astype(bf16)
+    rhs = jnp.concatenate([g0, g1], axis=1)
+    outs = []
+    for h0 in range(0, heads, 2):
+        if h0 + 1 < heads:
+            r2 = jnp.concatenate([rhs[h0], rhs[h0 + 1]], axis=-1)
+            o2 = jax.lax.dot(m2, r2, preferred_element_type=jnp.float32)
+            outs.append(o2[:, :cols])
+            outs.append(o2[:, cols:])
+        else:
+            outs.append(
+                jax.lax.dot(m2, rhs[h0], preferred_element_type=jnp.float32)
+            )
+    return jnp.stack(outs, axis=0)
+
+
+def _cumsum_rows_2split(increments: jax.Array) -> jax.Array:
+    """Fast 16-bit accuracy (~3e-5) inclusive cumsum along axis 1 for replay
+    paths whose outputs feed bf16 / 2-split operands."""
+    dtype = increments.dtype
+    prefix_sums = increments.astype(jnp.float32)
+    chunk = prefix_sums.shape[1]
+    if (
+        prefix_sums.ndim == 3
+        and BF16_TILE_ROWS <= chunk <= 64
+        and chunk % BF16_TILE_ROWS == 0
+    ):
+        r = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 0)
+        c = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 1)
+        lower = jnp.where(r >= c, 1.0, 0.0).astype(jnp.bfloat16)
+        return _mxu_row_op_2split(lower, prefix_sums).astype(dtype)
+    return cumsum_rows(increments)
 
 
 def _mxu_row_op_3split(mat_bf16: jax.Array, values_f32: jax.Array) -> jax.Array:
@@ -2620,6 +2663,105 @@ def replay_record_parts(
     return u_records, k_records, g_records
 
 
+def interleave_perm_matrix(d_k: int) -> jax.Array:
+    """[d_k, d_k] bf16 permutation matching pltpu.bitcast(hi_words, bf16).
+
+    split_checkpoint_planes packs row r in the low 16 bits and row r + d_k // 2
+    in the high 16 bits of word r, so zero-copy pltpu.bitcast(hi_words, bf16)
+    has interleaved row order [0, d_k // 2, 1, d_k // 2 + 1, ...]. Multiplying
+    ckpt_query @ perm_mat aligns its columns to that exact order on the MXU.
+    """
+    half_k = d_k // 2
+    src_i = jax.lax.broadcasted_iota(jnp.int32, (d_k, d_k), 0)
+    dst_j = jax.lax.broadcasted_iota(jnp.int32, (d_k, d_k), 1)
+    expected_src = (dst_j >> 1) + (dst_j & 1) * half_k
+    return jnp.where(src_i == expected_src, 1.0, 0.0).astype(jnp.bfloat16)
+
+
+def _slice_replay_block(
+    records_ref: jax.Ref,
+    gates_ref: jax.Ref,
+    num_records: jax.Array,
+    u_off: int | jax.Array,
+    k_off: int | jax.Array,
+    g_off: int | jax.Array,
+    step: int,
+    kq_step: int,
+    cfg: config.KDAConfig,
+    bf16_uk: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Read and mask [step] v-heads of u/g and [kq_step] kq-heads of k from
+    the [replay_window, dim] VMEM refs. With bf16_uk=True (replay_kda read),
+    masks u and k directly in bf16 to halve select/pack ops."""
+    d_k, d_v = cfg.kq_head_dim, cfg.v_head_dim
+    r_win = cfg.replay_window
+    row_iota = jax.lax.broadcasted_iota(jnp.int32, (r_win, 1), 0)
+    valid = row_iota < num_records
+
+    if bf16_uk:
+        bf16 = jnp.bfloat16
+        valid_uk = (
+            (
+                jax.lax.broadcasted_iota(jnp.int16, (r_win, 1), 0)
+                < num_records.astype(jnp.int16)
+            )
+            if (
+                r_win % BF16_TILE_ROWS == 0
+                and pltpu.get_tpu_info().generation >= 7
+            )
+            else valid
+        )
+        u_raw = jnp.where(
+            valid_uk,
+            records_ref[:, pl.ds(u_off, step * d_v)].astype(bf16),
+            jnp.bfloat16(0.0),
+        )
+        k_raw = jnp.where(
+            valid_uk,
+            records_ref[:, pl.ds(k_off, kq_step * d_k)].astype(bf16),
+            jnp.bfloat16(0.0),
+        )
+    else:
+        u_raw = records_ref[:, pl.ds(u_off, step * d_v)].astype(jnp.float32)
+        u_raw = jnp.where(valid, u_raw, 0.0)
+        k_raw = records_ref[:, pl.ds(k_off, kq_step * d_k)].astype(jnp.float32)
+        k_raw = jnp.where(valid, k_raw, 0.0)
+    g_raw = gates_ref[:, pl.ds(g_off, step * d_k)]
+    g_raw = jnp.where(valid, g_raw, 0.0)
+
+    u_blk = jnp.stack(
+        [u_raw[:, i * d_v : (i + 1) * d_v] for i in range(step)], axis=0
+    )
+    k_blk = jnp.stack(
+        [k_raw[:, i * d_k : (i + 1) * d_k] for i in range(kq_step)], axis=0
+    )
+    g_blk = jnp.stack(
+        [g_raw[:, i * d_k : (i + 1) * d_k] for i in range(step)], axis=0
+    )
+    return u_blk, k_blk, g_blk
+
+
+def _replay_stream_step(cfg: config.KDAConfig, target_step: int) -> int | None:
+    """Largest valid lane-aligned v-head block <= target_step for dynamic
+    replay ref slicing, or None if heads/dims cannot use dynamic lane slices."""
+    v_per_kq = cfg.v_per_kq_head
+    d_k, d_v = cfg.kq_head_dim, cfg.v_head_dim
+    if cfg.record_k_offset % NUM_LANES != 0:
+        return None
+    step = target_step
+    while step >= v_per_kq:
+        if (
+            cfg.num_v_heads % step == 0
+            and step % v_per_kq == 0
+            and (step * d_v) % NUM_LANES == 0
+            and ((step // v_per_kq) * d_k) % NUM_LANES == 0
+            and (step * d_k) % NUM_LANES == 0
+        ):
+            return step
+        step -= 1
+    return None
+
+
 def replay_kda(
     q_chunked: jax.Array,
     k_chunked: jax.Array,
@@ -2628,12 +2770,14 @@ def replay_kda(
     g_chunked: jax.Array,
     num_tokens: jax.Array,
     num_records: jax.Array,
-    records: jax.Array,
-    gates: jax.Array,
+    records_ref: jax.Ref,
+    gates_ref: jax.Ref,
     checkpoint_hi_ref: jax.Ref,
     a_log: jax.Array,
     dt_bias: jax.Array,
     cfg: config.KDAConfig,
+    exp_a_log: jax.Array | None = None,
+    perm_mat: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One ReplaySSM step of one sequence: outputs and new records, no state.
 
@@ -2644,143 +2788,404 @@ def replay_kda(
 
     exp(G_t - G_j) splits at the records' end E into exp(G_t - G_E) *
     exp(G_E - G_j), both at most 1, so the decays fold into the new tokens'
-    k / q and the records' k; S, as the bf16 of the checkpoint's hi plane in
-    checkpoint_hi_ref, then enters only through [k; q] @ S. Rows from
-    num_tokens on are padding. Returns the packed output [window,
-    num_v_heads * v_head_dim], the new records [window, record_dim] and their
-    gates [window, gate_dim].
+    k / q and the records' k; S, as the zero-copy bf16 bitcast of the
+    checkpoint's hi plane in checkpoint_hi_ref, enters through permuted
+    [k; q] @ S streamed together with the record reads so large record buffers
+    never spill across checkpoint reads. Returns (packed_out, new_records,
+    new_gates_base_e).
     """
     window = cfg.window_size
     num_v_heads = cfg.num_v_heads
+    v_per_kq = cfg.v_per_kq_head
     d_k = cfg.kq_head_dim
     compute = cfg.dtypes.compute
+    bf16 = jnp.bfloat16
 
     token_row = jax.lax.broadcasted_iota(jnp.int32, (1, window, 1), 1)
     is_token = token_row < num_tokens
     q = jnp.where(is_token, q_chunked.astype(compute), 0)
     k = jnp.where(is_token, k_chunked.astype(compute), 0)
     v = jnp.where(is_token, v_chunked.astype(compute), 0)
-    b_rows = b_rows.astype(compute)
-    beta = b_rows if cfg.beta_is_activated else jax.nn.sigmoid(b_rows)
+    b_cast = b_rows.astype(compute)
+    beta = b_cast if cfg.beta_is_activated else sigmoid(b_cast)
     beta = jnp.where(is_token, beta, 0)
-    # Note (david): pad rows get log decay 0, a decay of 1, so they leave the
-    # cumulative decay of the rows after them unchanged.
-    g = jnp.where(
+    # Note (david): pad rows get log decay 0, a decay of 1, so they leave
+    # the cumulative decay of the rows after them unchanged.
+    g_log2 = jnp.where(
         is_token,
         log_decay(
             g_chunked.astype(compute),
             a_log.astype(compute),
             dt_bias.astype(compute),
             cfg.lower_bound,
+            base2=True,
+            exp_a_log=(
+                None if exp_a_log is None else exp_a_log.astype(jnp.float32)
+            ),
         ),
         0,
     )
 
-    u_records, k_records, g_records = replay_record_parts(
-        records, gates, num_records, cfg
-    )
-
-    q = l2_norm(q) * d_k**-0.5
+    q = l2_norm(q, scale=d_k**-0.5)
     k = l2_norm(k)
-    beta_col = fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)[
-        :num_v_heads
-    ]
-
-    g_records_cumsum = cumsum_rows(g_records)
-    g_records_total = g_records_cumsum[:, -1:]
-    g_new_cumsum = cumsum_rows(g)
-    decay_new = jnp.exp(g_new_cumsum)
-    k_records_decayed = jnp.repeat(
-        k_records, cfg.v_per_kq_head, axis=0
-    ) * jnp.exp(g_records_total - g_records_cumsum)
-
-    k_repeat = jnp.repeat(k, cfg.v_per_kq_head, axis=0)
-    q_repeat = jnp.repeat(q, cfg.v_per_kq_head, axis=0)
-    # Note (david): k and q rows share each head's weight push, of S here and
-    # of the records' k and u below.
+    beta_col = beta_to_col(beta, num_v_heads)
+    g_new_cumsum = g_log2 if window == 1 else cumsum_rows(g_log2)
+    decay_new = jnp.exp2(g_new_cumsum)
+    k_repeat = jnp.repeat(k, v_per_kq, axis=0)
+    q_repeat = jnp.repeat(q, v_per_kq, axis=0)
     kq_decayed = jnp.concatenate(
         [k_repeat * decay_new, q_repeat * decay_new], axis=1
     )
+    k_out = k
+    g_log2_out = g_log2
+
+    if perm_mat is None:
+        perm_mat = interleave_perm_matrix(d_k)
+
+    # Compute record reads straight-line (streaming 16 heads at a time when
+    # aligned) so the entire per-sequence body stays one VLIW superblock with
+    # full overlap across conv1d, record_read, ckpt_read, replay_tokens, and
+    # replay_merge (no lax.cond pipeline drain).
+    stream_step = _replay_stream_step(cfg, 16)
+    if stream_step is not None and stream_step < num_v_heads:
+        kq_step = stream_step // v_per_kq
+        rec_read_parts = []
+        g_tot_parts = []
+        for h0 in range(0, num_v_heads, stream_step):
+            hs = slice(h0, h0 + stream_step)
+            kq0 = h0 // v_per_kq
+            u_blk, k_blk, g_blk = _slice_replay_block(
+                records_ref,
+                gates_ref,
+                num_records,
+                h0 * cfg.v_head_dim,
+                cfg.record_k_offset + kq0 * d_k,
+                h0 * d_k,
+                stream_step,
+                kq_step,
+                cfg,
+                bf16_uk=True,
+            )
+            g_cs = _cumsum_rows_2split(g_blk * LOG2E)
+            g_tot = g_cs[:, -1:]
+            g_tot_parts.append(g_tot)
+            k_dec = jnp.repeat(k_blk, v_per_kq, axis=0) * jnp.exp2(
+                g_tot - g_cs
+            ).astype(bf16)
+            kq_blk = kq_decayed[hs]
+            with profile_scope("replay_record_read"):
+                rec_coeffs = jax.lax.dot_general(
+                    kq_blk.astype(bf16),
+                    k_dec,
+                    (((2,), (2,)), ((0,), (0,))),
+                    preferred_element_type=jnp.float32,
+                )
+                rec_read_parts.append(
+                    batched_matmul(rec_coeffs.astype(bf16), u_blk)
+                )
+        record_reads = jnp.concatenate(rec_read_parts, axis=0)
+        g_records_total = jnp.concatenate(g_tot_parts, axis=0)
+    else:
+        u_records, k_records, g_records = replay_record_parts(
+            records_ref[...].astype(jnp.float32),
+            gates_ref[...],
+            num_records,
+            cfg,
+        )
+        g_records_cumsum = _cumsum_rows_2split(g_records * LOG2E)
+        g_records_total = g_records_cumsum[:, -1:]
+        k_records_decayed = jnp.repeat(k_records, v_per_kq, axis=0).astype(
+            bf16
+        ) * jnp.exp2(g_records_total - g_records_cumsum).astype(bf16)
+        with profile_scope("replay_record_read"):
+            record_coeffs = jax.lax.dot_general(
+                kq_decayed.astype(bf16),
+                k_records_decayed,
+                (((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            record_reads = batched_matmul(
+                record_coeffs.astype(bf16), u_records.astype(bf16)
+            )
 
     with profile_scope("replay_ckpt_read"):
-        ckpt_query = (kq_decayed * jnp.exp(g_records_total)).astype(
-            jnp.bfloat16
-        )
-        # Note (david): a default-precision f32 dot rounds both operands to
-        # bf16 anyway (v6e), so S is read as the bf16 of its hi plane. A hi
-        # value in the high half of an f32 word is exactly a bf16, so the cast
-        # only repacks it (a subnormal flushes to zero, as in any dot operand).
-        hi_words = checkpoint_hi_ref[...]
-        checkpoint_bf16 = jax.lax.bitcast_convert_type(
-            jnp.concatenate(
-                [hi_words << HALF_WORD_BITS, hi_words & ~LOW_HALF_MASK], axis=-2
-            ),
-            jnp.float32,
-        ).astype(jnp.bfloat16)
-        ckpt_reads = batched_matmul(ckpt_query, checkpoint_bf16)
-
-    with profile_scope("replay_record_read"):
-        record_coeffs = jax.lax.dot_general(
-            kq_decayed,
-            k_records_decayed,
-            (((2,), (2,)), ((0,), (0,))),
+        ckpt_query = (kq_decayed * jnp.exp2(g_records_total)).astype(bf16)
+        ckpt_query_perm = jax.lax.dot_general(
+            ckpt_query,
+            perm_mat,
+            (((2,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
-        )
-        record_reads = batched_matmul(record_coeffs, u_records)
-
+        ).astype(bf16)
+        tpu_info = pltpu.get_tpu_info()
+        if (
+            tpu_info.mxu_column_size >= 2 * cfg.v_head_dim
+            and tpu_info.generation >= 7
+            and 2 * d_k <= 256
+            and 4 * (2 * window) <= BF16_TILE_ROWS
+            and num_v_heads % 4 == 0
+        ):
+            ckpt_read_parts = _wide_state_reads(
+                ckpt_query_perm,
+                lambda h: pltpu.bitcast(checkpoint_hi_ref[h], bf16),
+                num_v_heads,
+                d_k,
+                cfg.v_head_dim,
+                jnp.float32,
+            )
+            ckpt_reads = jnp.stack(ckpt_read_parts, axis=0)
+        else:
+            ckpt_read_parts = []
+            for h0 in range(0, num_v_heads, 4):
+                h1 = min(h0 + 4, num_v_heads)
+                ckpt_bf16 = pltpu.bitcast(checkpoint_hi_ref[h0:h1], bf16)
+                ckpt_read_parts.append(
+                    batched_matmul(ckpt_query_perm[h0:h1], ckpt_bf16)
+                )
+            ckpt_reads = jnp.concatenate(ckpt_read_parts, axis=0)
     reads = ckpt_reads + record_reads
+
     residual = v - reads[:, :window]
     q_reads = reads[:, window:]
 
     with profile_scope("replay_tokens"):
+        q_dot_self_all = jnp.repeat(
+            jnp.sum(q * k, axis=-1, keepdims=True), v_per_kq, axis=0
+        )
         if window == 1:
             u = beta_col * residual
-            q_dot_k = jnp.sum(q_repeat * k_repeat, axis=-1, keepdims=True)
-            out = q_reads + q_dot_k * u
+            out = q_reads + q_dot_self_all * u
         else:
-            # Note (david): the in-window decays exp(G_s - G_p) are formed
-            # pair by pair, each at most 1, since a split at a reference row
-            # could overflow one factor; at window <= 8 the pairs and the
-            # forward substitution are a few VPU broadcasts and lane sums.
-            u_rows = []
-            out_rows = []
-            for token in range(window):
-                k_token = k_repeat[:, token : token + 1]
-                q_token = q_repeat[:, token : token + 1]
-                u_token = (
-                    beta_col[:, token : token + 1]
-                    * residual[:, token : token + 1]
+            # Compute all strict causal pairs (t, t - lag) in parallel by lag
+            # using 1 roll per lag (zero row-gather vsel; rolls k before GQA
+            # repeat and stacks k_dot/q_dot into one [n_v, 2*window, d_k] sum).
+            k_dots_by_lag: list[jax.Array] = []
+            q_dots_by_lag: list[jax.Array] = []
+            for lag in range(1, window):
+                g_prev = pltpu.roll(g_new_cumsum, lag, 1)
+                k_prev_kq = pltpu.roll(k, lag, 1)
+                # Mask wrap-around rows (t < lag) so g_new - g_prev never > 0.
+                decay_lag = jnp.exp2(
+                    jnp.where(token_row >= lag, g_new_cumsum - g_prev, 0.0)
                 )
-                out_token = q_reads[:, token : token + 1]
-                for prev in range(token):
-                    decay_pair = jnp.exp(
-                        g_new_cumsum[:, token : token + 1]
-                        - g_new_cumsum[:, prev : prev + 1]
-                    )
-                    k_prev = k_repeat[:, prev : prev + 1] * decay_pair
-                    k_dot = jnp.sum(k_token * k_prev, axis=-1, keepdims=True)
-                    u_token = (
-                        u_token
-                        - beta_col[:, token : token + 1] * k_dot * u_rows[prev]
-                    )
-                    q_dot = jnp.sum(q_token * k_prev, axis=-1, keepdims=True)
-                    out_token = out_token + q_dot * u_rows[prev]
-                q_dot_self = jnp.sum(q_token * k_token, axis=-1, keepdims=True)
-                u_rows.append(u_token)
-                out_rows.append(out_token + q_dot_self * u_token)
-            u = jnp.concatenate(u_rows, axis=1)
-            out = jnp.concatenate(out_rows, axis=1)
+                k_prev = jnp.repeat(k_prev_kq, v_per_kq, axis=0) * decay_lag
+                kq_prod = jnp.concatenate(
+                    [k_repeat * k_prev, q_repeat * k_prev], axis=1
+                )
+                dots_lag = jnp.sum(kq_prod, axis=-1, keepdims=True)
+                k_dots_by_lag.append(dots_lag[:, :window])
+                q_dots_by_lag.append(dots_lag[:, window:])
+
+            # Solve the strictly lower-triangular intra-window system in-place
+            # on [n_v, window, d_v] via (window - 1) vectorized passes (zero
+            # per-token [:, t:t+1] slices or concat selects; the final pass's
+            # rolls hold exact u[0..window-2] and are reused directly for out).
+            u_init = beta_col * residual
+            m_lags = [
+                jnp.broadcast_to(
+                    jnp.where(
+                        token_row >= lag,
+                        beta_col * k_dots_by_lag[lag - 1],
+                        0.0,
+                    ),
+                    u_init.shape,
+                )
+                for lag in range(1, window)
+            ]
+            q_lags = [
+                jnp.where(token_row >= lag, q_dots_by_lag[lag - 1], 0.0)
+                for lag in range(1, window)
+            ]
+            u = u_init
+            last_rolls: list[jax.Array] = []
+            for step in range(1, window):
+                last_rolls = [
+                    pltpu.roll(u, lag, 1) for lag in range(1, step + 1)
+                ]
+                corr = m_lags[0] * last_rolls[0]
+                for lag in range(2, step + 1):
+                    corr = corr + m_lags[lag - 1] * last_rolls[lag - 1]
+                u = u_init - corr
+            out = q_reads + q_dot_self_all * u
+            for lag in range(1, window):
+                out = out + q_lags[lag - 1] * last_rolls[lag - 1]
 
     new_records = jnp.concatenate(
         [u[head] for head in range(num_v_heads)]
-        + [k[head] for head in range(cfg.num_kq_heads)],
+        + [k_out[head] for head in range(cfg.num_kq_heads)],
         axis=-1,
     )
+    g_e = g_log2_out * LN2
     new_gates = jnp.concatenate(
-        [g[head] for head in range(num_v_heads)], axis=-1
+        [g_e[head] for head in range(num_v_heads)], axis=-1
     )
 
     return pack_out(out, cfg), new_records, new_gates
+
+
+def _matmul_lhs_t_bf16_3pass(
+    lhs_src_f32: jax.Array, rhs_f32: jax.Array
+) -> jax.Array:
+    """16-bit accuracy (~1.5e-5) batched matmul lhs_src^T @ rhs via 3 bf16 MXU
+    passes instead of Precision.HIGHEST's 6 passes:
+    [A0^T | A0^T | A1^T] @ [B0; B1; B0].
+
+    Splits into bf16 and concatenates along rows (multiples of BF16_TILE_ROWS,
+    zero-cost vreg concat) BEFORE transposing so the XLU does a single packed
+    bf16 transpose instead of an f32 transpose plus lane-concat repacking.
+    """
+    bf16 = jnp.bfloat16
+    a0 = lhs_src_f32.astype(bf16)
+    a1 = (lhs_src_f32 - a0.astype(jnp.float32)).astype(bf16)
+    lhs_t = jnp.swapaxes(jnp.concatenate([a0, a0, a1], axis=1), 1, 2)
+    b0 = rhs_f32.astype(bf16)
+    b1 = (rhs_f32 - b0.astype(jnp.float32)).astype(bf16)
+    return batched_matmul(lhs_t, jnp.concatenate([b0, b1, b0], axis=1))
+
+
+def replay_flush_stream(
+    records_ref: jax.Ref,
+    gates_ref: jax.Ref,
+    num_records: jax.Array,
+    checkpoint_hi_ref: jax.Ref,
+    checkpoint_lo_ref: jax.Ref,
+    checkpoint_out_hi_ref: jax.Ref,
+    checkpoint_out_lo_ref: jax.Ref,
+    wait_checkpoint_lo: Callable[[], None],
+    cfg: config.KDAConfig,
+) -> None:
+    """Fold one sequence's first num_records records into its f32 checkpoint,
+    streaming head blocks in a runtime fori_loop from hi/lo refs into output
+    hi/lo refs.
+
+    Kept decoupled from replay_kda so non-flushing sequences (75%-94% of all
+    steps) never keep record intermediates live across replay_tokens and
+    replay_merge, and looped at runtime so the flushing path has near-zero
+    spills and small IMEM.
+    """
+    num_v_heads = cfg.num_v_heads
+    v_per_kq = cfg.v_per_kq_head
+    d_v = cfg.v_head_dim
+    compute = cfg.dtypes.compute
+    step = _replay_stream_step(cfg, 8)
+
+    if step is not None:
+        kq_step = step // v_per_kq
+        num_blks = num_v_heads // step
+        d_k = cfg.kq_head_dim
+
+        with profile_scope("replay_flush"):
+            wait_checkpoint_lo()
+
+            def _flush_blk(blk, _):
+                h0 = pl.multiple_of(blk * step, step)
+                u_off = pl.multiple_of(blk * (step * d_v), step * d_v)
+                k_off = pl.multiple_of(
+                    cfg.record_k_offset + blk * (kq_step * d_k),
+                    kq_step * d_k,
+                )
+                g_off = pl.multiple_of(blk * (step * d_k), step * d_k)
+                u_blk, k_blk, g_blk = _slice_replay_block(
+                    records_ref,
+                    gates_ref,
+                    num_records,
+                    u_off,
+                    k_off,
+                    g_off,
+                    step,
+                    kq_step,
+                    cfg,
+                )
+                g_cs = _cumsum_rows_2split(g_blk * LOG2E)
+                g_tot = g_cs[:, -1:]
+                k_dec = jnp.repeat(k_blk, v_per_kq, axis=0) * jnp.exp2(
+                    g_tot - g_cs
+                )
+                if cfg.replay_window % BF16_TILE_ROWS == 0:
+                    update = _matmul_lhs_t_bf16_3pass(k_dec, u_blk)
+                else:
+                    update = batched_matmul(
+                        jnp.swapaxes(k_dec, 1, 2),
+                        u_blk,
+                        precision=jax.lax.Precision.HIGHEST,
+                    )
+                decay_row = jnp.exp2(g_tot[:, 0, :])
+                d_tbl = _prep_mxu_col_tables(decay_row, jnp.float32)[0]
+                if (
+                    pltpu.get_tpu_info().mxu_column_size >= 2 * d_v
+                    and step % 2 == 0
+                ):
+                    dc_parts: list[jax.Array] = []
+                    for h in range(0, step, 2):
+                        dc0, dc1 = _mxu_col_bcast_pair(
+                            d_tbl, h, h + 1, d_v, jnp.float32
+                        )
+                        dc_parts.extend([dc0, dc1])
+                    dc = jnp.stack(dc_parts, axis=0)
+                else:
+                    dc = jnp.stack(
+                        [
+                            _mxu_col_bcast(d_tbl, h, d_v, jnp.float32)
+                            for h in range(step)
+                        ],
+                        axis=0,
+                    )
+
+                hs = pl.ds(h0, step)
+                ckpt = merge_checkpoint_planes(
+                    checkpoint_hi_ref[hs], checkpoint_lo_ref[hs]
+                )
+                new_ckpt = ckpt.astype(compute) * dc + update
+                hi_plane, lo_plane = split_checkpoint_planes(
+                    new_ckpt.astype(jnp.float32)
+                )
+                checkpoint_out_hi_ref[hs] = hi_plane
+                checkpoint_out_lo_ref[hs] = lo_plane
+                return None
+
+            jax.lax.fori_loop(0, num_blks, _flush_blk, None)
+        return
+
+    u_records, k_records, g_records = replay_record_parts(
+        records_ref[...].astype(jnp.float32), gates_ref[...], num_records, cfg
+    )
+    with profile_scope("replay_flush"):
+        g_records_cumsum = _cumsum_rows_2split(g_records * LOG2E)
+        g_records_total = g_records_cumsum[:, -1:]
+        k_records_decayed = jnp.repeat(k_records, v_per_kq, axis=0) * jnp.exp2(
+            g_records_total - g_records_cumsum
+        )
+        decay_total_row = jnp.exp2(g_records_total[:, 0, :])
+        d_tables = _prep_mxu_col_tables(decay_total_row, jnp.float32)
+        wait_checkpoint_lo()
+        for h0 in range(0, num_v_heads, 2):
+            h1 = min(h0 + 2, num_v_heads)
+            hs = slice(h0, h1)
+            update = batched_matmul(
+                jnp.swapaxes(k_records_decayed[hs], 1, 2),
+                u_records[hs],
+                precision=jax.lax.Precision.HIGHEST,
+            )
+            dc = jnp.stack(
+                [
+                    _mxu_col_bcast(
+                        d_tables[h // MXU_COL_BLOCK],
+                        h % MXU_COL_BLOCK,
+                        d_v,
+                        jnp.float32,
+                    )
+                    for h in range(h0, h1)
+                ],
+                axis=0,
+            )
+            ckpt = merge_checkpoint_planes(
+                checkpoint_hi_ref[hs], checkpoint_lo_ref[hs]
+            )
+            new_ckpt = ckpt.astype(compute) * dc + update
+            hi_plane, lo_plane = split_checkpoint_planes(
+                new_ckpt.astype(jnp.float32)
+            )
+            checkpoint_out_hi_ref[hs] = hi_plane
+            checkpoint_out_lo_ref[hs] = lo_plane
 
 
 def replay_flush(
