@@ -1754,6 +1754,363 @@ def _mxu_col_bcast(
     )
 
 
+def _xlu_bf16_col(row_1xdk: jax.Array, d_v: int) -> jax.Array:
+    """Broadcast [1, d_k] along columns to [d_k, d_v] bf16 via XLU transpose.
+
+    Uses half the VREGs and XLU ops of an f32 transpose (8 VREGs for 128x128),
+    allowing XLU k-column broadcasts to overlap 100% with 256-col MXU decay
+    broadcasts on TPU v7x.
+    """
+    return jnp.transpose(
+        jnp.broadcast_to(
+            row_1xdk.astype(jnp.bfloat16), (d_v, row_1xdk.shape[-1])
+        )
+    )
+
+
+def _mxu_col_bcast_pair(
+    table: jax.Array,
+    head_a: int,
+    head_b: int,
+    d_v: int,
+    compute_dtype: jnp.dtype,
+) -> tuple[jax.Array, jax.Array]:
+    """Broadcast two heads from table to two [rows, d_v] arrays in ONE
+    [rows, 2*block] @ [2*block, 2*d_v] MXU dot (v7x's 256-col MXU).
+    """
+    block = MXU_COL_BLOCK
+    idx = jax.lax.broadcasted_iota(jnp.int32, (block, 1), 0)
+    ma = jnp.broadcast_to((idx == head_a).astype(jnp.bfloat16), (block, d_v))
+    mb = jnp.broadcast_to((idx == head_b).astype(jnp.bfloat16), (block, d_v))
+    m_pair = jnp.concatenate([ma, mb], axis=-1)
+    if jnp.dtype(compute_dtype) == jnp.bfloat16:
+        mask = m_pair
+    else:
+        mask = jnp.concatenate([m_pair, m_pair], axis=0)
+    both = jax.lax.dot(table, mask, preferred_element_type=jnp.float32).astype(
+        compute_dtype
+    )
+    return both[:, :d_v], both[:, d_v:]
+
+
+def recurrent_kda_single_token(
+    is_real: jax.Array,
+    qkv_act: jax.Array,
+    g_row: jax.Array,
+    b_row: jax.Array,
+    state_in_ref: jax.Ref,
+    state_out_ref: jax.Ref,
+    has_initial_state: jax.Array | None,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    cfg: config.KDAConfig,
+    on_out: Callable[[jax.Array], None] | None = None,
+) -> jax.Array:
+    """Single-token streaming recurrent KDA for one sequence.
+
+    qkv_act is [1, dim_size] post-conv/silu, g_row is [1, n_v * d_k],
+    b_row is [1, aligned_num_v_heads], a_log and dt_bias are [n_v, d_k].
+    Reads each head from state_in_ref[h] (zeroing when has_initial_state is
+    not None and False) and writes directly to state_out_ref[h]. Returns
+    out [1, v_dim_size].
+    """
+    assert not cfg.split_checkpoint
+    compute = cfg.dtypes.compute
+    num_kq_heads = cfg.num_kq_heads
+    num_v_heads = cfg.num_v_heads
+    v_per_kq = cfg.v_per_kq_head
+    d_k = cfg.kq_head_dim
+    d_v = cfg.v_head_dim
+    rec_out_dtype = state_out_ref.dtype
+
+    k_offset = num_kq_heads * d_k
+    v_offset = 2 * k_offset
+    q_raw = jnp.concatenate(
+        [qkv_act[:, h * d_k : (h + 1) * d_k] for h in range(num_kq_heads)],
+        axis=0,
+    )
+    k_raw = jnp.concatenate(
+        [
+            qkv_act[:, k_offset + h * d_k : k_offset + (h + 1) * d_k]
+            for h in range(num_kq_heads)
+        ],
+        axis=0,
+    )
+    v_raw = jnp.concatenate(
+        [
+            qkv_act[:, v_offset + h * d_v : v_offset + (h + 1) * d_v]
+            for h in range(num_v_heads)
+        ],
+        axis=0,
+    )
+    g_raw = jnp.concatenate(
+        [g_row[:, h * d_k : (h + 1) * d_k] for h in range(num_v_heads)],
+        axis=0,
+    )
+
+    q = jnp.where(is_real, q_raw.astype(compute), 0)
+    k = jnp.where(is_real, k_raw.astype(compute), 0)
+    v = jnp.where(is_real, v_raw.astype(compute), 0)
+
+    b_cast = b_row.astype(compute)
+    beta = b_cast if cfg.beta_is_activated else sigmoid(b_cast)
+    beta = jnp.where(is_real, beta, 0)
+    beta_col = beta_to_col(beta[None], num_v_heads)
+
+    g = log_decay(
+        g_raw.astype(compute),
+        a_log.astype(compute),
+        dt_bias.astype(compute),
+        cfg.lower_bound,
+        base2=True,
+    )
+    # Note (david): pad rows get log decay 0, a decay of exp2(0) = 1, so they
+    # carry the previous state through unchanged.
+    g = jnp.where(is_real, g, 0)
+    decay = jnp.exp2(g).astype(compute)
+
+    q = l2_norm(q, scale=d_k**-0.5)
+    k = l2_norm(k)
+    q_dot_k_kq = jnp.sum(q * k, axis=-1, keepdims=True)
+
+    zero_state_bf16 = (
+        None
+        if has_initial_state is None
+        else jnp.zeros((d_k, d_v), jnp.bfloat16)
+    )
+    # Phase 1: stream all state reads first (zero spills; 256-col MXU pair
+    # packing on v7x halves weight pushes while keeping only 2 heads = 16 VREGs
+    # live), compute v_new and out per pair, and write out immediately via
+    # on_out so q, v, beta, and out die before Phase 2.
+    tpu_info = pltpu.get_tpu_info()
+    use_wide_p1 = tpu_info.mxu_column_size >= 2 * d_v and num_v_heads % 2 == 0
+
+    def _load_state_bf16(h: int) -> jax.Array:
+        s_bf16 = state_in_ref[h].astype(jnp.bfloat16)
+        return (
+            s_bf16
+            if has_initial_state is None
+            else jnp.where(has_initial_state, s_bf16, zero_state_bf16)
+        )
+
+    head_outs: list[jax.Array] = []
+    v_news_list: list[jax.Array] = []
+    if use_wide_p1:
+        for h0 in range(0, num_v_heads, 2):
+            h1 = h0 + 1
+            hq0, hq1 = h0 // v_per_kq, h1 // v_per_kq
+            d0, d1 = decay[h0 : h0 + 1], decay[h1 : h1 + 1]
+            kq0 = jnp.concatenate(
+                [k[hq0 : hq0 + 1] * d0, q[hq0 : hq0 + 1] * d0], axis=0
+            ).astype(jnp.bfloat16)
+            kq1 = jnp.concatenate(
+                [k[hq1 : hq1 + 1] * d1, q[hq1 : hq1 + 1] * d1], axis=0
+            ).astype(jnp.bfloat16)
+            lhs = jnp.concatenate([kq0, kq1], axis=0)
+            rhs = jnp.concatenate(
+                [_load_state_bf16(h0), _load_state_bf16(h1)], axis=1
+            )
+            r = jax.lax.dot(
+                lhs, rhs, preferred_element_type=jnp.float32
+            ).astype(compute)
+            r0, r1 = r[:2, :d_v], r[2:, d_v:]
+            vn0 = beta_col[h0] * (v[h0 : h0 + 1] - r0[0:1])
+            vn1 = beta_col[h1] * (v[h1 : h1 + 1] - r1[0:1])
+            v_news_list.extend([vn0, vn1])
+            head_outs.append(r0[1:2] + q_dot_k_kq[hq0 : hq0 + 1] * vn0)
+            head_outs.append(r1[1:2] + q_dot_k_kq[hq1 : hq1 + 1] * vn1)
+    else:
+        for hq in range(num_kq_heads):
+            k_curr = k[hq : hq + 1]
+            q_curr = q[hq : hq + 1]
+            qdk = q_dot_k_kq[hq : hq + 1]
+            for g_idx in range(v_per_kq):
+                h = hq * v_per_kq + g_idx
+                d_row = decay[h : h + 1]
+                kq_dec = jnp.concatenate(
+                    [k_curr * d_row, q_curr * d_row], axis=0
+                ).astype(jnp.bfloat16)
+                reads = jax.lax.dot(
+                    kq_dec,
+                    _load_state_bf16(h),
+                    preferred_element_type=jnp.float32,
+                ).astype(compute)
+                v_new = beta_col[h] * (v[h : h + 1] - reads[0:1])
+                v_news_list.append(v_new)
+                head_outs.append(reads[1:2] + qdk * v_new)
+
+    out_packed = jnp.concatenate(head_outs, axis=-1)
+    if on_out is not None:
+        on_out(out_packed)
+
+    # Phase 2: update each head's state in 64-row halves (8 VREGs each) so
+    # operands fit inside the 32-VREG file with near-zero spills. On TPU v7x
+    # (256-col MXU + dual XLU), overlap XLU bf16 k-column broadcasts with
+    # 256-col MXU paired decay broadcasts (cutting Phase 2 MXU cycles by 33%-50%
+    # while keeping full 2-bf16 decay accuracy).
+    use_wide_mxu = tpu_info.mxu_column_size >= 2 * d_v
+    use_hybrid_xlu_mxu = (
+        use_wide_mxu and d_k % BF16_TILE_ROWS == 0 and d_v % NUM_LANES == 0
+    )
+    row_step = 64 if (d_k >= 128 and d_k % 64 == 0) else d_k
+    state_dtype = jnp.promote_types(state_in_ref.dtype, compute)
+    zero_slice = (
+        None
+        if has_initial_state is None
+        else jnp.zeros((row_step, d_v), state_dtype)
+    )
+
+    def _load_state_sl(h: int, row_sl: slice) -> jax.Array:
+        hbm_slice = state_in_ref[h, row_sl].astype(state_dtype)
+        return (
+            hbm_slice
+            if has_initial_state is None
+            else jnp.where(has_initial_state, hbm_slice, zero_slice)
+        )
+
+    if use_hybrid_xlu_mxu and v_per_kq % 2 == 0:
+        d_tables = _prep_mxu_col_tables(decay, compute)
+        for hq in range(num_kq_heads):
+            kc_b = _xlu_bf16_col(k[hq : hq + 1], d_v)
+            for g_idx in range(0, v_per_kq, 2):
+                h0 = hq * v_per_kq + g_idx
+                d_blk, d_loc = divmod(h0, MXU_COL_BLOCK)
+                for row_lo in range(0, d_k, row_step):
+                    row_sl = slice(row_lo, row_lo + row_step)
+                    dc0, dc1 = _mxu_col_bcast_pair(
+                        d_tables[d_blk][row_sl],
+                        d_loc,
+                        d_loc + 1,
+                        d_v,
+                        compute,
+                    )
+                    kcs = kc_b[row_sl].astype(compute)
+                    state_out_ref[h0, row_sl] = (
+                        _load_state_sl(h0, row_sl) * dc0 + kcs * v_news_list[h0]
+                    ).astype(rec_out_dtype)
+                    state_out_ref[h0 + 1, row_sl] = (
+                        _load_state_sl(h0 + 1, row_sl) * dc1
+                        + kcs * v_news_list[h0 + 1]
+                    ).astype(rec_out_dtype)
+    elif use_hybrid_xlu_mxu and v_per_kq == 1 and num_v_heads % 2 == 0:
+        d_tables = _prep_mxu_col_tables(decay, compute)
+        for hq in range(0, num_kq_heads, 2):
+            kc0_b = _xlu_bf16_col(k[hq : hq + 1], d_v)
+            kc1_b = _xlu_bf16_col(k[hq + 1 : hq + 2], d_v)
+            d_blk, d_loc = divmod(hq, MXU_COL_BLOCK)
+            for row_lo in range(0, d_k, row_step):
+                row_sl = slice(row_lo, row_lo + row_step)
+                dc0, dc1 = _mxu_col_bcast_pair(
+                    d_tables[d_blk][row_sl], d_loc, d_loc + 1, d_v, compute
+                )
+                state_out_ref[hq, row_sl] = (
+                    _load_state_sl(hq, row_sl) * dc0
+                    + kc0_b[row_sl].astype(compute) * v_news_list[hq]
+                ).astype(rec_out_dtype)
+                state_out_ref[hq + 1, row_sl] = (
+                    _load_state_sl(hq + 1, row_sl) * dc1
+                    + kc1_b[row_sl].astype(compute) * v_news_list[hq + 1]
+                ).astype(rec_out_dtype)
+    elif (
+        use_wide_mxu and (v_per_kq + 1) <= MXU_COL_BLOCK and v_per_kq in (1, 2)
+    ):
+        v_news = v_news_list
+        rows_per_hq = v_per_kq + 1
+        hqs_per_tbl = MXU_COL_BLOCK // rows_per_hq
+        for hq_base in range(0, num_kq_heads, hqs_per_tbl):
+            hq_end = min(hq_base + hqs_per_tbl, num_kq_heads)
+            tbl_rows = []
+            for hq in range(hq_base, hq_end):
+                tbl_rows.append(k[hq : hq + 1])
+                tbl_rows.append(decay[hq * v_per_kq : (hq + 1) * v_per_kq])
+            dk_tbl = _prep_mxu_col_tables(
+                jnp.concatenate(tbl_rows, axis=0), compute
+            )[0]
+            for row_lo in range(0, d_k, row_step):
+                row_sl = slice(row_lo, row_lo + row_step)
+                tbl_sl = dk_tbl[row_sl]
+                if v_per_kq == 1:
+                    for hq in range(hq_base, hq_end):
+                        off = (hq - hq_base) * 2
+                        kc, dc = _mxu_col_bcast_pair(
+                            tbl_sl, off, off + 1, d_v, compute
+                        )
+                        state_out_ref[hq, row_sl] = (
+                            _load_state_sl(hq, row_sl) * dc + kc * v_news[hq]
+                        ).astype(rec_out_dtype)
+                else:
+                    hq = hq_base
+                    while hq + 1 < hq_end:
+                        off0 = (hq - hq_base) * 3
+                        off1 = off0 + 3
+                        h00, h01 = 2 * hq, 2 * hq + 1
+                        h10, h11 = 2 * (hq + 1), 2 * (hq + 1) + 1
+                        kc0, dc00 = _mxu_col_bcast_pair(
+                            tbl_sl, off0, off0 + 1, d_v, compute
+                        )
+                        state_out_ref[h00, row_sl] = (
+                            _load_state_sl(h00, row_sl) * dc00
+                            + kc0 * v_news[h00]
+                        ).astype(rec_out_dtype)
+                        dc01, kc1 = _mxu_col_bcast_pair(
+                            tbl_sl, off0 + 2, off1, d_v, compute
+                        )
+                        state_out_ref[h01, row_sl] = (
+                            _load_state_sl(h01, row_sl) * dc01
+                            + kc0 * v_news[h01]
+                        ).astype(rec_out_dtype)
+                        dc10, dc11 = _mxu_col_bcast_pair(
+                            tbl_sl, off1 + 1, off1 + 2, d_v, compute
+                        )
+                        state_out_ref[h10, row_sl] = (
+                            _load_state_sl(h10, row_sl) * dc10
+                            + kc1 * v_news[h10]
+                        ).astype(rec_out_dtype)
+                        state_out_ref[h11, row_sl] = (
+                            _load_state_sl(h11, row_sl) * dc11
+                            + kc1 * v_news[h11]
+                        ).astype(rec_out_dtype)
+                        hq += 2
+                    if hq < hq_end:
+                        off0 = (hq - hq_base) * 3
+                        h00, h01 = 2 * hq, 2 * hq + 1
+                        kc0, dc00 = _mxu_col_bcast_pair(
+                            tbl_sl, off0, off0 + 1, d_v, compute
+                        )
+                        state_out_ref[h00, row_sl] = (
+                            _load_state_sl(h00, row_sl) * dc00
+                            + kc0 * v_news[h00]
+                        ).astype(rec_out_dtype)
+                        dc01 = _mxu_col_bcast(tbl_sl, off0 + 2, d_v, compute)
+                        state_out_ref[h01, row_sl] = (
+                            _load_state_sl(h01, row_sl) * dc01
+                            + kc0 * v_news[h01]
+                        ).astype(rec_out_dtype)
+    else:
+        v_news = v_news_list
+        d_tables = _prep_mxu_col_tables(decay, compute)
+        k_tables = _prep_mxu_col_tables(k, compute)
+        for hq in range(num_kq_heads):
+            k_blk, k_loc = divmod(hq, MXU_COL_BLOCK)
+            for row_lo in range(0, d_k, row_step):
+                row_sl = slice(row_lo, row_lo + row_step)
+                kc = _mxu_col_bcast(
+                    k_tables[k_blk][row_sl], k_loc, d_v, compute
+                )
+                for g_idx in range(v_per_kq):
+                    h = hq * v_per_kq + g_idx
+                    state_sl = _load_state_sl(h, row_sl)
+                    d_blk, d_loc = divmod(h, MXU_COL_BLOCK)
+                    dc = _mxu_col_bcast(
+                        d_tables[d_blk][row_sl], d_loc, d_v, compute
+                    )
+                    state_out_ref[h, row_sl] = (
+                        state_sl * dc + kc * v_news[h]
+                    ).astype(rec_out_dtype)
+
+    return out_packed
+
+
 def recurrent_kda(
     real_sizes: jax.Array,
     q_token: jax.Array,
