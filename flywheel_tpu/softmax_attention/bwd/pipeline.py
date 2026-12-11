@@ -115,6 +115,7 @@ def bwd_body(
     # Note (david): scores stay in log2 units so the softmax recompute can use
     # exp2; lse arrives pre-scaled by LOG2E to match.
     score_scale = variant.q_scale
+    scales_scores = traits.scales_scores
     # Note (david): fully masked q rows (causal_offset < 0) carry lse == -inf,
     # so exp2(qk - lse) overflows to inf and 0 * inf = NaN would reach dk/dv.
     should_guard_lse = causal and causal_offset < 0
@@ -378,14 +379,18 @@ def bwd_body(
             def _compute_head(head_idx):
                 q_ref = _fold_head(q_buf.at[q_slot], head_idx, lane_width_qk)
                 q_head_tile = q_ref[q_tile_rows, :]
-                # Note (david): the forward rounds q * score_scale to q's dtype
-                # before its scores, and its lse comes from those; recomputing
-                # the scores from the same rounded q keeps p normalized against
-                # that lse, e.g. exactly 1 on a row with one visible key. dq/dk
-                # still take the raw q.
-                q_scaled_tile = (q_head_tile.astype(f32) * score_scale).astype(
-                    q_head_tile.dtype
-                )
+                # The scores must be the forward's logits, which its lse comes
+                # from, so that p stays normalized against that lse, e.g.
+                # exactly 1 on a row with one visible key. The explicit MXU
+                # forward scales the f32 scores of the raw q (scales_scores);
+                # the other forwards round q * score_scale to q's dtype first.
+                # dq/dk take the raw q either way.
+                if scales_scores:
+                    qk_operand = q_head_tile
+                else:
+                    qk_operand = (q_head_tile.astype(f32) * score_scale).astype(
+                        q_head_tile.dtype
+                    )
                 do_ref = _fold_head(do_buf.at[q_slot], head_idx, lane_width_v)
                 do_head_tile = do_ref[q_tile_rows, :]
                 lse_row = _fold_head(lse_buf.at[q_slot], head_idx)[
@@ -418,10 +423,12 @@ def bwd_body(
                     v_tile = v_ref[kv_tile_rows, :]
                     qk = lax.dot_general(
                         k_tile,
-                        q_scaled_tile,
+                        qk_operand,
                         NT_DIM_NUMBERS,
                         preferred_element_type=f32,
                     )
+                    if scales_scores:
+                        qk = qk * score_scale
                     k_start = kv * bkv + kv_tile * bkv_compute
                     # Note (david): is_masked selects one of two static copies
                     # of this pipeline, so it is a Python bool, never a tracer.
