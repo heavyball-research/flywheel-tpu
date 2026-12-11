@@ -39,6 +39,7 @@ from flywheel_tpu.sparse_attention.dsa.kernels.masked_dense import (
 from flywheel_tpu.sparse_attention.dsa.sparse_mla import (
     check_indices,
     check_operands,
+    whole_chunk_indices,
 )
 
 SUPPORTED_HEADS = (16, 32, 64, 128)
@@ -71,7 +72,9 @@ def dsa_masked_dense(
       q_nope, q_pe, nope_cache, rope_cache, cu_q_lens, kv_lens, block_table:
         as dsa_sparse_mla takes them; H in SUPPORTED_HEADS.
       topk_indices: (T, top_k) int32 as dsa_sparse_mla takes them; only a
-        token's first min(top_k, position + 1) slots are read.
+        token's first min(top_k, position + 1) slots are read. A request of
+        at most top_k positions attends each token's whole causal prefix,
+        whatever its slots hold.
       sm_scale: scale of q_nope . latent + q_pe . rope.
       kv_scale: f32 scalar scale of the fp8 cache; traced.
       max_seqlen_k: a static bound on kv_lens. At most top_k, no bitmap is
@@ -150,7 +153,9 @@ def selection_bitmap(
     slots, whatever the slots after them hold."""
     _, position = token_positions(cu_q_lens, kv_lens, topk_indices.shape[0])
     return dsa_selection_bitmap_pallas(
-        topk_indices, position + 1, num_slabs=bitmap_slabs(max_seqlen_k)
+        whole_chunk_indices(topk_indices),
+        position + 1,
+        num_slabs=bitmap_slabs(max_seqlen_k),
     )
 
 

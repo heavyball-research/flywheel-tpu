@@ -503,9 +503,9 @@ def layer_indexer(layer: LayerOperands, padded_tokens: int) -> IndexerChunks:
     )
 
 
-def whole_steps(num_tokens: int) -> int:
-    """num_tokens up to whole steps of the sparse MLA."""
-    step_tokens = tokens_per_step(num_tokens)
+def whole_steps(num_tokens: int, top_k: int) -> int:
+    """num_tokens up to whole steps of the sparse MLA of top_k slots."""
+    step_tokens = tokens_per_step(num_tokens, top_k)
     return pl.cdiv(num_tokens, step_tokens) * step_tokens
 
 
@@ -539,7 +539,7 @@ def sparse_route(layer: LayerOperands) -> RouteOutputs:
             scores, layer.top_k, row_lengths=indexer.row_lengths
         )
         outputs = attend_in_chunks(
-            chunk, indices, sparse_mla_chunk_tokens(padded_tokens)
+            chunk, indices, sparse_mla_chunk_tokens(padded_tokens, layer.top_k)
         )
     return chunk_outputs(outputs, num_tokens, num_heads), indices[:num_tokens]
 
@@ -726,12 +726,12 @@ def gather_row(first_token: jax.Array) -> jax.Array:
 
 
 def sparse_extent(
-    cu_q_lens: jax.Array, is_sparse: jax.Array, num_tokens: int
+    cu_q_lens: jax.Array, is_sparse: jax.Array, num_tokens: int, top_k: int
 ) -> tuple[jax.Array, jax.Array]:
     """The first and end token of the requests is_sparse marks, in whole
-    steps of the sparse MLA and within the call's requests: (num_tokens, 0)
-    when it marks none."""
-    step_tokens = tokens_per_step(num_tokens)
+    steps of the sparse MLA of top_k slots and within the call's requests:
+    (num_tokens, 0) when it marks none."""
+    step_tokens = tokens_per_step(num_tokens, top_k)
     first = jnp.min(jnp.where(is_sparse, cu_q_lens[:-1], num_tokens))
     last = jnp.max(jnp.where(is_sparse, cu_q_lens[1:], 0))
     end = jnp.minimum(pl.cdiv(last, step_tokens) * step_tokens, cu_q_lens[-1])
@@ -758,8 +758,10 @@ class SparsePass(NamedTuple):
     ) -> "SparsePass":
         """The pass of the requests is_sparse marks."""
         num_tokens = operands.q_nope.shape[0]
-        first, end = sparse_extent(operands.cu_q_lens, is_sparse, num_tokens)
         topk_indices = operands.topk_indices
+        first, end = sparse_extent(
+            operands.cu_q_lens, is_sparse, num_tokens, topk_indices.shape[1]
+        )
         return cls(
             operands,
             first,
@@ -953,17 +955,19 @@ def masked_dense_pass(
         return (result,)
     else:
         out, lse = result
-        return out, lse_rows(lse, tokens_per_step(num_tokens))
+        return out, lse_rows(lse, tokens_per_step(num_tokens, top_k))
 
 
-def sparse_chunk_tokens(chunk_tokens: int | None, num_tokens: int) -> int:
-    """The sparse MLA's chunk of a call of num_tokens tokens: chunk_tokens,
-    a multiple of the attention step's tokens, or its default if None; at
-    most the call's tokens."""
+def sparse_chunk_tokens(
+    chunk_tokens: int | None, num_tokens: int, top_k: int
+) -> int:
+    """The sparse MLA's chunk of a call of num_tokens tokens of top_k slots:
+    chunk_tokens, a multiple of the attention step's tokens, or its default
+    if None; at most the call's tokens."""
     if chunk_tokens is None:
-        chunk_tokens = sparse_mla_chunk_tokens(num_tokens)
+        chunk_tokens = sparse_mla_chunk_tokens(num_tokens, top_k)
     else:
-        check_chunk_tokens(chunk_tokens, num_tokens)
+        check_chunk_tokens(chunk_tokens, num_tokens, top_k)
     return min(chunk_tokens, num_tokens)
 
 
@@ -995,7 +999,8 @@ def attend_routed(
     With them (with_union): the union chunks, the sparse head, the
     masked-dense pass when a request takes it, then the sparse tail."""
     num_tokens, num_heads, _ = q_nope.shape
-    padded_tokens = whole_steps(num_tokens)
+    top_k = indexer.top_k if indexer is not None else topk_indices.shape[1]
+    padded_tokens = whole_steps(num_tokens, top_k)
     token_pad = ((0, padded_tokens - num_tokens), (0, 0), (0, 0))
     q_nope, q_pe = jnp.pad(q_nope, token_pad), jnp.pad(q_pe, token_pad)
     modes = plan.request_modes(cu_q_lens, kv_lens)
@@ -1090,7 +1095,9 @@ def route_passes(
     sparse = SparsePass.of(
         operands,
         route.is_sparse,
-        sparse_chunk_tokens(route.chunk_tokens, route.padded_tokens),
+        sparse_chunk_tokens(
+            route.chunk_tokens, route.padded_tokens, topk_indices.shape[1]
+        ),
     )
     return masked_dense, sparse
 
@@ -1212,13 +1219,14 @@ def call_route(
     cu_q_lens: jax.Array,
     kv_lens: jax.Array,
     num_tokens: int,
+    top_k: int,
     sparse: Callable[[], object],
     dense: Callable[[bool], object],
 ) -> object:
     """sparse() for a plan of the sparse MLA alone, dense(with_union) for
     a pinned dense mode; under the rule, one picked on device: sparse()
     where every request attends sparse and the padding rows fill no chunk
-    of the sparse MLA, which the routed sparse pass skips, else
+    of the sparse MLA of top_k slots, which the routed sparse pass skips, else
     dense(with_union) by whether a request takes the union mode."""
     has_union = MODE_UNION in plan.modes
     if plan.is_sparse_only:
@@ -1227,10 +1235,10 @@ def call_route(
         return dense(has_union)
     modes = plan.request_modes(cu_q_lens, kv_lens)
     q_lens = request_q_lens(cu_q_lens)
-    padded_tokens = whole_steps(num_tokens)
+    padded_tokens = whole_steps(num_tokens, top_k)
     num_padding = padded_tokens - cu_q_lens[-1]
     takes_sparse = jnp.all((modes == MODE_SPARSE) | (q_lens == 0)) & (
-        num_padding < sparse_mla_chunk_tokens(padded_tokens)
+        num_padding < sparse_mla_chunk_tokens(padded_tokens, top_k)
     )
     branches = [sparse, functools.partial(dense, False)]
     if has_union:
@@ -1265,7 +1273,7 @@ def routed(
         return with_indices(sparse_route(layer), return_indices)
 
     def _routed(with_union):
-        indexer = layer_indexer(layer, whole_steps(num_tokens))
+        indexer = layer_indexer(layer, whole_steps(num_tokens, layer.top_k))
         indices = None
         if not with_union:
             indices = routed_indices(indexer, num_tokens, layer.chunk_tokens)
@@ -1292,7 +1300,13 @@ def routed(
         return with_indices(route_outputs, return_indices)
 
     return call_route(
-        plan, layer.cu_q_lens, layer.kv_lens, num_tokens, _sparse, _routed
+        plan,
+        layer.cu_q_lens,
+        layer.kv_lens,
+        num_tokens,
+        layer.top_k,
+        _sparse,
+        _routed,
     )
 
 
@@ -1462,7 +1476,11 @@ def dsa_attention_from_indices(
       q_nope, q_pe, nope_cache, rope_cache, topk_indices, cu_q_lens,
         kv_lens, block_table, sm_scale, kv_scale, return_lse: as
         dsa_sparse_mla takes them; a token reads only its first
-        min(top_k, position + 1) slots.
+        min(top_k, position + 1) slots. A request of at most top_k
+        positions and at least MIN_MASKED_DENSE_Q_LEN tokens, or of any
+        q_len under ROUTE_MASKED_DENSE, may attend each token's whole causal
+        prefix, so its tokens' slots must name every position they see, as
+        dsa_indices selects them.
       max_seqlen_k: a static bound on kv_lens.
       chunk_tokens: the sparse MLA's chunk_tokens.
       max_seqlen_q: a static bound on the q_lens, which sizes the
@@ -1517,7 +1535,15 @@ def dsa_attention_from_indices(
             with_union=with_union,
         )[0]
 
-    return call_route(plan, cu_q_lens, kv_lens, num_tokens, sparse, _routed)
+    return call_route(
+        plan,
+        cu_q_lens,
+        kv_lens,
+        num_tokens,
+        topk_indices.shape[1],
+        sparse,
+        _routed,
+    )
 
 
 @functools.partial(
@@ -1563,7 +1589,7 @@ def dsa_indices(
         block_table,
         max_seqlen_k=max_seqlen_k,
         top_k=top_k,
-        padded_tokens=whole_steps(num_tokens),
+        padded_tokens=whole_steps(num_tokens, top_k),
     )
     if num_tokens < MIN_ROUTED_TOKENS:
         return selected_indices(indexer, num_tokens, chunk_tokens)
@@ -1611,7 +1637,7 @@ def call_chunk_tokens(
         return default_chunk_tokens(
             padded_tokens, max_chunk_tokens(top_k, max_seqlen_k)
         )
-    check_chunk_tokens(chunk_tokens, padded_tokens)
+    check_chunk_tokens(chunk_tokens, padded_tokens, top_k)
     return min(chunk_tokens, padded_tokens)
 
 

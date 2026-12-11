@@ -22,14 +22,15 @@ operations. Period k opens with the P @ V of period k - 2, value half m on
 MXU m, into accumulators that stay in the MRB until the union ends; then
 MXU m runs the QK of tile m of period k over all of the union's score
 rows, while the scores of period k - 1 pop into the softmax that stages
-their fp8 probabilities and the keys of period k + 1 stage from the
+their bf16 probabilities and the keys of period k + 1 stage from the
 gathered rows. The pipeline runs across unions without draining: a union's
 second period finishes the union before.
 
 The softmax takes a fixed anchor per row: the row's maximum over the
-union's first period. A later score more than log2(FP8_MAX) above it would
-overflow the fp8 probabilities, which a per-lane sum over the guard limit
-flags; a flagged union is replayed with the online max and rescale.
+union's first period. A later score far above it takes the row's
+probabilities toward overflow, which a per-lane sum past MAX_PARTIAL_SUM,
+or not finite, flags; a flagged union is replayed with the online max and
+rescale.
 
 Score rows are a union's tokens times its heads, token-major (row t * H + h);
 scores are in log2 units.
@@ -67,6 +68,9 @@ from flywheel_tpu.sparse_attention.dsa.kernels.masked_dense import (
     bitmap_rows,
     selected_keys,
     stage_keys,
+)
+from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
+    PROBABILITY_DTYPE,
 )
 
 # Note (david): the gathered rows of a union start at a multiple of
@@ -107,7 +111,10 @@ NUM_PROBABILITY_SLOTS = 2
 NUM_UNION_SLOTS = 4
 NUM_STATE_SLOTS = 2
 NUM_OUTPUT_SLOTS = 2
-FP8_MAX = 448.0
+# Note (david): per-lane partial sums at most MAX_PARTIAL_SUM bound each of
+# a row's probabilities, which keeps them and the P @ V accumulators far
+# inside the bf16 and f32 range.
+MAX_PARTIAL_SUM = 2.0**64
 HALF_NO_KEY = 0.5 * NO_KEY_MAX
 # The schedule's rows: the header, then a row per union. Lanes of a union's
 # row: the call's row of its first token, its tokens, its size, its first
@@ -493,9 +500,9 @@ class UnionAttentionKernel:
         partial = None if is_first else row_sums[state, rows]
         for m, s in enumerate(scores):
             probabilities = jnp.exp2(s - anchor)
-            # Note (david): probabilities round to fp8 for P @ V, as the sparse
-            # MLA's do; past FP8_MAX the guard replays the union.
-            refs.probabilities[slot, m, rows] = probabilities.astype(FP8_DTYPE)
+            refs.probabilities[slot, m, rows] = probabilities.astype(
+                PROBABILITY_DTYPE
+            )
             halves = probabilities[:, :NUM_LANES] + probabilities[:, NUM_LANES:]
             partial = halves if partial is None else partial + halves
         row_sums[state, rows] = partial
@@ -515,7 +522,7 @@ class UnionAttentionKernel:
         """Normalizes fragment `fragment` of the finished union's rows out of
         the P @ V accumulators into its output slot; returns the guard flags
         with the fragment's lanes added: a valid row whose partial sum went
-        past FP8_MAX or out of range."""
+        past MAX_PARTIAL_SUM or is not finite."""
         refs = self.refs
         rows = pl.ds(fragment * FRAGMENT_ROWS, FRAGMENT_ROWS)
         state = lax.rem(done_ordinal + NUM_STATE_SLOTS, NUM_STATE_SLOTS)
@@ -532,7 +539,9 @@ class UnionAttentionKernel:
                 slot, token, heads, pl.ds(m * MXU_TILE, MXU_TILE)
             ] = out.astype(refs.out_stage.dtype)
         is_valid = token < self.union_row(done).num_tokens
-        is_unsafe = jnp.where((partial <= FP8_MAX) | ~is_valid, 0.0, 1.0)
+        is_unsafe = jnp.where(
+            (partial <= MAX_PARTIAL_SUM) | ~is_valid, 0.0, 1.0
+        )
         return is_unsafe if flags is None else jnp.maximum(flags, is_unsafe)
 
     def finish_union(
@@ -846,7 +855,7 @@ class UnionAttentionKernel:
                 )
                 pltpu.matmul_acc_lhs(
                     self.pv_accumulators[value_half][0],
-                    probabilities.astype(FP8_DTYPE),
+                    probabilities.astype(PROBABILITY_DTYPE),
                     load_staged_rhs=0,
                 )
         refs.row_sum[0, rows] = partial
@@ -960,7 +969,8 @@ def scratch_shapes(params: UnionAttentionParams, q_dtype: jnp.dtype) -> list:
         pltpu.VMEM((NUM_KEY_SLOTS, PERIOD_KEYS, KEY_LANES), FP8_DTYPE),
         pltpu.VMEM((PERIOD_KEYS // QUAD_TOKENS, NUM_LANES), jnp.int32),
         pltpu.VMEM(
-            (NUM_PROBABILITY_SLOTS, PERIOD_TILES, num_rows, MXU_TILE), FP8_DTYPE
+            (NUM_PROBABILITY_SLOTS, PERIOD_TILES, num_rows, MXU_TILE),
+            PROBABILITY_DTYPE,
         ),
         row_state,
         row_state,
