@@ -39,8 +39,12 @@ a commit. compare dumps afresh into --out from any tree, then exits 1 if any
 configuration's kernels, wrapper, labels or tuned lookups differ from
 --baseline, printing what differs and the head of a unified diff (SSA value
 names shown as %_, since one inserted op renumbers every later value).
+compare --changed FILE also writes the configurations that differ, with
+their api, as JSON: the TPU CI picks a pull request's tests from it.
 Lowering only: no kernel runs, but the builds read the chip (tuned configs,
-VMEM size, SparseCores), so it runs on a v7x host.
+VMEM size, SparseCores), so it runs on a TPU host. A configuration that needs
+MXU result accumulators (the union attention kernel) is skipped on a chip
+without them, such as the v6e; the others lower there for that chip.
 
 Each configuration lowers from cleared caches (jax.clear_caches() and every
 functools cache in flywheel_tpu), so its IR and its tuned lookups do not
@@ -107,6 +111,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 from jax.interpreters import mlir as jax_mlir
 from jaxlib.mlir import ir, passmanager
 from jaxlib.mosaic.python import tpu as mosaic_tpu
@@ -204,7 +209,10 @@ class Case:
     """One configuration: jax.jit(entry) lowered at arrays, with static bound.
 
     api names the entry point for index.json; static values bind as keyword
-    arguments, arrays as abstract keyword arguments.
+    arguments, arrays as abstract keyword arguments. A configuration that
+    needs_mxu_accumulators lowers a kernel written with the explicit MXU
+    pipeline wherever it runs, so only a chip with MXU result accumulators
+    lowers it.
     """
 
     name: str
@@ -212,6 +220,7 @@ class Case:
     entry: Callable[..., Any]
     arrays: dict[str, jax.ShapeDtypeStruct]
     static: dict[str, Any]
+    needs_mxu_accumulators: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1176,6 +1185,11 @@ def linear_attention_cases() -> list[Case]:
         linear_attention_case(
             "gdn_prefill_decode_bf16_precision", "gdn", **bf16_precision
         ),
+        # Note: split_out_heads changes the kernel's output stage, which no
+        # other configuration reaches.
+        linear_attention_case(
+            "gdn_prefill_decode_split_out_heads", "gdn", split_out_heads=True
+        ),
         linear_attention_case(
             "gdn_spec_tokens_no_conv_bias",
             "gdn",
@@ -1981,6 +1995,7 @@ def dsa_cases() -> list[Case]:
             dsa_attention.dsa_attention_from_indices,
             dsa_selected_arrays(cell, heads),
             dict(sm_scale=MLA_SM_SCALE, max_seqlen_k=max(cell[1])) | static,
+            needs_mxu_accumulators=static.get("route") == "union",
         )
 
     def _layer(
@@ -1997,6 +2012,7 @@ def dsa_cases() -> list[Case]:
             dsa_attention.dsa_attention,
             arrays,
             dict(sm_scale=MLA_SM_SCALE, max_seqlen_k=max(cell[1])) | static,
+            needs_mxu_accumulators=static.get("route") == "union",
         )
 
     return [
@@ -2466,6 +2482,15 @@ def dump(out_dir: pathlib.Path, only: str | None, require_clean: bool) -> None:
         raise FileExistsError(f"{out_dir} is not empty.")
     cases = select_cases(only)
     environment = describe_environment()
+    if not pltpu.get_tpu_info().num_accumulators:
+        for case in cases:
+            if case.needs_mxu_accumulators:
+                print(
+                    f"{case.name}: skipped, this chip has no MXU result"
+                    " accumulators",
+                    flush=True,
+                )
+        cases = [case for case in cases if not case.needs_mxu_accumulators]
     record_tuned_lookups()
     out_dir.mkdir(parents=True, exist_ok=True)
     # Note: index.json records every lookup outcome, so the per-key warnings
@@ -2616,8 +2641,9 @@ def compare_snapshots(
     candidate_dir: pathlib.Path,
     only: str | None,
     max_diff_lines: int,
-) -> bool:
-    """Print every difference; True when the snapshots match."""
+) -> list[str] | None:
+    """Print every difference; return the configurations that differ, or
+    None when the environments differ and no IR is comparable."""
     baseline, candidate = load_index(baseline_dir), load_index(candidate_dir)
     print_source("baseline ", baseline["source"])
     print_source("candidate", candidate["source"])
@@ -2635,18 +2661,18 @@ def compare_snapshots(
             f" {baseline['environment']}\n  candidate"
             f" {candidate['environment']}"
         )
-        return False
+        return None
     baseline_names = [
         name
         for name in baseline["configs"]
         if only is None or re.search(only, name)
     ]
     candidate_names = list(candidate["configs"])
-    is_match = True
+    changed = set()
     for name in sorted(set(baseline_names) ^ set(candidate_names)):
         side = "baseline" if name in baseline["configs"] else "candidate"
         print(f"MISSING {name}: only in the {side}")
-        is_match = False
+        changed.add(name)
     for name in baseline_names:
         if name not in candidate["configs"]:
             continue
@@ -2655,7 +2681,7 @@ def compare_snapshots(
         baseline_text = (baseline_dir / f"{name}.mlir").read_text("utf-8")
         candidate_text = (candidate_dir / f"{name}.mlir").read_text("utf-8")
         if baseline_text != candidate_text:
-            is_match = False
+            changed.add(name)
             changed_calls = describe_changed_calls(
                 baseline_text, candidate_text, baseline_config["calls"]
             )
@@ -2668,7 +2694,7 @@ def compare_snapshots(
         baseline_wrapper = (baseline_dir / wrapper_file).read_text("utf-8")
         candidate_wrapper = (candidate_dir / wrapper_file).read_text("utf-8")
         if baseline_wrapper != candidate_wrapper:
-            is_match = False
+            changed.add(name)
             if is_line_permutation(baseline_wrapper, candidate_wrapper):
                 note = ": same lines reordered or rewired"
             else:
@@ -2682,14 +2708,14 @@ def compare_snapshots(
             ):
                 print(f"    {line}")
         if baseline_config["calls"] != candidate_config["calls"]:
-            is_match = False
+            changed.add(name)
             print(
                 f"LABELS DIFFER {name}:\n  baseline "
                 f" {baseline_config['calls']}\n  candidate"
                 f" {candidate_config['calls']}"
             )
         if baseline_config["tuned"] != candidate_config["tuned"]:
-            is_match = False
+            changed.add(name)
             keys = sorted(
                 set(baseline_config["tuned"]) | set(candidate_config["tuned"])
             )
@@ -2700,9 +2726,33 @@ def compare_snapshots(
                 if baseline_outcome != candidate_outcome:
                     print(f"  {key}: {baseline_outcome} -> {candidate_outcome}")
     num_compared = sum(name in candidate["configs"] for name in baseline_names)
-    verdict = "PASS" if is_match else "FAIL"
+    verdict = "FAIL" if changed else "PASS"
     print(f"{verdict}: compared {num_compared} configurations")
-    return is_match
+    return sorted(changed)
+
+
+def write_changed(
+    path: pathlib.Path,
+    baseline_dir: pathlib.Path,
+    candidate_dir: pathlib.Path,
+    changed: list[str] | None,
+) -> None:
+    """The --changed report: every configuration that differs, by name, with
+    the api its index entry names (the candidate's, or the baseline's for a
+    configuration the candidate dropped)."""
+    if changed is None:
+        report = dict(comparable=False, configs={})
+    else:
+        baseline = load_index(baseline_dir)["configs"]
+        candidate = load_index(candidate_dir)["configs"]
+        report = dict(
+            comparable=True,
+            configs={
+                name: candidate.get(name, baseline.get(name))["api"]
+                for name in changed
+            },
+        )
+    path.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -2739,6 +2789,14 @@ def main() -> None:
         default=40,
         help="unified diff lines printed per differing file",
     )
+    compare_parser.add_argument(
+        "--changed",
+        type=pathlib.Path,
+        help=(
+            "also write here, as JSON, each configuration that differs with"
+            " its api (or comparable: false when the environments differ)"
+        ),
+    )
     args = parser.parse_args()
     if args.command == "dump":
         dump(args.out, args.only, require_clean=True)
@@ -2746,9 +2804,12 @@ def main() -> None:
         # Note: read the baseline before lowering, so a bad path fails fast.
         load_index(args.baseline)
         dump(args.out, args.only, require_clean=False)
-        if not compare_snapshots(
+        changed = compare_snapshots(
             args.baseline, args.out, args.only, args.diff_lines
-        ):
+        )
+        if args.changed is not None:
+            write_changed(args.changed, args.baseline, args.out, changed)
+        if changed is None or changed:
             sys.exit(1)
 
 
