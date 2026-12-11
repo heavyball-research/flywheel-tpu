@@ -92,6 +92,7 @@ kernel, on TPU v6e and v7x.
 
 Latest: [![GitHub Release](https://img.shields.io/github/v/release/heavyball-research/flywheel-tpu)](https://github.com/heavyball-research/flywheel-tpu/releases/latest)
 
+- [2026/12] [v0.5.1](https://github.com/heavyball-research/flywheel-tpu/releases/tag/v0.5.1): faster GDN decode, DSA on jax 0.11.2, and a top-k threshold fix
 - [2026/11] [v0.5.0](https://github.com/heavyball-research/flywheel-tpu/releases/tag/v0.5.0): MLA decode and chunked prefill on a paged latent cache, DeepSeek sparse attention (DSA), and fused MoE
 - [2026/11] [v0.4.1](https://github.com/heavyball-research/flywheel-tpu/releases/tag/v0.4.1): optimized decode kernel and GDN conv pools
 - [2026/11] Paper on arXiv: [FlyWheel: Attention Kernels Built for the TPU](https://arxiv.org/abs/2611.01426)
