@@ -70,7 +70,7 @@ from flywheel_tpu.softmax_attention.fwd_blocks import (
     wait_row_out_slot,
 )
 from flywheel_tpu.softmax_attention.fwd_call import staged_shape
-from flywheel_tpu.softmax_attention.inputs import pad_axis
+from flywheel_tpu.softmax_attention.inputs import ROTARY_TOKEN_AXIS, pad_axis
 from flywheel_tpu.softmax_attention.mxu.config import (
     LOOP_BODY_TILES,
     NUM_ROW_PARITIES,
@@ -2362,7 +2362,9 @@ def pad_to_blocks(
     """q, k, v and rotary with their packed token axes padded to at least
     one block of traits, and the schedule of the padded totals. Padding rows
     lie past cu_seqlens[-1], so no block reads them as keys."""
-    token_axis = 1
+    # Note: tokens are the second-to-last axis of head-major (heads, seq, d)
+    # and token-major (tokens, heads * d) or (batch, seq, heads * d) q/k/v.
+    token_axis = q.ndim - 2
     num_pad_q = max(traits.bq - q.shape[token_axis], 0)
     num_pad_kv = max(traits.bkv - k.shape[token_axis], 0)
     padded_q = pad_axis(q, token_axis, num_pad_q)
@@ -2374,10 +2376,10 @@ def pad_to_blocks(
     else:
         q_coeff, k_coeff = rotary
         padded_rotary = (
-            pad_axis(q_coeff, token_axis, num_pad_q),
+            pad_axis(q_coeff, ROTARY_TOKEN_AXIS, num_pad_q),
             None
             if k_coeff is None
-            else pad_axis(k_coeff, token_axis, num_pad_kv),
+            else pad_axis(k_coeff, ROTARY_TOKEN_AXIS, num_pad_kv),
         )
     padded_sched = VarlenSchedule(
         padded_total_q=padded_q.shape[token_axis],
@@ -2400,7 +2402,7 @@ def run_padded_to_blocks(
     run_varlen_kernel, its other arguments bound) with the q heads stacked
     and the operands padded to whole blocks; slice the outputs back."""
     folded_traits = fold_q_heads(traits)
-    _, q_seq_len, *_ = q.shape
+    q_seq_len = q.shape[-2]
     padded_q, padded_k, padded_v, padded_rotary, padded_sched = pad_to_blocks(
         q, k, v, rotary, folded_traits
     )
@@ -2413,6 +2415,6 @@ def run_padded_to_blocks(
         traits=folded_traits,
     )
     if not return_lse:
-        return outputs[:, :q_seq_len]
+        return outputs[..., :q_seq_len, :]
     o, lse = outputs
-    return o[:, :q_seq_len], lse[:, :q_seq_len]
+    return o[..., :q_seq_len, :], lse[:, :q_seq_len]
