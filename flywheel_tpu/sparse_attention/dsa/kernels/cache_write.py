@@ -89,18 +89,18 @@ def dsa_cache_write_kernel(
                     sems.at[SEM_ROPE, token],
                 ),
             ))
+        # Note: each copy finishes before the next starts. With all of a
+        # block's copies in flight at once, GLM-5.3-Flash served through
+        # sglang's torch.compile'd forward on v7x (TP8, 16 concurrent
+        # requests) fell from 99% to 91.5% on GSM8K, although the kernel alone
+        # writes the same cache either way; one copy at a time costs about
+        # 2 us per 16-token block on v6e.
         for is_written, *token_copies in copies:
 
             @pl.when(is_written)
-            def _start(token_copies=token_copies):
+            def _write(token_copies=token_copies):
                 for copy in token_copies:
                     copy.start()
-
-        for is_written, *token_copies in copies:
-
-            @pl.when(is_written)
-            def _wait(token_copies=token_copies):
-                for copy in token_copies:
                     copy.wait()
 
 
