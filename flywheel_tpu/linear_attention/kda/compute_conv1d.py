@@ -111,6 +111,11 @@ def causal_conv1d_lanes(
         jnp.int32, (HALO_ROWS, lanes_per_dot), 0
     )
 
+    # Note (david): per lane slab one dot tap_select @ W, W the kernel_size
+    # tap-scaled copies of the chunk with each copy's unused tail rows holding
+    # the tap-scaled halo, so K is exactly kernel_size * chunk (one 256-deep
+    # MXU pass at chunk 64) and the f32 accumulator does the tap sum. Each tap
+    # product is rounded to bf16 once before it is accumulated.
     slab_outs = []
     for slab in range(dim // lanes_per_dot):
         lanes = slice(slab * lanes_per_dot, (slab + 1) * lanes_per_dot)
@@ -120,6 +125,8 @@ def causal_conv1d_lanes(
         for tap in range(cfg.kernel_size):
             tap_weight = tap_weights[tap, lanes][jnp.newaxis]
             scaled_chunk = tap_weight * chunk_tokens
+            # Note (david): rows chunk - prev_kernel_size + j, j >= tap, of copy
+            # tap carry halo token j, so copy prev_kernel_size carries none.
             if tap == prev_kernel:
                 tap_copies.append(scaled_chunk)
                 continue

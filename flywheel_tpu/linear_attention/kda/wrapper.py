@@ -32,7 +32,6 @@ from flywheel_tpu.linear_attention.kda import (
     compute_kda,
     config,
     memory_ref,
-    metadata,
     vmem_ldst,
 )
 
@@ -561,11 +560,7 @@ def inner_kernel(
 
 
 def outer_kernel(
-    metadata_ref: (
-        memory_ref.MetadataRef
-        | memory_ref.DecodeSeqRefs
-        | memory_ref.PerSeqRefs
-    ),
+    metadata_ref: memory_ref.DecodeSeqRefs | memory_ref.PerSeqRefs,
     qkv_ref: jax.Array,
     b_ref: jax.Array,
     g_ref: jax.Array,
@@ -1396,7 +1391,7 @@ def next_replay_lens(
     step that accepted num_accepted[s] of its tokens (query_len without
     speculation); prefill and mixed sequences restart from 0."""
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
-    replay_len, is_flush = metadata.plan_replay_step(
+    replay_len, is_flush = memory_ref.plan_replay_step(
         replay_lens,
         query_lens,
         (seq_lens - query_lens) > 0,
@@ -1726,11 +1721,18 @@ def launch_fused_conv1d_kda(
     num_v_padding = aligned_num_v_heads - n_v
     b = jnp.pad(b, ((0, 0), (0, num_v_padding))).reshape(batch_size, 1, -1)
 
+    # Note (david): unpinned, XLA moves any state that fits its VMEM budget
+    # there and back around each call, the whole buffer however few slots the
+    # call touches, and a small conv state placed in VMEM makes the one-slot
+    # DMAs through the slot-minor view move the wrong rows (jax 0.11.2).
     def _pin(state):
         return pltpu.with_memory_space_constraint(state, pltpu.HBM)
 
     conv_weight = _pin(conv_weight.swapaxes(0, 2).astype(jnp.float32))
     conv_bias = None if conv_bias is None else conv_bias.astype(jnp.float32)
+    # Note (david): dt_bias takes the gate's [n_v, 1, d_k] layout, one
+    # lane-dense row per head, so the kernel broadcasts it over tokens for
+    # free.
     weights = memory_ref.WeightRefs(
         conv=memory_ref.ConvWeightsRef(weight=conv_weight, bias=conv_bias),
         kda=memory_ref.KDAWeightsRef(
