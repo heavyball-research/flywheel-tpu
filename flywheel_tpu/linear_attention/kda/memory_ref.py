@@ -15,7 +15,8 @@
 """Weight and metadata refs of the kernel and its HBM <-> VMEM DMA helpers."""
 
 import dataclasses
-from typing import Self
+from collections.abc import Callable
+from typing import Protocol
 
 import jax
 import jax.numpy as jnp
@@ -98,95 +99,190 @@ class PackedPIdRecord:
         return ((self.word >> self.LAST_TILE_SHIFT) & self.FLAG_MASK) != 0
 
 
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class MetadataRef:
-    """Refs to a call's tile records and per-sequence state indices."""
+class SeqIndexed(Protocol):
+    """An SMEM array, or a view computed per index, read at a sequence index."""
 
-    num_tiles: jax.Array
-    records: jax.Array
-    s_idx_has_initial_state: jax.Array
-    s_idx_to_state_indices: jax.Array
+    def __getitem__(self, idx: int | jax.Array) -> jax.Array:
+        ...
+
+
+class MetadataRef(Protocol):
+    """A call's tile records and per-sequence state indices, as the kernel
+    reads them.
+
+    DecodeMetadataRef derives them from DecodeSeqRefs and PerSeqMetadataRef
+    builds them in SMEM from PerSeqRefs. s_idx_to_replay_len, s_idx_to_flush
+    and replay_base apply to ReplaySSM calls only; the two are None otherwise.
+    """
+
+    refs: "DecodeSeqRefs | PerSeqRefs"
+    records_per_tile: int
+    num_tiles: SeqIndexed
+    s_idx_has_initial_state: SeqIndexed
+    s_idx_to_state_indices: SeqIndexed
     # Note (david): speculative decoding reads the initial state from
     # s_idx_to_read_indices[s] + s_idx_to_read_offset[s], the checkpoint of the
     # last accepted token. The offset is 0 without speculative decoding.
-    s_idx_to_read_offset: jax.Array
+    s_idx_to_read_offset: SeqIndexed
     # Note (david): equals s_idx_to_state_indices unless mamba prefix caching
     # (align mode) resumes a sequence from the cached state block of the
     # previous block boundary while it checkpoints into a new block.
-    s_idx_to_read_indices: jax.Array
-    s_idx_to_replay_len: jax.Array | None
-    s_idx_to_flush: jax.Array | None
-    records_per_tile: int = dataclasses.field(metadata={"static": True})
+    s_idx_to_read_indices: SeqIndexed
+    s_idx_to_replay_len: SeqIndexed | None
+    s_idx_to_flush: SeqIndexed | None
 
-    def get_record(self, p_id: int | jax.Array, idx: int) -> PackedPIdRecord:
-        record_idx = p_id * self.records_per_tile + idx
-        return PackedPIdRecord(
-            records=self.records,
-            offset=record_idx * PackedPIdRecord.STRUCT_SIZE,
-        )
+    def get_record(
+        self, p_id: int | jax.Array, idx: int
+    ) -> "PackedPIdRecord | DecodeRecord":
+        ...
 
-    @classmethod
-    def create(
-        cls,
-        cfg: config.KDAConfig,
-        num_tiles: jax.Array,
-        p_id_to_s_idx: jax.Array,
-        p_id_to_r_base: jax.Array,
-        p_id_to_r_size: jax.Array,
-        p_id_is_first_tile: jax.Array,
-        p_id_is_last_tile: jax.Array,
-        s_idx_has_initial_state: jax.Array,
-        s_idx_to_state_indices: jax.Array,
-        s_idx_to_read_offset: jax.Array,
-        s_idx_to_read_indices: jax.Array,
-        s_idx_to_replay_len: jax.Array | None = None,
-        s_idx_to_flush: jax.Array | None = None,
-    ) -> Self:
-        assert s_idx_has_initial_state.shape[0] <= PackedPIdRecord.MAX_SEQS, (
-            f"Number of sequences ({s_idx_has_initial_state.shape[0]}) exceeds"
-            f" PackedPIdRecord limit ({PackedPIdRecord.MAX_SEQS})."
-        )
-        assert cfg.tile_size <= PackedPIdRecord.R_SIZE_MASK, (
-            f"Tile size ({cfg.tile_size}) exceeds PackedPIdRecord limit"
-            f" ({PackedPIdRecord.R_SIZE_MASK})."
-        )
+    def replay_base(self, s_idx: jax.Array) -> jax.Array:
+        ...
 
-        r_base = p_id_to_r_base.reshape(-1).astype(jnp.int32)
-        s_idx = p_id_to_s_idx.reshape(-1).astype(jnp.int32)
-        # Note (david): PER_SEQ pads unused slots with large negative sizes;
-        # shifting one of those left would set the high bits and overwrite
-        # s_idx.
-        r_size = jnp.maximum(p_id_to_r_size.reshape(-1).astype(jnp.int32), 0)
-        is_first_tile = p_id_is_first_tile.reshape(-1).astype(jnp.int32)
-        is_last_tile = p_id_is_last_tile.reshape(-1).astype(jnp.int32)
-        word = (
-            (s_idx << PackedPIdRecord.S_IDX_SHIFT)
-            | (r_size << PackedPIdRecord.R_SIZE_SHIFT)
-            | (is_last_tile << PackedPIdRecord.LAST_TILE_SHIFT)
-            | (is_first_tile << PackedPIdRecord.FIRST_TILE_SHIFT)
-        )
-        # Note (david): every tile reads all seq_tile_size of its records, so
-        # the last tile reads up to seq_tile_size - 1 records past the valid
-        # ones. Zero padding makes those reads hit s_idx 0, r_size 0 and both
-        # tile flags false, which issues no DMA, instead of whatever SMEM
-        # follows.
-        num_pad_records = -r_base.shape[0] % cfg.seq_tile_size
-        r_base = jnp.pad(r_base, (0, num_pad_records))
-        word = jnp.pad(word, (0, num_pad_records))
-        records = jnp.stack([r_base, word], axis=-1).reshape(-1)
 
-        return cls(
-            num_tiles=num_tiles,
-            records=records,
-            s_idx_has_initial_state=s_idx_has_initial_state,
-            s_idx_to_state_indices=s_idx_to_state_indices,
-            s_idx_to_read_offset=s_idx_to_read_offset,
-            s_idx_to_read_indices=s_idx_to_read_indices,
-            s_idx_to_replay_len=s_idx_to_replay_len,
-            s_idx_to_flush=s_idx_to_flush,
-            records_per_tile=cfg.seq_tile_size,
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class DecodeSeqRefs:
+    """The caller's per-sequence arrays, as the BATCHED kernel reads them.
+
+    The kernel derives its records from these (DecodeMetadataRef) instead of
+    taking tile records built by XLA before the call, covering both
+    conventional decode/verify and ReplaySSM.
+    """
+
+    seq_lens: jax.Array
+    query_start_loc: jax.Array
+    state_indices: jax.Array
+    read_offsets: jax.Array | None
+    read_indices: jax.Array
+    distribution: jax.Array
+    replay_lens: jax.Array | None = None
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class PerSeqRefs:
+    """The caller's per-sequence arrays, as the PER_SEQ kernel reads them.
+
+    The kernel builds its SMEM tile records from these only when prefill or
+    mixed sequences are present (distribution[0] < distribution[2]), avoiding
+    all XLA metadata gather/scatter work on decode-only batches.
+    """
+
+    seq_lens: jax.Array
+    query_start_loc: jax.Array
+    state_indices: jax.Array
+    read_indices: jax.Array
+    distribution: jax.Array
+
+
+@dataclasses.dataclass(frozen=True)
+class DecodeRecord:
+    """A PackedPIdRecord's fields, computed instead of unpacked."""
+
+    r_base: jax.Array
+    s_idx: jax.Array
+    r_size: jax.Array
+    is_first_tile: jax.Array
+    is_last_tile: jax.Array
+
+
+@dataclasses.dataclass(frozen=True)
+class _Derived:
+    """An SMEM-array-like view whose element s is fn(s)."""
+
+    fn: Callable[[jax.Array], jax.Array]
+
+    def __getitem__(self, idx: jax.Array) -> jax.Array:
+        return self.fn(idx)
+
+
+def _has_initial_state(
+    seq_lens: SeqIndexed, query_start_loc: SeqIndexed, s_idx: jax.Array
+) -> jax.Array:
+    """Whether the sequence holds tokens before this call's query tokens."""
+    query_len = query_start_loc[s_idx + 1] - query_start_loc[s_idx]
+    return seq_lens[s_idx] - query_len > 0
+
+
+def plan_replay_step(
+    replay_lens: jax.Array,
+    query_lens: jax.Array,
+    has_initial_state: jax.Array,
+    read_indices: jax.Array,
+    state_indices: jax.Array,
+    replay_window: int,
+) -> tuple[jax.Array, jax.Array]:
+    """(committed records read, flush) of each replay sequence.
+
+    A sequence flushes when its new records would not fit behind the
+    committed ones, when it has no initial state (its slot must receive a
+    zero checkpoint) and when it reads and writes different slots (the write
+    slot must receive the whole state). Elementwise, so the kernel applies it
+    to one sequence's scalars and the wrapper to whole arrays.
+    """
+    replay_len = jnp.where(has_initial_state, replay_lens, 0).astype(jnp.int32)
+    is_flush = (
+        (replay_len + query_lens > replay_window)
+        | jnp.logical_not(has_initial_state)
+        | (read_indices != state_indices)
+    )
+    return replay_len, is_flush
+
+
+class DecodeMetadataRef:
+    """MetadataRef of a BATCHED call, derived in-kernel from DecodeSeqRefs.
+
+    Record idx of tile p_id is sequence p_id * records_per_tile + idx and
+    covers that sequence's query tokens. Supports both standard decode/verify
+    and ReplaySSM.
+    """
+
+    def __init__(self, refs: DecodeSeqRefs, cfg: config.KDAConfig):
+        self.refs = refs
+        self.records_per_tile = cfg.seq_tile_size
+        qsl, seq_lens = refs.query_start_loc, refs.seq_lens
+        self.num_tiles = _Derived(
+            lambda _: (refs.distribution[0] + self.records_per_tile - 1)
+            // self.records_per_tile
         )
+        self.s_idx_has_initial_state = _Derived(
+            lambda s: _has_initial_state(seq_lens, qsl, s)
+        )
+        self.s_idx_to_state_indices = refs.state_indices
+        self.s_idx_to_read_offset = (
+            _Derived(lambda _: jnp.int32(0))
+            if refs.read_offsets is None
+            else refs.read_offsets
+        )
+        self.s_idx_to_read_indices = refs.read_indices
+        if refs.replay_lens is None:
+            self.s_idx_to_replay_len = None
+            self.s_idx_to_flush = None
+        else:
+
+            def _replay_step(s: jax.Array) -> tuple[jax.Array, jax.Array]:
+                return plan_replay_step(
+                    refs.replay_lens[s],
+                    qsl[s + 1] - qsl[s],
+                    self.s_idx_has_initial_state[s],
+                    refs.read_indices[s],
+                    refs.state_indices[s],
+                    cfg.replay_window,
+                )
+
+            self.s_idx_to_replay_len = _Derived(lambda s: _replay_step(s)[0])
+            self.s_idx_to_flush = _Derived(
+                lambda s: _replay_step(s)[1].astype(jnp.int32)
+            )
+
+    def get_record(self, p_id: int | jax.Array, idx: int) -> DecodeRecord:
+        qsl = self.refs.query_start_loc
+        seq = p_id * self.records_per_tile + idx
+        valid = seq < self.refs.distribution[0]
+        s_idx = jnp.where(valid, seq, 0)
+        r_size = jnp.where(valid, qsl[s_idx + 1] - qsl[s_idx], 0)
+        return DecodeRecord(qsl[s_idx], s_idx, r_size, valid, valid)
 
     def replay_base(self, s_idx: jax.Array) -> jax.Array:
         """Record row the sequence's new tokens are written from."""
@@ -194,8 +290,107 @@ class MetadataRef:
             self.s_idx_to_flush[s_idx] != 0, 0, self.s_idx_to_replay_len[s_idx]
         )
 
-    def __len__(self) -> int:
-        return len(jax.tree_util.tree_leaves(self))
+
+class PerSeqMetadataRef:
+    """MetadataRef of a PER_SEQ call, built in SMEM inside outer_kernel."""
+
+    s_idx_to_replay_len = None
+    s_idx_to_flush = None
+    records_per_tile = 1
+
+    def __init__(
+        self,
+        refs: PerSeqRefs,
+        records_buf: jax.Ref,
+        num_tiles_buf: jax.Ref,
+    ):
+        self.refs = refs
+        self.records = records_buf
+        self.num_tiles = _Derived(lambda _: num_tiles_buf[0])
+        qsl, seq_lens = refs.query_start_loc, refs.seq_lens
+        self.s_idx_has_initial_state = _Derived(
+            lambda s: _has_initial_state(seq_lens, qsl, s)
+        )
+        self.s_idx_to_state_indices = refs.state_indices
+        self.s_idx_to_read_offset = _Derived(lambda _: jnp.int32(0))
+        self.s_idx_to_read_indices = refs.read_indices
+
+    def get_record(self, p_id: int | jax.Array, idx: int) -> PackedPIdRecord:
+        del idx
+        return PackedPIdRecord(
+            records=self.records,
+            offset=p_id * PackedPIdRecord.STRUCT_SIZE,
+        )
+
+
+def validate_per_seq_packed_limits(num_seqs: int, tile_size: int) -> None:
+    """Validate that PER_SEQ metadata fields fit in PackedPIdRecord."""
+    if num_seqs > PackedPIdRecord.MAX_SEQS:
+        raise ValueError(
+            f"Number of sequences ({num_seqs}) exceeds"
+            f" PackedPIdRecord limit ({PackedPIdRecord.MAX_SEQS})."
+        )
+    if tile_size > PackedPIdRecord.R_SIZE_MASK:
+        raise ValueError(
+            f"Tile size ({tile_size}) exceeds PackedPIdRecord limit"
+            f" ({PackedPIdRecord.R_SIZE_MASK})."
+        )
+
+
+def build_per_seq_metadata(
+    refs: PerSeqRefs,
+    records_buf: jax.Ref,
+    num_tiles_buf: jax.Ref,
+    cfg: config.KDAConfig,
+) -> PerSeqMetadataRef:
+    """Populate PER_SEQ tile records in SMEM using scalar loops only when
+    prefill or mixed sequences exist."""
+    validate_per_seq_packed_limits(refs.seq_lens.shape[0], cfg.chunk_size)
+    start_seq = refs.distribution[0]
+    end_seq = refs.distribution[2]
+    align = config.SUBLANE_ALIGN
+    chunk = cfg.chunk_size
+    num_tiles_buf[0] = jnp.int32(0)
+    records_buf[0] = jnp.int32(0)
+    records_buf[1] = jnp.int32(0)
+
+    @pl.when(start_seq < end_seq)
+    def _fill_records():
+        def _seq_body(s, tile_cursor):
+            seq_start = refs.query_start_loc[s]
+            seq_end = refs.query_start_loc[s + 1]
+            qlen = seq_end - seq_start
+            delta = seq_start & (align - 1)
+            seq_base = seq_start - delta
+            n_tiles = jnp.where(
+                qlen > 0, (qlen + delta + chunk - 1) // chunk, 0
+            )
+
+            def _tile_body(t, p):
+                r_base = jnp.maximum(seq_base + t * chunk, seq_start)
+                r_end = jnp.minimum(seq_base + (t + 1) * chunk, seq_end)
+                r_size = jnp.maximum(r_end - r_base, 0)
+                is_first = (t == 0).astype(jnp.int32)
+                is_last = (t == n_tiles - 1).astype(jnp.int32)
+                word = (
+                    (s << PackedPIdRecord.S_IDX_SHIFT)
+                    | (r_size << PackedPIdRecord.R_SIZE_SHIFT)
+                    | (is_last << PackedPIdRecord.LAST_TILE_SHIFT)
+                    | (is_first << PackedPIdRecord.FIRST_TILE_SHIFT)
+                )
+                offset = p * PackedPIdRecord.STRUCT_SIZE
+                records_buf[offset] = r_base
+                records_buf[offset + 1] = word
+                return p + 1
+
+            return jax.lax.fori_loop(0, n_tiles, _tile_body, tile_cursor)
+
+        total_tiles = jax.lax.fori_loop(
+            start_seq, end_seq, _seq_body, jnp.int32(0)
+        )
+        num_tiles_buf[0] = total_tiles
+
+    return PerSeqMetadataRef(refs, records_buf, num_tiles_buf)
 
 
 def aligned_window(
@@ -464,6 +659,30 @@ def wait_state_in(
     wait_row_dma(buf_ref, num_states, sem)
 
 
+def start_state_out_seq(
+    hbm_ref: jax.Ref,
+    buf_ref: jax.Ref,
+    sem: jax.Ref,
+    p_id: int | jax.Array,
+    idx: int | jax.Array,
+    metadata_ref: MetadataRef,
+    cfg: config.KDAConfig,
+) -> None:
+    """Start sequence idx's state-out DMA (checkpoints [0, num_states))."""
+    record = metadata_ref.get_record(p_id, idx)
+    write_slot = metadata_ref.s_idx_to_state_indices[record.s_idx]
+    # Note (david): r_size never exceeds window_size for windowed
+    # sequences; the clamp is for PER_SEQ tiles, which hold many tokens but
+    # keep only the final state.
+    num_ckpts = jnp.minimum(record.r_size, cfg.window_size)
+    num_states = jnp.where(record.is_last_tile, num_ckpts, 0)
+    pltpu.make_async_copy(
+        buf_ref.at[idx, pl.ds(0, num_states)],
+        hbm_ref.at[pl.ds(write_slot, num_states)],
+        sem,
+    ).start()
+
+
 def start_state_out(
     hbm_ref: jax.Ref,
     buf_ref: jax.Ref,
@@ -475,18 +694,7 @@ def start_state_out(
     """On a sequence's last tile, write one checkpoint per valid window
     position from its base slot state_indices[s] on."""
     for idx in range(cfg.seq_tile_size):
-        record = metadata_ref.get_record(p_id, idx)
-        write_slot = metadata_ref.s_idx_to_state_indices[record.s_idx]
-        # Note (david): r_size never exceeds window_size for windowed
-        # sequences; the clamp is for PER_SEQ tiles, which hold many tokens but
-        # keep only the final state.
-        num_ckpts = jnp.minimum(record.r_size, cfg.window_size)
-        num_states = jnp.where(record.is_last_tile, num_ckpts, 0)
-        pltpu.make_async_copy(
-            buf_ref.at[idx, pl.ds(0, num_states)],
-            hbm_ref.at[pl.ds(write_slot, num_states)],
-            sem,
-        ).start()
+        start_state_out_seq(hbm_ref, buf_ref, sem, p_id, idx, metadata_ref, cfg)
 
 
 def wait_state_out(
@@ -683,8 +891,24 @@ def wait_replay_in(
     metadata_ref: MetadataRef,
     cfg: config.KDAConfig,
 ) -> None:
-    # Note (david): the record rows are the tiled axis, so each copy is waited
-    # with its own descriptor, as in wait_qkv_in.
+    # For f32 buffers (8-row tile height on all TPU generations), every
+    # SUBLANE_ALIGN-rounded transfer is whole tiles, so one byte-counting wait
+    # covers the whole tile; bf16 buffers on v7x tile 16 rows deep and wait per
+    # copy descriptor.
+    if buf_ref.dtype == jnp.float32:
+        align = config.SUBLANE_ALIGN
+        total_rows = jnp.int32(0)
+        for idx in range(cfg.seq_tile_size):
+            record = metadata_ref.get_record(p_id, idx)
+            num_rows = jnp.where(
+                record.is_first_tile,
+                pl.cdiv(metadata_ref.s_idx_to_replay_len[record.s_idx], align)
+                * align,
+                0,
+            )
+            total_rows = total_rows + num_rows
+        wait_row_dma(buf_ref, pl.multiple_of(total_rows, align), sem)
+        return
     for idx in range(cfg.seq_tile_size):
         replay_in_copy(hbm_ref, buf_ref, sem, p_id, idx, metadata_ref).wait()
 
@@ -735,6 +959,18 @@ def wait_replay_out(
     metadata_ref: MetadataRef,
     cfg: config.KDAConfig,
 ) -> None:
+    if buf_ref.dtype == jnp.float32:
+        align = config.SUBLANE_ALIGN
+        total_rows = jnp.int32(0)
+        for idx in range(cfg.seq_tile_size):
+            record = metadata_ref.get_record(p_id, idx)
+            base = metadata_ref.replay_base(record.s_idx)
+            _, window_rows = aligned_window(base, record.r_size)
+            total_rows = total_rows + jnp.where(
+                record.is_last_tile, window_rows, 0
+            )
+        wait_row_dma(buf_ref, pl.multiple_of(total_rows, align), sem)
+        return
     for idx in range(cfg.seq_tile_size):
         replay_out_copy(hbm_ref, buf_ref, sem, p_id, idx, metadata_ref).wait()
 
