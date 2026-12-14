@@ -25,6 +25,49 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu, tpu_sc as plsc
 
+from flywheel_tpu.sparse_attention.common.gather import (
+    BYTE_BITS,
+    CHUNK_EMPTY_TOKENS,
+    CHUNK_FIRST_INDEX_ROW,
+    CHUNK_FIRST_TOKEN,
+    CHUNK_SLOTS,
+    CHUNK_WORDS,
+    GATHER_LEAD,
+    HALF_BITS,
+    IGNORED_ROW,
+    MAX_BUFFERS,
+    META_POSITION,
+    META_SLOTS,
+    META_TABLE_OFFSET,
+    META_WORDS,
+    MIN_BUFFERS,
+    MIN_CHUNK_SLOTS,
+    NO_REQUEST,
+    RING_WORDS_PER_SLOT,
+    ROW_WORDS,
+    SEM_OUT,
+    SEM_ROWS,
+    SEM_STREAM,
+    TABLE_GRANULE,
+    UNUSED_INDEX,
+    WORD_BITS,
+    GatherRing,
+    SecondStream,
+    SparseCorePlan,
+    TokenRows,
+    gather_compiler_params,
+    gather_layout,
+    gather_pallas,
+    gather_plan,
+    gather_ring,
+    gathered_types,
+    ring_scratch_types,
+    sparse_core_barrier,
+    sparse_core_mesh,
+    table_skew,
+    table_words,
+    tiled_index_slot,
+)
 from flywheel_tpu.topk.kernels.sparse_core_topk import (
     SCRATCH_NAMES as TOPK_SCRATCH_NAMES,
     TopkGeometry,
@@ -37,7 +80,7 @@ from flywheel_tpu.topk.kernels.sparse_core_topk import (
 
 # A token's 512 fp8 nope dims, 4 a 32-bit word: byte b of word w is dim
 # 128 b + w.
-NOPE_WORDS = 128
+NOPE_WORDS = ROW_WORDS
 # Its 64 fp8 rope dims, banded the same way: byte b of word w is dim 16 b + w.
 ROPE_WORDS = 16
 ROPE_TOKENS_PER_ROW = NOPE_WORDS // ROPE_WORDS
@@ -46,66 +89,19 @@ ROPE_TOKENS_PER_ROW = NOPE_WORDS // ROPE_WORDS
 QUAD_TOKENS = 4
 # Words of a quad's rope, half of a gathered rope row.
 ROPE_HALF_WORDS = QUAD_TOKENS * ROPE_WORDS
-# Top-k slots one gather moves. A call of one token cuts them in half, so
-# that every worker takes a chunk.
-CHUNK_SLOTS = 128
-MIN_CHUNK_SLOTS = 64
 # Note (david): a block's rope rows hold its first half's quads in their low
 # words and its second half's in their high ones: fp8 row i holds slot i's
 # rope, then slot ROPE_HALF_SLOTS + i's.
 ROPE_HALF_SLOTS = CHUNK_SLOTS
 ROPE_BLOCK_SLOTS = 2 * ROPE_HALF_SLOTS
 ROPE_ROW_SLOTS = 2 * QUAD_TOKENS
-# Note (david): a ring step starts the chunk GATHER_LEAD chunks ahead of the
-# one it finishes, which takes GATHER_LEAD + 1 buffers; one more buffer lets
-# a refill wait on a write-back whose read has already finished.
-GATHER_LEAD = 2
-MIN_BUFFERS = GATHER_LEAD + 1
-MAX_BUFFERS = GATHER_LEAD + 2
-# Note (david): the row of an unused slot, which its gather skips.
-IGNORED_ROW = -1
-# The logical index of an unused slot.
-UNUSED_INDEX = -1
 # Note (david): the gathered flag rows hold a word a slot, FLAG_ROW_SLOTS
 # slots a row, UNUSED_FLAG for an unused slot and 0 for a used one.
 FLAG_ROW_SLOTS = 128
-UNUSED_FLAG = 1
-BYTE_BITS = 8
-HALF_BITS = 16
-WORD_BITS = 32
-# Lanes of a token's metadata row: its request's block-table offset, the last
-# position it may attend (-1 for padding), and the slots the gather fills and
-# the attention reads, from slot 0 on.
-META_WORDS = 16
-META_TABLE_OFFSET = 0
-META_POSITION = 1
-META_SLOTS = 2
-# Rows of the buffers' state: whether the chunk last started in a buffer is
-# active (its gather and write-back issued), and whether the buffer holds
-# finite words throughout.
-STATE_ACTIVE = 0
-STATE_FILLED = 1
-NUM_STATE_ROWS = 2
-# Lanes of the call's chunk row: the index row of its first token, that
-# token's row of the metadata, and the call's last tokens that gather
-# nothing, which its workers skip.
-CHUNK_WORDS = 16
-CHUNK_FIRST_INDEX_ROW = 0
-CHUNK_FIRST_TOKEN = 1
-CHUNK_EMPTY_TOKENS = 2
-SEM_NOPE = 0
-SEM_ROPE = 1
-SEM_OUT = 2
-NUM_SEM_ROWS = 3
-# Words of the outputs per slot: its nope row and its shares of the rope and
-# flag rows.
+# Words of the DSA outputs per slot: its nope row and its shares of the rope
+# and flag rows.
 GATHERED_WORDS_PER_SLOT = (
     NOPE_WORDS + NOPE_WORDS // ROPE_ROW_SLOTS + NOPE_WORDS // FLAG_ROW_SLOTS
-)
-# VMEM words of a chunk buffer per slot: its index, row and flag words, its
-# rope row, its nope row and its share of the rope stage.
-BUFFER_WORDS_PER_SLOT = (
-    3 + ROPE_WORDS + NOPE_WORDS + ROPE_HALF_WORDS // QUAD_TOKENS
 )
 # Note (david): the top-k takes this shift of a subcore's VMEM in the fused
 # call; the gather takes the rest.
@@ -120,6 +116,62 @@ SEM_PREFETCH_TABLE = 1
 NUM_PREFETCH_SEMS = 2
 LOW_HALF = 0x0000FFFF
 LOW_BYTES = 0x00FF00FF
+
+__all__ = [
+    "BYTE_BITS",
+    "CHUNK_EMPTY_TOKENS",
+    "CHUNK_FIRST_INDEX_ROW",
+    "CHUNK_FIRST_TOKEN",
+    "CHUNK_SLOTS",
+    "CHUNK_WORDS",
+    "FLAG_ROW_SLOTS",
+    "GATHERED_WORDS_PER_SLOT",
+    "HALF_BITS",
+    "IGNORED_ROW",
+    "MAX_BUFFERS",
+    "META_POSITION",
+    "META_SLOTS",
+    "META_TABLE_OFFSET",
+    "META_WORDS",
+    "MIN_BUFFERS",
+    "MIN_CHUNK_SLOTS",
+    "NO_REQUEST",
+    "NOPE_WORDS",
+    "QUAD_TOKENS",
+    "RING_WORDS_PER_SLOT",
+    "ROPE_BLOCK_SLOTS",
+    "ROPE_HALF_SLOTS",
+    "ROPE_HALF_WORDS",
+    "ROPE_ROW_SLOTS",
+    "ROPE_TOKENS_PER_ROW",
+    "ROPE_WORDS",
+    "SEM_OUT",
+    "SEM_ROWS",
+    "SEM_STREAM",
+    "TABLE_GRANULE",
+    "UNUSED_INDEX",
+    "WORD_BITS",
+    "GatherRing",
+    "RopeRows",
+    "RopeStream",
+    "SecondStream",
+    "SparseCorePlan",
+    "TokenRows",
+    "dsa_gather_pallas",
+    "dsa_topk_gather_pallas",
+    "fused_topk_vmem_words",
+    "gather_compiler_params",
+    "gather_layout",
+    "gather_pallas",
+    "gather_plan",
+    "gather_slots",
+    "sparse_core_barrier",
+    "sparse_core_mesh",
+    "table_skew",
+    "table_words",
+    "tiled_index_slot",
+    "transpose_quad",
+]
 
 
 def _delta_swap(x, y, shift, mask):
@@ -144,139 +196,143 @@ def gather_slots(top_k: int) -> int:
     return pl.cdiv(top_k, ROPE_BLOCK_SLOTS) * ROPE_BLOCK_SLOTS
 
 
-def gather_layout(
-    num_tokens: int, top_k: int, pages_per_seq: int, vmem_words: int
-) -> tuple[int, int]:
-    """(chunk_slots, num_buffers) of a gather whose scratch fits vmem_words
-    of a subcore's VMEM next to its table row: the largest chunk of which
-    MIN_BUFFERS fit, CHUNK_SLOTS only if every worker gets a chunk, and as
-    many buffers as fit up to MAX_BUFFERS."""
-    sparse_core = pltpu.get_tpu_info().sparse_core
-    num_workers = sparse_core.num_cores * sparse_core.num_subcores
-    if num_tokens * top_k // CHUNK_SLOTS < num_workers:
-        slot_choices = (MIN_CHUNK_SLOTS,)
-    else:
-        slot_choices = (CHUNK_SLOTS, MIN_CHUNK_SLOTS)
-    free_words = vmem_words - (CHUNK_WORDS + META_WORDS + pages_per_seq)
-    for chunk_slots in slot_choices:
-        num_buffers = free_words // (chunk_slots * BUFFER_WORDS_PER_SLOT)
-        if num_buffers >= MIN_BUFFERS:
-            return chunk_slots, min(MAX_BUFFERS, num_buffers)
-    raise ValueError(
-        f"A {pages_per_seq}-entry block-table row leaves room for"
-        f" {num_buffers} gather buffers in {vmem_words} words of SparseCore"
-        f" VMEM; the gather needs {MIN_BUFFERS}."
-    )
+class RopeStream(NamedTuple):
+    """The DSA ring's second stream, static: each slot's rope row, read
+    through the row of its nope row, and the slots' unused flags. A ring
+    that writes cache rows writes the rope rows as the cache holds them,
+    else as quads (transpose_quad), two a row (see ROPE_ROW_SLOTS)."""
+
+    writes_cache_rows: bool
+
+    # VMEM words a slot: its rope row and its share of the rope stage; and
+    # none outside the chunk buffers.
+    words_per_slot = ROPE_WORDS + ROPE_HALF_WORDS // QUAD_TOKENS
+    fixed_words = 0
+    num_outputs = 2
+
+    def out_types(self, num_slots: int) -> tuple[jax.ShapeDtypeStruct, ...]:
+        """num_slots slots' rope rows and flag rows."""
+        if self.writes_cache_rows:
+            rope_shape = (num_slots, ROPE_WORDS)
+        else:
+            rope_shape = (num_slots // ROPE_ROW_SLOTS, NOPE_WORDS)
+        return (
+            jax.ShapeDtypeStruct(rope_shape, jnp.int32),
+            jax.ShapeDtypeStruct(
+                (num_slots // FLAG_ROW_SLOTS, NOPE_WORDS), jnp.int32
+            ),
+        )
+
+    def scratch_types(self, num_buffers: int, chunk_slots: int) -> tuple:
+        """The rope buffers and the rope stage."""
+        return (
+            pltpu.VMEM((num_buffers, chunk_slots, ROPE_WORDS), jnp.int32),
+            pltpu.VMEM(
+                (num_buffers, chunk_slots // QUAD_TOKENS, ROPE_HALF_WORDS),
+                jnp.int32,
+            ),
+        )
+
+    def bind(self, cache_hbm, outputs, scratch) -> "RopeRows":
+        return RopeRows(
+            cache_hbm,
+            *outputs,
+            *scratch,
+            writes_cache_rows=self.writes_cache_rows,
+        )
 
 
-class SparseCorePlan(NamedTuple):
-    """A SparseCore kernel's body on its operands, outputs and scratch."""
+class RopeRows(SecondStream):
+    """RopeStream on its rope cache, its outputs and its scratch."""
 
-    body: functools.partial
-    out_type: tuple[jax.ShapeDtypeStruct, ...]
-    scratch_types: tuple
+    def __init__(
+        self,
+        cache_hbm: jax.Array,
+        rope_out_hbm: jax.Array,
+        flag_out_hbm: jax.Array,
+        buffer: jax.Array,
+        stage: jax.Array,
+        *,
+        writes_cache_rows: bool,
+    ):
+        self.cache_hbm = cache_hbm
+        self.rope_out_hbm = rope_out_hbm
+        self.flag_out_hbm = flag_out_hbm
+        self.buffer = buffer
+        self.stage = stage
+        self.writes_cache_rows = writes_cache_rows
+        self.zeroed_buffers = ((buffer, ROPE_WORDS),)
 
+    def gather_copy(self, rows, slot, sem):
+        return pltpu.make_async_copy(
+            self.cache_hbm.at[rows], self.buffer.at[slot], sem
+        )
 
-def gather_plan(
-    num_tokens: int,
-    top_k: int,
-    page_size: int,
-    pages_per_seq: int,
-    vmem_words: int,
-    writes_cache_rows: bool,
-) -> SparseCorePlan:
-    """The gather of num_tokens tokens' top_k slots on this chip's
-    SparseCores, its scratch within vmem_words of each subcore's VMEM."""
-    sparse_core = pltpu.get_tpu_info().sparse_core
-    num_workers = sparse_core.num_cores * sparse_core.num_subcores
-    chunk_slots, num_buffers = gather_layout(
-        num_tokens, top_k, pages_per_seq, vmem_words
-    )
-    body = functools.partial(
-        dsa_gather_kernel,
-        num_tokens=num_tokens,
-        num_workers=num_workers,
-        chunks_per_token=top_k // chunk_slots,
-        page_shift=page_size.bit_length() - 1,
-        num_subcores=sparse_core.num_subcores,
-        num_lanes=sparse_core.num_lanes,
-        writes_cache_rows=writes_cache_rows,
-    )
-    scratch_types = (
-        pltpu.VMEM((num_buffers, chunk_slots), jnp.int32),
-        pltpu.SemaphoreType.DMA((num_buffers,)),
-        pltpu.VMEM((META_WORDS,), jnp.int32),
-        pltpu.VMEM((pages_per_seq,), jnp.int32),
-        *ring_scratch_types(num_buffers, chunk_slots),
-    )
-    out_type = gathered_types(num_tokens, top_k, writes_cache_rows)
-    return SparseCorePlan(body, out_type, scratch_types)
+    def prepare(self, ring: GatherRing, slot) -> None:
+        """The chunk's rope as 4-token words in the stage, a quad a row,
+        unless the ring writes cache rows."""
+        if self.writes_cache_rows:
+            return
+        lanes = ring.num_lanes
 
+        @plsc.parallel_loop(0, self.stage.shape[1])
+        def _quad(quad):
+            for lane in range(0, ROPE_WORDS, lanes):
+                bands = transpose_quad([
+                    self.buffer[
+                        slot, quad * QUAD_TOKENS + token, pl.ds(lane, lanes)
+                    ]
+                    for token in range(QUAD_TOKENS)
+                ])
+                for band, words in enumerate(bands):
+                    self.stage[
+                        slot, quad, pl.ds(band * ROPE_WORDS + lane, lanes)
+                    ] = words
 
-def gathered_types(
-    num_tokens: int, top_k: int, writes_cache_rows: bool
-) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """The gather's outputs: num_tokens tokens' top_k nope rows, their rope
-    rows, as the cache holds them if writes_cache_rows, else as quads, and
-    their flag rows."""
-    num_slots = num_tokens * top_k
-    if writes_cache_rows:
-        rope_shape = (num_slots, ROPE_WORDS)
-    else:
-        rope_shape = (num_slots // ROPE_ROW_SLOTS, NOPE_WORDS)
-    return (
-        jax.ShapeDtypeStruct((num_slots, NOPE_WORDS), jnp.int32),
-        jax.ShapeDtypeStruct(rope_shape, jnp.int32),
-        jax.ShapeDtypeStruct(
-            (num_slots // FLAG_ROW_SLOTS, NOPE_WORDS), jnp.int32
-        ),
-    )
+    def out_copies(self, ring: GatherRing, first_slot, slot, sem):
+        """The chunk's rope and flag write-backs."""
+        return (
+            self.rope_out_copy(ring.chunk_slots, first_slot, slot, sem),
+            pltpu.make_async_copy(
+                ring.refs.flag_vmem.at[slot],
+                self.flag_out_hbm.at[
+                    first_slot // FLAG_ROW_SLOTS,
+                    pl.ds(first_slot % FLAG_ROW_SLOTS, ring.chunk_slots),
+                ],
+                sem,
+            ),
+        )
 
-
-def ring_scratch_types(num_buffers: int, chunk_slots: int) -> tuple:
-    """A _GatherRing's scratch, in RingRefs order."""
-    return (
-        pltpu.VMEM((CHUNK_WORDS,), jnp.int32),
-        pltpu.VMEM((num_buffers, chunk_slots), jnp.int32),
-        pltpu.VMEM((num_buffers, chunk_slots), jnp.int32),
-        pltpu.SMEM((NUM_STATE_ROWS, num_buffers), jnp.int32),
-        pltpu.VMEM((num_buffers, chunk_slots, NOPE_WORDS), jnp.int32),
-        pltpu.VMEM((num_buffers, chunk_slots, ROPE_WORDS), jnp.int32),
-        pltpu.VMEM(
-            (num_buffers, chunk_slots // QUAD_TOKENS, ROPE_HALF_WORDS),
-            jnp.int32,
-        ),
-        pltpu.SemaphoreType.DMA((NUM_SEM_ROWS, num_buffers)),
-    )
-
-
-def sparse_core_mesh() -> plsc.VectorSubcoreMesh:
-    sparse_core = pltpu.get_tpu_info().sparse_core
-    return plsc.VectorSubcoreMesh(
-        core_axis_name="core",
-        subcore_axis_name="subcore",
-        num_cores=sparse_core.num_cores,
-        num_subcores=sparse_core.num_subcores,
-    )
+    def rope_out_copy(self, chunk_slots, first_slot, slot, sem):
+        """The rope write-back of the chunk from first_slot: its cache rows,
+        or its quads, which fill half of a rope block's rope rows."""
+        if self.writes_cache_rows:
+            return pltpu.make_async_copy(
+                self.buffer.at[slot],
+                self.rope_out_hbm.at[pl.ds(first_slot, chunk_slots)],
+                sem,
+            )
+        block, within = (
+            first_slot // ROPE_BLOCK_SLOTS,
+            first_slot % ROPE_BLOCK_SLOTS,
+        )
+        rope_row = (
+            block * (ROPE_BLOCK_SLOTS // ROPE_ROW_SLOTS)
+            + within % ROPE_HALF_SLOTS // QUAD_TOKENS
+        )
+        rope_word = within // ROPE_HALF_SLOTS * ROPE_HALF_WORDS
+        return pltpu.make_async_copy(
+            self.stage.at[slot],
+            self.rope_out_hbm.at[
+                pl.ds(rope_row, self.stage.shape[1]),
+                pl.ds(rope_word, ROPE_HALF_WORDS),
+            ],
+            sem,
+        )
 
 
-def sparse_core_barrier(sem: jax.Array) -> None:
-    """Blocks until every subcore of sparse_core_mesh reaches it, with sem a
-    regular semaphore: each subcore meets its peers on the other cores, then
-    the subcores of its own core meet. The writes a subcore waited before it
-    are done for every subcore after it."""
-    pltpu.core_barrier(sem, core_axis_name="core")
-    plsc.subcore_barrier()
-
-
-def gather_compiler_params() -> pltpu.CompilerParams:
-    # Note (david): untiled operands let the gather take 16-word rope rows. The
-    # top-k it shares a call with takes no layout passes, so neither does it.
-    return pltpu.CompilerParams(
-        use_tc_tiling_on_sc=False,
-        needs_layout_passes=False,
-        disable_bounds_checks=True,
-    )
+# The second stream of the top-k and gather call.
+SELECT_GATHER_STREAM = RopeStream(writes_cache_rows=False)
 
 
 def dsa_gather_pallas(
@@ -310,7 +366,7 @@ def dsa_gather_pallas(
       num_tokens: the tokens gathered.
       top_k: slots a token, a multiple of ROPE_BLOCK_SLOTS.
       page_size: tokens a page, a power of two.
-      pages_per_seq: block-table entries a request, a multiple of 8.
+      pages_per_seq: block-table entries a request.
       writes_cache_rows: write the rope rows as the cache holds them, so
         that each token's slots form a cache of their own.
 
@@ -323,24 +379,20 @@ def dsa_gather_pallas(
       NOPE_WORDS) int32 unused-slot flags. Only the rows of each token's
       first META_SLOTS slots are written, an unused slot's finite.
     """
-    plan = gather_plan(
-        num_tokens,
-        top_k,
-        page_size,
-        pages_per_seq,
-        sparse_core_vmem_words(),
-        writes_cache_rows,
-    )
-    kernel = pl.kernel(
-        plan.body,
-        out_type=plan.out_type,
-        mesh=sparse_core_mesh(),
-        scratch_types=plan.scratch_types,
-        compiler_params=gather_compiler_params(),
+    return gather_pallas(
+        chunk_row,
+        indices,
+        token_meta,
+        block_table,
+        nope_cache,
+        rope_cache,
+        num_tokens=num_tokens,
+        top_k=top_k,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        stream=RopeStream(writes_cache_rows),
+        tiled_indices=False,
         name="dsa_gather_cache_rows" if writes_cache_rows else "dsa_gather",
-    )
-    return kernel(
-        chunk_row, indices, token_meta, block_table, nope_cache, rope_cache
     )
 
 
@@ -348,419 +400,6 @@ def fused_topk_vmem_words() -> int:
     """The top-k's share of a subcore's VMEM in the top-k and gather
     call."""
     return sparse_core_vmem_words() >> FUSED_TOPK_SHIFT
-
-
-class RingRefs(NamedTuple):
-    """A _GatherRing's operands, outputs and scratch (ring_scratch_types)."""
-
-    token_meta_hbm: jax.Array
-    block_table_hbm: jax.Array
-    nope_cache_hbm: jax.Array
-    rope_cache_hbm: jax.Array
-    nope_out_hbm: jax.Array
-    rope_out_hbm: jax.Array
-    flag_out_hbm: jax.Array
-    chunk_vmem: jax.Array
-    row_vmem: jax.Array
-    flag_vmem: jax.Array
-    state_smem: jax.Array
-    nope_buffer: jax.Array
-    rope_buffer: jax.Array
-    rope_stage: jax.Array
-    sems: jax.Array
-
-
-class _GatherRing:
-    """A subcore's ring of chunk buffers. A chunk is chunk_slots top-k slots
-    of one token: its rows are gathered into a buffer while earlier chunks
-    finish, then written back at the chunk's place, slot c * chunk_slots of
-    the call's token-major slots.
-
-    A chunk is active when it starts below its token's slot count. A used
-    slot (its index in [0, the token's position]) reads the cache row of its
-    index through the token's block-table row. An unused slot reads nothing
-    and is flagged; its output rows hold finite words the attention weighs
-    by 0. A ring that writes cache rows writes the rope rows as they are.
-    """
-
-    def __init__(
-        self,
-        refs: RingRefs,
-        *,
-        page_shift: int,
-        num_lanes: int,
-        writes_cache_rows: bool,
-    ):
-        self.refs = refs
-        self.num_buffers, self.chunk_slots = refs.row_vmem.shape
-        self.quads_per_chunk = self.chunk_slots // QUAD_TOKENS
-        self.page_shift = page_shift
-        self.num_lanes = num_lanes
-        self.writes_cache_rows = writes_cache_rows
-
-    def load_chunk_row(self, chunk_hbm: jax.Array) -> jax.Array:
-        """The call's chunk row, as a vector."""
-        pltpu.sync_copy(chunk_hbm, self.refs.chunk_vmem)
-        return self.refs.chunk_vmem[pl.ds(0, self.num_lanes)]
-
-    def meta_copy(self, token, meta, sem):
-        """The copy of the token's metadata row into meta."""
-        return pltpu.make_async_copy(
-            self.refs.token_meta_hbm.at[token], meta, sem
-        )
-
-    def table_copy(self, meta, table, sem):
-        """The copy of the table row of meta's request into table."""
-        offset = self.meta_row(meta)[META_TABLE_OFFSET]
-        return pltpu.make_async_copy(
-            self.refs.block_table_hbm.at[pl.ds(offset, table.shape[0])],
-            table,
-            sem,
-        )
-
-    def load_token(self, token, meta, table) -> None:
-        """Loads the token's metadata row into meta and its table row into
-        table."""
-        pltpu.sync_copy(self.refs.token_meta_hbm.at[token], meta)
-        offset = self.meta_row(meta)[META_TABLE_OFFSET]
-        pltpu.sync_copy(
-            self.refs.block_table_hbm.at[pl.ds(offset, table.shape[0])], table
-        )
-
-    def meta_row(self, meta) -> jax.Array:
-        return meta[pl.ds(0, self.num_lanes)]
-
-    def gather_copies(self, slot):
-        refs = self.refs
-        rows = plsc.Indices(refs.row_vmem.at[slot], ignored_value=IGNORED_ROW)
-        return (
-            pltpu.make_async_copy(
-                refs.nope_cache_hbm.at[rows],
-                refs.nope_buffer.at[slot],
-                refs.sems.at[SEM_NOPE, slot],
-            ),
-            pltpu.make_async_copy(
-                refs.rope_cache_hbm.at[rows],
-                refs.rope_buffer.at[slot],
-                refs.sems.at[SEM_ROPE, slot],
-            ),
-        )
-
-    def rope_out_copy(self, first_slot, slot, sem):
-        """The rope write-back of the chunk from first_slot: its cache rows,
-        or its quads, which fill half of a rope block's rope rows."""
-        refs = self.refs
-        if self.writes_cache_rows:
-            return pltpu.make_async_copy(
-                refs.rope_buffer.at[slot],
-                refs.rope_out_hbm.at[pl.ds(first_slot, self.chunk_slots)],
-                sem,
-            )
-        block, within = (
-            first_slot // ROPE_BLOCK_SLOTS,
-            first_slot % ROPE_BLOCK_SLOTS,
-        )
-        rope_row = (
-            block * (ROPE_BLOCK_SLOTS // ROPE_ROW_SLOTS)
-            + within % ROPE_HALF_SLOTS // QUAD_TOKENS
-        )
-        rope_word = within // ROPE_HALF_SLOTS * ROPE_HALF_WORDS
-        return pltpu.make_async_copy(
-            refs.rope_stage.at[slot],
-            refs.rope_out_hbm.at[
-                pl.ds(rope_row, self.quads_per_chunk),
-                pl.ds(rope_word, ROPE_HALF_WORDS),
-            ],
-            sem,
-        )
-
-    def out_copies(self, chunk, slot):
-        """The chunk's nope, rope and flag write-backs from buffer slot."""
-        refs = self.refs
-        first_slot = chunk * self.chunk_slots
-        sem = refs.sems.at[SEM_OUT, slot]
-        return (
-            pltpu.make_async_copy(
-                refs.nope_buffer.at[slot],
-                refs.nope_out_hbm.at[pl.ds(first_slot, self.chunk_slots)],
-                sem,
-            ),
-            self.rope_out_copy(first_slot, slot, sem),
-            pltpu.make_async_copy(
-                refs.flag_vmem.at[slot],
-                refs.flag_out_hbm.at[
-                    first_slot // FLAG_ROW_SLOTS,
-                    pl.ds(first_slot % FLAG_ROW_SLOTS, self.chunk_slots),
-                ],
-                sem,
-            ),
-        )
-
-    def compute_rows(self, slot, first_slot, index_at, meta, table) -> None:
-        """The chunk's physical rows and unused-slot flags; index_at(lane) is
-        the vector of the chunk's logical indices from lane on."""
-        refs = self.refs
-        lanes = self.num_lanes
-        page_mask = (1 << self.page_shift) - 1
-        bound = jnp.full((lanes,), self.meta_row(meta)[META_POSITION])
-        for lane in range(0, self.chunk_slots, lanes):
-            index = index_at(lane)
-            slot_number = (
-                first_slot + lane + lax.broadcasted_iota(jnp.int32, (lanes,), 0)
-            )
-            is_used = (index >= 0) & (index <= bound) & (slot_number <= bound)
-            position = jnp.where(is_used, index, 0)
-            page = plsc.load_gather(
-                table, [lax.shift_right_logical(position, self.page_shift)]
-            )
-            row = lax.shift_left(page, self.page_shift) | (position & page_mask)
-            refs.row_vmem[slot, pl.ds(lane, lanes)] = jnp.where(
-                is_used, row, IGNORED_ROW
-            )
-            refs.flag_vmem[slot, pl.ds(lane, lanes)] = jnp.where(
-                is_used, 0, UNUSED_FLAG
-            )
-
-    def start_chunk(self, slot, first_slot, index_at, meta, table) -> None:
-        """Starts the gather of the chunk from first_slot into buffer slot, if
-        the chunk is active, once the slot's former write-backs land."""
-        is_active = first_slot < self.meta_row(meta)[META_SLOTS]
-        state = self.refs.state_smem
-
-        @pl.when(state[STATE_ACTIVE, slot] != 0)
-        def _wait_former_out():
-            for copy in self.out_copies(0, slot):
-                copy.wait()
-
-        state[STATE_ACTIVE, slot] = is_active.astype(jnp.int32)
-
-        @pl.when(is_active)
-        def _gather():
-            self.compute_rows(slot, first_slot, index_at, meta, table)
-            for copy in self.gather_copies(slot):
-                copy.start()
-
-    def zero_unused_rows(self, slot) -> None:
-        """Zeros in the slot's buffer rows of unused slots, which their
-        gather skips, so that rows the slot never held are finite."""
-        refs = self.refs
-        lanes = self.num_lanes
-        zeros = jnp.zeros((lanes,), jnp.int32)
-
-        @plsc.parallel_loop(0, self.chunk_slots)
-        def _row(row):
-            is_unused = (
-                plsc.load_gather(
-                    refs.flag_vmem.at[slot],
-                    [jnp.full((lanes,), row, jnp.int32)],
-                )
-                != 0
-            )
-            for buffer, num_words in (
-                (refs.nope_buffer, NOPE_WORDS),
-                (refs.rope_buffer, ROPE_WORDS),
-            ):
-                for word in range(0, num_words, lanes):
-                    plsc.store_compressed(
-                        buffer.at[slot, row, pl.ds(word, lanes)],
-                        zeros,
-                        mask=is_unused,
-                    )
-
-    def transpose_rope(self, slot) -> None:
-        """The chunk's rope as 4-token words in rope_stage, a quad a row."""
-        refs = self.refs
-        lanes = self.num_lanes
-
-        @plsc.parallel_loop(0, self.quads_per_chunk)
-        def _quad(quad):
-            for lane in range(0, ROPE_WORDS, lanes):
-                bands = transpose_quad([
-                    refs.rope_buffer[
-                        slot, quad * QUAD_TOKENS + token, pl.ds(lane, lanes)
-                    ]
-                    for token in range(QUAD_TOKENS)
-                ])
-                for band, words in enumerate(bands):
-                    refs.rope_stage[
-                        slot, quad, pl.ds(band * ROPE_WORDS + lane, lanes)
-                    ] = words
-
-    def finish(self, chunk, slot) -> None:
-        """Writes back the chunk in buffer slot once its gathers land."""
-        state = self.refs.state_smem
-        lanes = self.num_lanes
-
-        @pl.when(state[STATE_ACTIVE, slot] != 0)
-        def _write_back():
-            for copy in self.gather_copies(slot):
-                copy.wait()
-
-            # Note (david): a buffer that held no chunk yet may hold any
-            # words where the chunk's gathers skip; after its first chunk it
-            # holds rows of the cache and zeros only.
-            @pl.when(state[STATE_FILLED, slot] == 0)
-            def _first_fill():
-                unused = jnp.zeros((lanes,), jnp.int32)
-                for lane in range(0, self.chunk_slots, lanes):
-                    unused |= self.refs.flag_vmem[slot, pl.ds(lane, lanes)]
-                pl.when(jnp.max(unused) != 0)(
-                    functools.partial(self.zero_unused_rows, slot)
-                )
-                state[STATE_FILLED, slot] = 1
-
-            if not self.writes_cache_rows:
-                self.transpose_rope(slot)
-            for copy in self.out_copies(chunk, slot):
-                copy.start()
-
-    def reset(self) -> None:
-        """Empty buffers."""
-        for slot in range(self.num_buffers):
-            self.refs.state_smem[STATE_ACTIVE, slot] = 0
-            self.refs.state_smem[STATE_FILLED, slot] = 0
-
-    def drain(self) -> None:
-        """Waits the write-backs in flight: a kernel must not exit with DMAs
-        in flight."""
-        for slot in range(self.num_buffers):
-
-            @pl.when(self.refs.state_smem[STATE_ACTIVE, slot] != 0)
-            def _wait_last_out(slot=slot):
-                for copy in self.out_copies(0, slot):
-                    copy.wait()
-
-
-def dsa_gather_kernel(
-    chunk_hbm: jax.Array,
-    indices_hbm: jax.Array,
-    token_meta_hbm: jax.Array,
-    block_table_hbm: jax.Array,
-    nope_cache_hbm: jax.Array,
-    rope_cache_hbm: jax.Array,
-    nope_out_hbm: jax.Array,
-    rope_out_hbm: jax.Array,
-    flag_out_hbm: jax.Array,
-    index_vmem: jax.Array,
-    index_sems: jax.Array,
-    meta_vmem: jax.Array,
-    table_vmem: jax.Array,
-    *ring_scratch: jax.Array,
-    num_tokens: int,
-    num_workers: int,
-    chunks_per_token: int,
-    page_shift: int,
-    num_subcores: int,
-    num_lanes: int,
-    writes_cache_rows: bool,
-) -> None:
-    """Each worker gathers its run of chunks in a _GatherRing, chunk c being
-    chunk_slots top-k slots of the call's token c // chunks_per_token; the
-    runs split the chunks of the call's tokens but the empty ones its chunk
-    row names.
-
-    The call's tokens are the metadata rows from the chunk row's first token
-    on, and their index rows from its first index row on. ring_scratch:
-    ring_scratch_types.
-    """
-    ring = _GatherRing(
-        RingRefs(
-            token_meta_hbm,
-            block_table_hbm,
-            nope_cache_hbm,
-            rope_cache_hbm,
-            nope_out_hbm,
-            rope_out_hbm,
-            flag_out_hbm,
-            *ring_scratch,
-        ),
-        page_shift=page_shift,
-        num_lanes=num_lanes,
-        writes_cache_rows=writes_cache_rows,
-    )
-    num_buffers, chunk_slots = ring.num_buffers, ring.chunk_slots
-    worker = lax.axis_index("core") * num_subcores + lax.axis_index("subcore")
-    chunk_row = ring.load_chunk_row(chunk_hbm)
-    num_chunks = (num_tokens - chunk_row[CHUNK_EMPTY_TOKENS]) * chunks_per_token
-    chunks_per_worker = (num_chunks + num_workers - 1) // num_workers
-    first_chunk = worker * chunks_per_worker
-    num_local = jnp.clip(num_chunks - first_chunk, 0, chunks_per_worker)
-    first_token = chunk_row[CHUNK_FIRST_TOKEN]
-    first_index_slot = chunk_row[CHUNK_FIRST_INDEX_ROW] * (
-        chunks_per_token * chunk_slots
-    )
-    # Note (david): a padding token's rows ignore its indices, which may lie
-    # past the index array; its copy reads the array's last chunk instead.
-    last_index_slot = indices_hbm.shape[0] - chunk_slots
-
-    def index_copy(local):
-        """The copy of the indices of the worker's chunk local, which starts
-        while the chunk before it starts."""
-        index_slot = jnp.minimum(
-            first_index_slot + (first_chunk + local) * chunk_slots,
-            last_index_slot,
-        )
-        slot = lax.rem(local, num_buffers)
-        return pltpu.make_async_copy(
-            indices_hbm.at[pl.ds(index_slot, chunk_slots)],
-            index_vmem.at[slot],
-            index_sems.at[slot],
-        )
-
-    def reads_indices(first_slot):
-        """Whether the loaded token's chunk from first_slot reads its
-        indices: a chunk past the token's slots gathers nothing."""
-        return first_slot < ring.meta_row(meta_vmem)[META_SLOTS]
-
-    def start(local):
-        chunk = first_chunk + local
-        slot = lax.rem(local, num_buffers)
-        first_slot = lax.rem(chunk, chunks_per_token) * chunk_slots
-        next_slot = lax.rem(chunk + 1, chunks_per_token) * chunk_slots
-        has_next = local + 1 < num_local
-        is_token_start = (local == 0) | (first_slot == 0)
-        # Note (david): a chunk that starts a token reads its indices; a later
-        # one only if its token's loaded row has slots there.
-        pl.when(has_next & (next_slot == 0))(index_copy(local + 1).start)
-        # Note (david): a worker's chunks are consecutive, so a token's rows
-        # are loaded once, at its first chunk or the worker's first.
-        pl.when(is_token_start)(
-            functools.partial(
-                ring.load_token,
-                first_token + chunk // chunks_per_token,
-                meta_vmem,
-                table_vmem,
-            )
-        )
-        pl.when(has_next & (next_slot != 0) & reads_indices(next_slot))(
-            index_copy(local + 1).start
-        )
-        pl.when(is_token_start | reads_indices(first_slot))(
-            index_copy(local).wait
-        )
-        ring.start_chunk(
-            slot,
-            first_slot,
-            lambda lane: index_vmem[slot, pl.ds(lane, num_lanes)],
-            meta_vmem,
-            table_vmem,
-        )
-
-    @pl.when(num_local > 0)
-    def _work():
-        ring.reset()
-        index_copy(0).start()
-
-        @pl.loop(0, num_local + GATHER_LEAD)
-        def _step(step):
-            pl.when(step < num_local)(functools.partial(start, step))
-
-            @pl.when(step >= GATHER_LEAD)
-            def _finish():
-                done = step - GATHER_LEAD
-                ring.finish(first_chunk + done, lax.rem(done, num_buffers))
-
-        ring.drain()
 
 
 class WorkerRows(NamedTuple):
@@ -809,7 +448,7 @@ class _SelectGatherRing:
 
     def __init__(
         self,
-        ring: _GatherRing,
+        ring: GatherRing,
         topk,
         rows: WorkerRows,
         tokens: TokenBuffers,
@@ -967,20 +606,14 @@ def dsa_topk_gather_kernel(
     top-k's."""
     num_tokens_scratch = len(TokenBuffers._fields)
     num_ring_scratch = len(scratch) - len(TOPK_SCRATCH_NAMES)
-    ring = _GatherRing(
-        RingRefs(
-            token_meta_hbm,
-            block_table_hbm,
-            nope_cache_hbm,
-            rope_cache_hbm,
-            nope_out_hbm,
-            rope_out_hbm,
-            flag_out_hbm,
-            *scratch[num_tokens_scratch:num_ring_scratch],
-        ),
+    ring = gather_ring(
+        (token_meta_hbm, block_table_hbm, nope_cache_hbm, nope_out_hbm),
+        rope_cache_hbm,
+        (rope_out_hbm, flag_out_hbm),
+        scratch[num_tokens_scratch:num_ring_scratch],
+        stream=SELECT_GATHER_STREAM,
         page_shift=page_shift,
         num_lanes=num_lanes,
-        writes_cache_rows=False,
     )
     topk = topk_worker(
         row_lengths_hbm,
@@ -1004,12 +637,13 @@ def select_gather_scratch_types(
     num_buffers: int, chunk_slots: int, pages_per_seq: int
 ) -> tuple:
     """dsa_topk_gather_kernel's scratch before the top-k's: TokenBuffers,
-    then a _GatherRing's in RingRefs order."""
+    then a GatherRing's (gather_ring)."""
     return (
         pltpu.VMEM((NUM_PREFETCH_BUFFERS, META_WORDS), jnp.int32),
         pltpu.VMEM((NUM_PREFETCH_BUFFERS, pages_per_seq), jnp.int32),
         pltpu.SemaphoreType.DMA((NUM_PREFETCH_SEMS,)),
         *ring_scratch_types(num_buffers, chunk_slots),
+        *SELECT_GATHER_STREAM.scratch_types(num_buffers, chunk_slots),
     )
 
 
@@ -1068,6 +702,7 @@ def dsa_topk_gather_pallas(
         sparse_core_vmem_words()
         - scratch_vmem_words(topk_scratch, geometry.num_subcores)
         - prefetch_words,
+        SELECT_GATHER_STREAM.words_per_slot,
     )
     body = functools.partial(
         dsa_topk_gather_kernel,
@@ -1079,7 +714,7 @@ def dsa_topk_gather_pallas(
     kernel = pl.kernel(
         body,
         out_type=(
-            *gathered_types(num_tokens, top_k, writes_cache_rows=False),
+            *gathered_types(num_tokens, top_k, SELECT_GATHER_STREAM),
             jax.ShapeDtypeStruct((num_tokens, geometry.k), jnp.int32),
         ),
         mesh=sparse_core_mesh(),
