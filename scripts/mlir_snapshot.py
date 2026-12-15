@@ -42,9 +42,7 @@ names shown as %_, since one inserted op renumbers every later value).
 compare --changed FILE also writes the configurations that differ, with
 their api, as JSON: the TPU CI picks a pull request's tests from it.
 Lowering only: no kernel runs, but the builds read the chip (tuned configs,
-VMEM size, SparseCores), so it runs on a TPU host. A configuration that needs
-MXU result accumulators (the union attention kernel) is skipped on a chip
-without them, such as the v6e; the others lower there for that chip.
+VMEM size, SparseCores), so it runs on a TPU host.
 
 Each configuration lowers from cleared caches (jax.clear_caches() and every
 functools cache in flywheel_tpu), so its IR and its tuned lookups do not
@@ -111,7 +109,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from jax.experimental.pallas import tpu as pltpu
 from jax.interpreters import mlir as jax_mlir
 from jaxlib.mlir import ir, passmanager
 from jaxlib.mosaic.python import tpu as mosaic_tpu
@@ -209,10 +206,7 @@ class Case:
     """One configuration: jax.jit(entry) lowered at arrays, with static bound.
 
     api names the entry point for index.json; static values bind as keyword
-    arguments, arrays as abstract keyword arguments. A configuration that
-    needs_mxu_accumulators lowers a kernel written with the explicit MXU
-    pipeline wherever it runs, so only a chip with MXU result accumulators
-    lowers it.
+    arguments, arrays as abstract keyword arguments.
     """
 
     name: str
@@ -220,7 +214,6 @@ class Case:
     entry: Callable[..., Any]
     arrays: dict[str, jax.ShapeDtypeStruct]
     static: dict[str, Any]
-    needs_mxu_accumulators: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2014,7 +2007,6 @@ def dsa_cases() -> list[Case]:
             dsa_attention.dsa_attention_from_indices,
             dsa_selected_arrays(cell, heads),
             dict(sm_scale=MLA_SM_SCALE, max_seqlen_k=max(cell[1])) | static,
-            needs_mxu_accumulators=static.get("route") == "union",
         )
 
     def _layer(
@@ -2031,7 +2023,6 @@ def dsa_cases() -> list[Case]:
             dsa_attention.dsa_attention,
             arrays,
             dict(sm_scale=MLA_SM_SCALE, max_seqlen_k=max(cell[1])) | static,
-            needs_mxu_accumulators=static.get("route") == "union",
         )
 
     return [
@@ -2501,15 +2492,6 @@ def dump(out_dir: pathlib.Path, only: str | None, require_clean: bool) -> None:
         raise FileExistsError(f"{out_dir} is not empty.")
     cases = select_cases(only)
     environment = describe_environment()
-    if not pltpu.get_tpu_info().num_accumulators:
-        for case in cases:
-            if case.needs_mxu_accumulators:
-                print(
-                    f"{case.name}: skipped, this chip has no MXU result"
-                    " accumulators",
-                    flush=True,
-                )
-        cases = [case for case in cases if not case.needs_mxu_accumulators]
     record_tuned_lookups()
     out_dir.mkdir(parents=True, exist_ok=True)
     # Note: index.json records every lookup outcome, so the per-key warnings
