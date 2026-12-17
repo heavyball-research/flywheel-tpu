@@ -277,18 +277,22 @@ def flash_bwd_folded_kernel(
             v_head = v_buf[_head_index(in_slot, head_idx, lane_width_v)]
             lse_row = lse_buf[in_slot, head_idx]
             di_row = di_buf[in_slot, head_idx]
-            # Note (david): the scores start from the forward's rounded q *
-            # score_scale, so p stays normalized against its lse; dq/dk take the
-            # raw q.
-            q_scaled_head = (q_head.astype(f32) * score_scale).astype(
-                q_head.dtype
-            )
+            # The scores are the forward's logits, so p stays normalized
+            # against its lse (bwd_body has the details); dq/dk take the raw q.
+            if traits.scales_scores:
+                qk_operand = q_head
+            else:
+                qk_operand = (q_head.astype(f32) * score_scale).astype(
+                    q_head.dtype
+                )
             qk = lax.dot_general(
                 k_head,
-                q_scaled_head,
+                qk_operand,
                 NT_DIM_NUMBERS,
                 preferred_element_type=f32,
             )
+            if traits.scales_scores:
+                qk = qk * score_scale
             if causal:
                 masked_qk = apply_causal_kv_major(qk, DEFAULT_MASK_VALUE, 0, 0)
             else:
@@ -403,6 +407,7 @@ def flash_attn_bwd_q_chunked(
     interpret: bool,
     token_major: bool,
     head_dim: int | None,
+    scales_scores: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Dense backward as one rectangular backward per q-row chunk -> (dq, dk,
     dv); the arguments past chunk_rows are each chunk's flash_attn_bwd's.
@@ -448,6 +453,7 @@ def flash_attn_bwd_q_chunked(
             interpret=interpret,
             token_major=token_major,
             head_dim=head_dim,
+            scales_scores=scales_scores,
         )
         dq_chunks.append(chunk_dq)
         dk = dk.at[..., :kv_stop, :].add(chunk_dk.astype(f32))
@@ -473,6 +479,7 @@ def flash_attn_bwd(
     interpret: bool = False,
     token_major: bool = False,
     head_dim: int | None = None,
+    scales_scores: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Splash-attention backward -> (dq, dk, dv), laid out like q, k and v.
 
@@ -485,7 +492,10 @@ def flash_attn_bwd(
 
     variant is the forward's: its softmax_scale scales the logits, and under
     causal the mask keeps q_idx + causal_offset >= kv_idx. Any other feature
-    of it raises (Variant.check_backward).
+    of it raises (Variant.check_backward). scales_scores says how the forward
+    that saved lse computed its logits (BwdTraits.scales_scores): True for the
+    explicit MXU forward (FwdTraits.uses_mxu_pipeline), which scales the f32
+    scores, False for the forwards that scale Q in its dtype.
 
     block_sizes (head-dim-minor) and head_fold are the build's, which
     dispatch.resolve_bwd_config picks. head_fold heads share one schedule
@@ -632,6 +642,7 @@ def flash_attn_bwd(
         head_fold=head_fold,
         token_major=token_major_info,
         dtype=q.dtype,
+        scales_scores=scales_scores,
     )
     dense_params = dense_bwd_params(
         num_heads=traits.num_head_groups,
@@ -710,6 +721,7 @@ def flash_attn_bwd(
             interpret=interpret,
             token_major=token_major,
             head_dim=head_dim,
+            scales_scores=scales_scores,
         )
     elif traits.is_single_block_fold:
         if traits.bq_compute != traits.bq:
