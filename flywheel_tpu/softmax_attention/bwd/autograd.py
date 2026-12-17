@@ -34,13 +34,25 @@ def attn_with_vjp(
     interpret: bool,
     token_major: bool,
     head_dim: int | None,
+    primal: (
+        Callable[[jax.Array, jax.Array, jax.Array], jax.Array] | None
+    ) = None,
 ) -> jax.Array:
+    """The forward kernel with flash_attn_bwd as its VJP.
+
+    primal, when given, computes the output in place of the built kernel
+    outside differentiation; under jax.grad / jax.vjp the built kernel still
+    runs, since the backward needs its lse.
+    """
+
     # Note (david): the forward kernel fuses q_scale into Q, so the backward
     # differentiates the raw q/k/v against the true softmax_scale. Only the
     # custom_vjp forward asks the kernel for lse, so the primal skips its
     # compute and DMA.
     @jax.custom_vjp
     def _attn(q, k, v):
+        if primal is not None:
+            return primal(q, k, v)
         return build_kernel(variant=variant.with_lse(False))(q, k, v)
 
     def _attn_fwd(q, k, v):
