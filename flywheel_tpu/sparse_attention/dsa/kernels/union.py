@@ -39,6 +39,7 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     META_TABLE_OFFSET,
     META_WORDS,
     UNUSED_INDEX,
+    RopeStream,
     SparseCorePlan,
     gather_compiler_params,
     gather_plan,
@@ -935,7 +936,8 @@ def dsa_topk_union_gather_pallas(
         page_size,
         pages_per_seq,
         sparse_core_vmem_words(),
-        writes_cache_rows=True,
+        RopeStream(writes_cache_rows=True),
+        tiled_indices=False,
     )
     topk_scratch = topk_scratch_types(geometry)
     check_topk_vmem(topk_scratch, geometry.num_subcores, TOPK_UNION_GATHER)
