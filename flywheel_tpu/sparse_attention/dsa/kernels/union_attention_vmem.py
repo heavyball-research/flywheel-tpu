@@ -66,6 +66,9 @@ from flywheel_tpu.sparse_attention.dsa.kernels.masked_dense import (
     selected_keys,
     stage_keys,
 )
+from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
+    PROBABILITY_DTYPE,
+)
 from flywheel_tpu.sparse_attention.dsa.kernels.union_attention import (
     HEADER_FIRST_UNION,
     HEADER_LAST_UNION,
@@ -334,7 +337,7 @@ class VmemUnionKernel:
 
     def softmax(self, slot, group: int, is_first: jax.Array) -> tuple:
         """Row group group's online-softmax update by the staged block:
-        returns its rows, fp8 probabilities and the rescale of its earlier
+        returns its rows, bf16 probabilities and the rescale of its earlier
         sums."""
         refs = self.refs
         rows = pl.ds(group * self.group_rows, self.group_rows)
@@ -359,9 +362,7 @@ class VmemUnionKernel:
         refs.row_max[rows] = row_max
         previous_sum = jnp.where(is_first, 0.0, refs.row_sum[rows])
         refs.row_sum[rows] = rescale * previous_sum + lane_sums(probabilities)
-        # Note (deepolar): probabilities round to fp8 for P @ V, as the
-        # accumulator kernel's do; each is at most 1, so none overflows.
-        return rows, probabilities.astype(FP8_DTYPE), rescale
+        return rows, probabilities.astype(PROBABILITY_DTYPE), rescale
 
     def accumulate(self, rows, probabilities, rescale, is_first) -> None:
         refs = self.refs
