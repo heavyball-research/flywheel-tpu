@@ -94,6 +94,7 @@ from flywheel_tpu.sparse_attention.dsa.sparse_mla import (
     slot_indices,
 )
 from flywheel_tpu.sparse_attention.dsa.union_attention import (
+    UNION_TOKENS,
     UnionPass,
     after,
     attend_given,
@@ -388,6 +389,13 @@ def attend_selected(
     chunks 1 to ATTEND_LAG, and scores c + ATTEND_LAG runs before attention
     c."""
     num_chunks = len(starts)
+    # A union may start anywhere in a chunk. Its last chunk can only
+    # read its own indices and the previous chunk's.
+    if num_chunks > 2 and chunk_tokens < UNION_TOKENS:
+        raise ValueError(
+            f"Fused union requires chunk_tokens >= {UNION_TOKENS} for more"
+            f" than two chunks; got {chunk_tokens}."
+        )
     lag = min(ATTEND_LAG, num_chunks - 1)
     scores, selected = [None] * num_chunks, [None] * num_chunks
 
@@ -1393,6 +1401,8 @@ def dsa_attention(
         for dsa_attention_from_indices.
       chunk_tokens: tokens per sparse pipeline chunk, a multiple of the
         attention step's tokens; None picks it from T and max_chunk_tokens.
+        Fused union with more than two chunks needs at least UNION_TOKENS
+        tokens per chunk.
       max_seqlen_q: a static bound on the q_lens, as
         dsa_attention_from_indices takes it. A decode step passes 1.
       route: as dsa_attention_from_indices takes it.
