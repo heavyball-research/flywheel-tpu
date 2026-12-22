@@ -30,6 +30,7 @@ from flywheel_tpu.sparse_attention.dsa.attention import (
 )
 from flywheel_tpu.sparse_attention.dsa.kernels.gather import CHUNK_SLOTS
 from flywheel_tpu.sparse_attention.dsa.routing import (
+    MAX_MASKED_DENSE_KV_LEN_BY_HEADS_WITH_ACCUMULATORS,
     MAX_MASKED_DENSE_KV_LEN_WITH_UNION,
     MIN_MASKED_DENSE_Q_LEN,
     MIN_UNION_Q_LEN,
@@ -435,9 +436,10 @@ def test_dsa_attention_decode_grid(param):
 
 # Note (david): a batch on the rule's thresholds: a request under
 # MIN_UNION_Q_LEN tokens, one of MIN_MASKED_DENSE_Q_LEN tokens and one of a
-# token fewer, both at the masked-dense bound next to the union mode, and one
-# of many tokens past that bound. The three modes meet at 64 heads; sparse
-# and masked-dense meet at the other head counts, which have no union mode.
+# token fewer, both at the masked-dense bound next to the union mode or at the
+# heads' own bound if lower, and one of many tokens past that bound. The three
+# modes meet at 64 heads; sparse and masked-dense meet at the other head
+# counts, which have no union mode.
 HEADS = (16, 32, 64, 128)
 MIXED_Q_LENS = (
     MIN_UNION_Q_LEN - 1,
@@ -445,17 +447,21 @@ MIXED_Q_LENS = (
     MIN_MASKED_DENSE_Q_LEN - 1,
     641,
 )
-MIXED_KV_LENS = (
-    16384,
-    MAX_MASKED_DENSE_KV_LEN_WITH_UNION,
-    MAX_MASKED_DENSE_KV_LEN_WITH_UNION,
-    12289,
-)
+
+
+def mixed_kv_lens(num_heads: int) -> tuple[int, ...]:
+    masked_dense_kv_len = min(
+        MAX_MASKED_DENSE_KV_LEN_WITH_UNION,
+        MAX_MASKED_DENSE_KV_LEN_BY_HEADS_WITH_ACCUMULATORS[num_heads],
+    )
+    return (16384, masked_dense_kv_len, masked_dense_kv_len, 12289)
+
+
 # Note (david): the slots past each token's positions name positions it sees.
 MIXED_PARAMS = [
     DsaParam(
         q_lens=MIXED_Q_LENS,
-        prefix_lens=prefix_lens(MIXED_Q_LENS, MIXED_KV_LENS),
+        prefix_lens=prefix_lens(MIXED_Q_LENS, mixed_kv_lens(heads)),
         h_q=heads,
         top_k=top_k,
         padded_tokens=PADDED_TOKENS,
