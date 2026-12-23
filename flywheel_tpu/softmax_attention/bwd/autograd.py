@@ -45,7 +45,7 @@ def attn_with_vjp(
     runs, since the backward needs its lse.
     """
 
-    # Note (david): the forward kernel fuses q_scale into Q, so the backward
+    # Note (david): the forward kernel applies q_scale itself, so the backward
     # differentiates the raw q/k/v against the true softmax_scale. Only the
     # custom_vjp forward asks the kernel for lse, so the primal skips its
     # compute and DMA.
@@ -63,6 +63,12 @@ def attn_with_vjp(
         # Note (david): raise only when a gradient is requested, so forward-only
         # configurations still run their forward.
         variant.check_backward()
+        # The backward recomputes the logits behind lse, so it must scale
+        # them the way the forward that saved lse did; this is the same
+        # (cached) get_kernel call _attn_fwd made.
+        fwd_traits = build_kernel(variant=variant.with_lse(True)).keywords[
+            "traits"
+        ]
         block_sizes, head_fold = resolve_bwd_config(
             *residuals[:3],
             variant=variant,
@@ -78,6 +84,7 @@ def attn_with_vjp(
             interpret=interpret,
             token_major=token_major,
             head_dim=head_dim,
+            scales_scores=fwd_traits.uses_mxu_pipeline,
         )
 
     _attn.defvjp(_attn_fwd, _attn_bwd)
