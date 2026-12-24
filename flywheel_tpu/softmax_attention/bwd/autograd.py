@@ -34,13 +34,25 @@ def attn_with_vjp(
     interpret: bool,
     token_major: bool,
     head_dim: int | None,
+    primal: (
+        Callable[[jax.Array, jax.Array, jax.Array], jax.Array] | None
+    ) = None,
 ) -> jax.Array:
-    # Note (david): the forward kernel fuses q_scale into Q, so the backward
+    """The forward kernel with flash_attn_bwd as its VJP.
+
+    primal, when given, computes the output in place of the built kernel
+    outside differentiation; under jax.grad / jax.vjp the built kernel still
+    runs, since the backward needs its lse.
+    """
+
+    # Note (david): the forward kernel applies q_scale itself, so the backward
     # differentiates the raw q/k/v against the true softmax_scale. Only the
     # custom_vjp forward asks the kernel for lse, so the primal skips its
     # compute and DMA.
     @jax.custom_vjp
     def _attn(q, k, v):
+        if primal is not None:
+            return primal(q, k, v)
         return build_kernel(variant=variant.with_lse(False))(q, k, v)
 
     def _attn_fwd(q, k, v):
@@ -51,6 +63,12 @@ def attn_with_vjp(
         # Note (david): raise only when a gradient is requested, so forward-only
         # configurations still run their forward.
         variant.check_backward()
+        # The backward recomputes the logits behind lse, so it must scale
+        # them the way the forward that saved lse did; this is the same
+        # (cached) get_kernel call _attn_fwd made.
+        fwd_traits = build_kernel(variant=variant.with_lse(True)).keywords[
+            "traits"
+        ]
         block_sizes, head_fold = resolve_bwd_config(
             *residuals[:3],
             variant=variant,
@@ -66,6 +84,7 @@ def attn_with_vjp(
             interpret=interpret,
             token_major=token_major,
             head_dim=head_dim,
+            scales_scores=fwd_traits.uses_mxu_pipeline,
         )
 
     _attn.defvjp(_attn_fwd, _attn_bwd)
