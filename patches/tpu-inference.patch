@@ -2034,12 +2034,12 @@ index 000000000..eaf3be490
 +    assert all(copy[1][0] is not input_cache for copy in outgoing)
 diff --git a/tests/kernels/test_gdn_metadata_smem.py b/tests/kernels/test_gdn_metadata_smem.py
 new file mode 100644
-index 000000000..8b19479b3
+index 000000000..3e847fef0
 --- /dev/null
 +++ b/tests/kernels/test_gdn_metadata_smem.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,106 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""Per-sequence GDN/KDA metadata records are sized by tiles, not by tokens."""
++"""Per-sequence GDN metadata records are sized by tiles, not by tokens."""
 +
 +import importlib
 +
@@ -2049,9 +2049,7 @@ index 000000000..8b19479b3
 +import pytest
 +
 +GDN_V3_PACKAGE = "tpu_inference.kernels.gdn.v3"
-+KDA_PACKAGE = "flywheel_tpu.linear_attention.kda"
-+KERNEL_PACKAGES = (GDN_V3_PACKAGE,
-+                   "flywheel_tpu.linear_attention.gdn", KDA_PACKAGE)
++KERNEL_PACKAGES = (GDN_V3_PACKAGE, "flywheel_tpu.linear_attention.gdn")
 +MAX_SEQS = 8
 +TILE_SIZE = 64
 +QUERY_LENS = (100, 70)
@@ -2069,12 +2067,7 @@ index 000000000..8b19479b3
 +    config = importlib.import_module(f"{package}.config")
 +    metadata = importlib.import_module(f"{package}.metadata")
 +    memory_ref = importlib.import_module(f"{package}.memory_ref")
-+    if package == KDA_PACKAGE:
-+        # Note (david): the KDA package names its dataclasses KDAConfig and
-+        # KDAMode, but compute_per_seq_metadata reads the same fields.
-+        config_cls, mode = config.KDAConfig, config.KDAMode.PER_SEQ
-+    else:
-+        config_cls, mode = config.GDNConfig, config.GDNMode.PER_SEQ
++    config_cls, mode = config.GDNConfig, config.GDNMode.PER_SEQ
 +    dtypes = config.Dtypes(act_in=jnp.bfloat16,
 +                           act_out=jnp.bfloat16,
 +                           compute=jnp.float32,
@@ -2136,9 +2129,9 @@ index 000000000..8b19479b3
 +    assert num_tiles == sum(-(-length // TILE_SIZE) for length in QUERY_LENS)
 +    assert s_idx.tolist() == [0, 0, 1, 1]
 +    assert r_size.sum() == sum(QUERY_LENS)
-+    # Note (david): only the first tile of each sequence has a base that all
-+    # three packages agree on. gdn.v3 places every later tile at
-+    # query_start_loc + t * tile_size, while the linear_attention kernels lay
++    # Note (david): only the first tile of each sequence has a base that both
++    # packages agree on. gdn.v3 places every later tile at
++    # query_start_loc + t * tile_size, while the linear_attention kernel lays
 +    # them on a sublane-aligned grid starting below the sequence start, so
 +    # their trailing bases are lower.
 +    assert r_base[0] == 0

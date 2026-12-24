@@ -631,12 +631,16 @@ class BwdTraits(QKVTraits):
     q_seq_len / kv_seq_len are the build's q and kv lengths. head_fold q heads
     share one schedule step: an MHA fold, a d64 lane pair, or under GQA/MQA
     one kv head's whole q group. dtype is q's, which dq, dk and dv are written
-    in.
+    in. scales_scores recomputes the scores the way the explicit MXU forward
+    computes them (FwdTraits.uses_mxu_pipeline): the f32 scores of the raw q,
+    times the Q scale. Otherwise they come from q * Q scale rounded to q's
+    dtype, as the other forwards stage Q (Variant.transform_q).
     """
 
     q_seq_len: int
     kv_seq_len: int
     dtype: jnp.dtype
+    scales_scores: bool = False
 
     def __post_init__(self) -> None:
         bq, bkv = self.bq, self.bkv

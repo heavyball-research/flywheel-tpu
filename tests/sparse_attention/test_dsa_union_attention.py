@@ -29,8 +29,13 @@ from flywheel_tpu.core.tpu import NUM_LANES
 from flywheel_tpu.sparse_attention.dsa.attention import (
     assemble_indices,
     attend_selected,
+    dsa_attention,
 )
-from flywheel_tpu.sparse_attention.dsa.indexer import score_columns
+from flywheel_tpu.sparse_attention.dsa.cache_write import dsa_cache_shapes
+from flywheel_tpu.sparse_attention.dsa.indexer import (
+    index_cache_shape,
+    score_columns,
+)
 from flywheel_tpu.sparse_attention.dsa.sparse_mla import chunk_starts
 from flywheel_tpu.sparse_attention.dsa.union_attention import (
     attend_given,
@@ -50,8 +55,9 @@ from tests.sparse_attention.dsa_reference import (
     sparse_mla_reference,
 )
 
-if jax.default_backend() != "tpu":
-    pytest.skip("the DSA kernels need a SparseCore", allow_module_level=True)
+requires_tpu = pytest.mark.skipif(
+    jax.default_backend() != "tpu", reason="the DSA kernels need a SparseCore"
+)
 
 # Note (david): test_dsa_sparse_mla's tolerances.
 OUT_TOL = dict(abs_tol=1.8e-2, rel_tol=2.01 / 128, cos_diff_tol=5.5e-4)
@@ -65,6 +71,58 @@ KEPT_REQUESTS = (0, 2)
 MAX_CHUNK_TOKENS = 64
 
 
+@pytest.mark.parametrize(
+    "q_lens,chunk_tokens,valid",
+    [
+        ((8,), 2, False),
+        ((1, 8, 3), 4, False),
+        ((5, 8, 5), 6, False),
+        ((8,), 4, True),
+        ((1, 16, 7), 8, True),
+    ],
+)
+def test_fused_union_chunk_size(q_lens, chunk_tokens, valid):
+    """An eight-token union can reach back past the previous chunk even
+    with four-token chunks if its request starts off the chunk boundary."""
+    num_tokens = sum(q_lens)
+    batch = len(q_lens)
+    pages = 64 * batch
+    shape = jax.ShapeDtypeStruct
+    mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    trace = functools.partial(
+        dsa_attention.trace,
+        shape((num_tokens, 64, 128), jnp.float8_e4m3fn),
+        shape((num_tokens, 64), jnp.float32),
+        shape(index_cache_shape(pages, 128), jnp.uint8),
+        shape((num_tokens, 64, 512), jnp.bfloat16),
+        shape((num_tokens, 64, 64), jnp.bfloat16),
+        *(shape(s, jnp.int32) for s in dsa_cache_shapes(pages, 128)),
+        np.asarray([0, *np.cumsum(q_lens)], np.int32),
+        np.full((batch,), 8192, np.int32),
+        shape((batch, 64), jnp.int32),
+        max_seqlen_k=8192,
+        sm_scale=SM_SCALE,
+        kv_scale=shape((), jnp.float32),
+        top_k=4224,
+        route="union",
+        chunk_tokens=chunk_tokens,
+    )
+    with jax.sharding.use_abstract_mesh(mesh):
+        if valid:
+            assert trace().out_info.shape == (num_tokens, 64, 512)
+        else:
+            with pytest.raises(
+                ValueError, match="Fused union requires chunk_tokens"
+            ):
+                trace()
+
+
+@requires_tpu
 @pytest.mark.parametrize("force_replay", [False, True])
 @pytest.mark.parametrize("param", PARAMS, ids=param_id)
 def test_union_subset(param, force_replay):
@@ -152,6 +210,7 @@ class GivenScores(NamedTuple):
         return self.flat_scores[first : first + num_tokens]
 
 
+@requires_tpu
 @pytest.mark.parametrize("param", PARAMS, ids=param_id)
 def test_union_selection(param):
     """From scores, each chunk's top-k, union and gather in one SparseCore
