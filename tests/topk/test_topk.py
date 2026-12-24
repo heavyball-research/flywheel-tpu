@@ -277,7 +277,7 @@ def test_page_table_transform(
     check_rows(positions, jnp.asarray(scores), jnp.asarray(row_lengths), k)
 
 
-def run_flat_case(row_lengths, row_stride, kind, tail, seed):
+def run_flat_case(row_lengths, row_stride, kind, tail, seed, k=FLAT_K):
     """top_k on flat scores of row_stride columns, tail past each row's
     length."""
     rng = np.random.default_rng(seed)
@@ -289,14 +289,24 @@ def run_flat_case(row_lengths, row_stride, kind, tail, seed):
         (len(row_lengths), -1, TILE_COLUMNS)
     )
     positions = top_k(
-        jnp.asarray(flat), FLAT_K, row_lengths=jnp.asarray(row_lengths)
+        jnp.asarray(flat), k, row_lengths=jnp.asarray(row_lengths)
     )
     check_rows(
         np.asarray(positions),
         jnp.asarray(values),
         jnp.asarray(row_lengths),
-        FLAT_K,
+        k,
     )
+
+
+@pytest.mark.parametrize("num_rows", [1, 30])
+def test_flat_large_k(num_rows):
+    """Fewer rows than workers, with and without room to group subcores."""
+    # At k=5120 the row scratch fits on both v6e and v7x, but the split
+    # scratch does not. Idle workers must not access any score row.
+    row_stride = 16384
+    lengths = row_stride - np.arange(num_rows)
+    run_flat_case(lengths, row_stride, "normal", np.nan, seed=num_rows, k=5120)
 
 
 @pytest.mark.parametrize("num_rows", [17, 70])
