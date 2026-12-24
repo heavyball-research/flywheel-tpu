@@ -18,8 +18,8 @@ A row of length L <= k selects every valid position. A row of length up to
 direct_max selects from all its scores. A longer row uses a sampled threshold
 tau; it is streamed again with tau = -inf if fewer than k scores reach tau.
 Selection is a radix select on int32 keys of the f32 bits, finished by a
-vector sort. When a core has fewer rows than subcores, a group of subcores
-shares a row (see run_parts).
+vector sort. When rows are few enough and the merge fits VMEM, a group of
+subcores shares a row (see run_parts).
 """
 
 import dataclasses
@@ -160,15 +160,11 @@ class TopkGeometry:
     transform: OutputTransform
     page_shift: int
     pages_per_row: int
+    is_split: bool
 
     @property
     def num_workers(self) -> int:
         return self.num_cores * self.num_subcores
-
-    @property
-    def is_split(self) -> bool:
-        """Whether some SparseCore has fewer rows than subcores."""
-        return self.num_rows < self.num_workers
 
     @property
     def uses_tensor_core_tiling(self) -> bool:
@@ -303,7 +299,7 @@ def topk_geometry(
     info = plsc.get_sparse_core_info()
     chunk_words = min(vmem_words >> CHUNK_VMEM_SHIFT, row_stride)
     capacity = (vmem_words * CAPACITY_VMEM_NUMERATOR) >> CAPACITY_VMEM_SHIFT
-    return TopkGeometry(
+    rows = TopkGeometry(
         num_rows=num_rows,
         row_stride=row_stride,
         k=k,
@@ -319,7 +315,17 @@ def topk_geometry(
         transform=transform,
         page_shift=page_shift,
         pages_per_row=pages_per_row,
+        is_split=False,
     )
+    # run_parts groups subcores within a core. If even the least loaded
+    # core has more than half as many rows, every group has size one.
+    if num_rows // info.num_cores > info.num_subcores // 2:
+        return rows
+    split = dataclasses.replace(rows, is_split=True)
+    split_words = scratch_vmem_words(scratch_types(split), info.num_subcores)
+    # vmem_words sizes the lists and stream buffers, not the full scratch:
+    # a fused gather sizes its own buffers from the remaining VMEM.
+    return split if split_words <= sparse_core_vmem_words() else rows
 
 
 def check_k(geometry: TopkGeometry) -> None:

@@ -129,6 +129,11 @@ class KDAConfig:
     # around the kernel. The VMEM slots are [prev_kernel_size, dim_size]
     # either way; only the DMAs differ.
     conv_slot_major: bool = False
+    # Number of sequences in the call's per-sequence arrays (for sizing the
+    # in-kernel PER_SEQ SMEM tile table) and whether PER_SEQ zero-fills the
+    # output tail past the last real token.
+    max_seqs: int = 0
+    zero_initialize_out: bool = True
 
     def __post_init__(self) -> None:
         assert (
@@ -265,9 +270,16 @@ class KDAConfig:
             carry_recurrent_scratch = pltpu.VMEM(
                 (tile_seqs, *rec_state_shape), jnp.float32
             )
+            max_tiles = max(
+                1, pl.cdiv(self.batch_size, self.chunk_size) + 2 * self.max_seqs
+            )
+            per_seq_records_buf = pltpu.SMEM((max_tiles * 2,), jnp.int32)
+            per_seq_num_tiles_buf = pltpu.SMEM((1,), jnp.int32)
         else:
             carry_conv_scratch = None
             carry_recurrent_scratch = None
+            per_seq_records_buf = None
+            per_seq_num_tiles_buf = None
 
         # Note (david): a replay tile reads the hi plane of every checkpoint
         # and, into its own ring, the lo plane of the ones it flushes. The
@@ -337,6 +349,12 @@ class KDAConfig:
             ),
             "carry_conv_scratch_ref": carry_conv_scratch,
             "carry_recurrent_scratch_ref": carry_recurrent_scratch,
+            "conv_weight_buf": pltpu.VMEM(
+                (self.kernel_size, self.dim_size), jnp.float32
+            ),
+            "weight_sems": pltpu.SemaphoreType.DMA((self.kernel_size,)),
+            "per_seq_records_buf": per_seq_records_buf,
+            "per_seq_num_tiles_buf": per_seq_num_tiles_buf,
             "sems": pltpu.SemaphoreType.DMA((NUM_STREAMS, slots)),
         }
 
