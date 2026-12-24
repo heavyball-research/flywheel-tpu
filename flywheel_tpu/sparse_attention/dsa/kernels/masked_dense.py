@@ -50,6 +50,12 @@ from flywheel_tpu.softmax_attention.mla.kernels.prefill import (
     REQUEST_SHIFT,
     mla_prefill_schedule,
 )
+from flywheel_tpu.sparse_attention.common.utils import (
+    FP8_DTYPE,
+    SLAB_POSITIONS,
+    bitmap_rows,
+    byte_planes,
+)
 from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     NOPE_WORDS,
     QUAD_TOKENS,
@@ -60,11 +66,9 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
 )
 from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
     PROBABILITY_DTYPE,
-    byte_planes,
 )
 from flywheel_tpu.topk.kernels.sparse_core_topk import WORD_BYTES
 
-FP8_DTYPE = jnp.dtype(jnp.float8_e4m3fn)
 FP8_BYTES = FP8_DTYPE.itemsize
 PROBABILITY_BYTES = PROBABILITY_DTYPE.itemsize
 # A staged key row: the latent dims, the rope dims, then zero lanes up to a
@@ -97,9 +101,6 @@ MIN_BLOCK_KV = 512
 MAX_BLOCK_KV = 2048
 TARGET_ITEM_SCORES = TARGET_ROWS * MIN_BLOCK_KV
 VMEM_BUDGET_FRACTION = 0.75
-# A bitmap word row covers SLAB_POSITIONS positions: bit b of lane l flags
-# position b * NUM_LANES + l of the slab.
-SLAB_POSITIONS = WORD_BITS * NUM_LANES
 SLAB_SHIFT = SLAB_POSITIONS.bit_length() - 1
 LANE_SHIFT = NUM_LANES.bit_length() - 1
 SEM_NOPE = 0
@@ -182,11 +183,6 @@ class QueryBlock(NamedTuple):
     kv_len: jax.Array
     first_position: jax.Array
     num_kv_blocks: jax.Array
-
-
-def bitmap_rows(num_slabs: int) -> int:
-    """Word rows of a token's bitmap: its slabs in whole sublane tiles."""
-    return pl.cdiv(num_slabs, NUM_SUBLANES) * NUM_SUBLANES
 
 
 def clear_bitmap(

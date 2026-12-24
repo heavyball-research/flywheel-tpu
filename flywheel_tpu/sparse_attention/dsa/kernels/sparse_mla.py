@@ -31,11 +31,13 @@ from flywheel_tpu.softmax_attention.config import (
     NT_DIM_NUMBERS,
     vmem_limit_bytes,
 )
+from flywheel_tpu.sparse_attention.common.utils import (
+    FP8_DTYPE,
+    byte_planes,
+)
 from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
-    BYTE_BITS,
     CHUNK_SLOTS,
     FLAG_ROW_SLOTS,
-    HALF_BITS,
     NOPE_WORDS,
     QUAD_TOKENS,
     ROPE_BLOCK_SLOTS,
@@ -44,7 +46,6 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     gather_slots,
 )
 
-FP8_DTYPE = jnp.dtype(jnp.float8_e4m3fn)
 # Note (david): the probabilities round to bf16 for P @ V against the fp8
 # values, as q . k pairs bf16 queries with fp8 keys.
 PROBABILITY_DTYPE = jnp.dtype(jnp.bfloat16)
@@ -614,36 +615,6 @@ def _token_keys(
         FP8_DTYPE,
     )
     return keys, rope_keys
-
-
-def byte_planes(words: list[jax.Array]) -> tuple[jax.Array, ...]:
-    """Four word arrays -> four byte planes: plane b word byte j is
-    words[j]'s byte b, by a 16-bit then an 8-bit pack round."""
-    w0, w1, w2, w3 = words
-    w0, w2 = _pack_pair(w0, w2, HALF_BITS)
-    w1, w3 = _pack_pair(w1, w3, HALF_BITS)
-    p0, p1 = _pack_pair(w0, w1, BYTE_BITS)
-    p2, p3 = _pack_pair(w2, w3, BYTE_BITS)
-    return p0, p1, p2, p3
-
-
-def _pack_pair(
-    x: jax.Array, y: jax.Array, bits: int
-) -> tuple[jax.Array, jax.Array]:
-    """Interleave x's and y's low and high `bits`-wide fields of each
-    2 * bits-wide field: (x low, y low) words and (x high, y high) words."""
-    return _pack_low(x, y, bits), _pack_low(x >> bits, y >> bits, bits)
-
-
-def _pack_low(x: jax.Array, y: jax.Array, bits: int) -> jax.Array:
-    """Words whose 2 * bits-wide fields hold x's low `bits` bits, then y's."""
-    if bits == HALF_BITS:
-        return pltpu.pack_elementwise([x, y], packed_dtype=jnp.int16)
-    packed = pltpu.pack_elementwise(
-        [pltpu.bitcast(x, jnp.int16), pltpu.bitcast(y, jnp.int16)],
-        packed_dtype=jnp.int8,
-    )
-    return pltpu.bitcast(packed, jnp.uint32)
 
 
 def _rope_queries(q_pe_t: jax.Array) -> tuple[jax.Array, jax.Array]:

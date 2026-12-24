@@ -29,6 +29,7 @@ from flywheel_tpu.softmax_attention.mla.kernels.decode import (
     LATENT_DIM,
     ROPE_DIM,
 )
+from flywheel_tpu.sparse_attention.common.utils import token_positions
 from flywheel_tpu.sparse_attention.dsa.kernels.cache_write import (
     dsa_cache_write_pallas,
 )
@@ -105,40 +106,6 @@ def check_requests(
             "cu_q_lens, kv_lens and block_table must be int32; got"
             f" {cu_q_lens.dtype}, {kv_lens.dtype} and {block_table.dtype}."
         )
-
-
-def token_positions(
-    cu_q_lens: jax.Array, kv_lens: jax.Array, num_tokens: int
-) -> tuple[jax.Array, jax.Array]:
-    """(request, position) of each of num_tokens packed tokens, (T,) int32.
-    Padding rows are request 0 at position -1."""
-    batch = kv_lens.shape[0]
-    token = jnp.arange(num_tokens, dtype=jnp.int32)
-    # Note (david): counting the requests that end by a token avoids a gather.
-    request = jnp.sum(
-        cu_q_lens[None, 1:] <= token[:, None], axis=1, dtype=jnp.int32
-    )
-    is_padding = request >= batch
-    request = jnp.where(is_padding, 0, request)
-    position = (
-        token_values(cu_q_lens, kv_lens - cu_q_lens[1:], num_tokens) + token
-    )
-    return request, jnp.where(is_padding, -1, position)
-
-
-def token_values(
-    cu_q_lens: jax.Array, values: jax.Array, num_tokens: int
-) -> jax.Array:
-    """(T,) int32: each token's entry of its request in the (B,) int32
-    values, the last request's for padding rows."""
-    # Note (david): a gather from a short table lowers to one select pass per
-    # entry, so the value is the first entry plus the steps before each token.
-    token = jnp.arange(num_tokens, dtype=jnp.int32)
-    is_past = cu_q_lens[None, 1:-1] <= token[:, None]
-    steps = values[1:] - values[:-1]
-    return values[0] + jnp.sum(
-        jnp.where(is_past, steps[None, :], 0), axis=1, dtype=jnp.int32
-    )
 
 
 def band_words(values: jax.Array, num_words: int) -> jax.Array:

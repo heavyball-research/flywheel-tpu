@@ -31,6 +31,11 @@ from flywheel_tpu.softmax_attention.mla.kernels.decode import (
     LATENT_DIM,
     ROPE_DIM,
 )
+from flywheel_tpu.sparse_attention.common.utils import (
+    chunk_starts,
+    lane_rows,
+    slot_indices,
+)
 from flywheel_tpu.sparse_attention.dsa.cache_write import (
     check_caches,
     check_requests,
@@ -47,7 +52,6 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     META_WORDS,
     NOPE_WORDS,
     ROPE_WORDS,
-    UNUSED_INDEX,
     dsa_gather_pallas,
     dsa_topk_gather_pallas,
     gather_slots,
@@ -103,17 +107,6 @@ def default_chunk_tokens(num_tokens: int, top_k: int) -> int:
     return pl.cdiv(target, step_tokens) * step_tokens
 
 
-def chunk_starts(num_tokens: int, chunk_tokens: int) -> list[int]:
-    """First tokens of chunks of chunk_tokens tokens that cover num_tokens:
-    consecutive, the last one moved back to end at num_tokens, so that every
-    chunk has one size and shares one compile; its tokens that the chunk
-    before it holds too are computed twice, to the same values."""
-    return [
-        min(first, num_tokens - chunk_tokens)
-        for first in range(0, num_tokens, chunk_tokens)
-    ]
-
-
 def token_metadata(
     cu_q_lens: jax.Array,
     kv_lens: jax.Array,
@@ -144,15 +137,6 @@ def token_metadata(
         META_WORDS,
     )
     return token_meta, step_slots
-
-
-def lane_rows(columns: dict[int, jax.Array], num_words: int) -> jax.Array:
-    """(N, num_words) rows of the (N,) columns keyed by their lane, zeros in
-    the other lanes."""
-    zeros = jnp.zeros_like(next(iter(columns.values())))
-    return jnp.stack(
-        [columns.get(lane, zeros) for lane in range(num_words)], axis=1
-    )
 
 
 def chunk_row(first_index_row: int, first_token: int) -> jax.Array:
@@ -446,19 +430,6 @@ def whole_chunk_slots(top_k: int) -> int:
 def whole_chunk_indices(topk_indices: jax.Array) -> jax.Array:
     """The (T, top_k) indices, then UNUSED_INDEX through whole chunks."""
     return slot_indices(topk_indices, whole_chunk_slots(topk_indices.shape[1]))
-
-
-def slot_indices(topk_indices: jax.Array, num_slots: int) -> jax.Array:
-    """The (T, num_slots) indices the gather reads: the (T, top_k) indices,
-    then UNUSED_INDEX in the slots past top_k."""
-    top_k = topk_indices.shape[1]
-    if top_k == num_slots:
-        return topk_indices
-    return jnp.pad(
-        topk_indices,
-        ((0, 0), (0, num_slots - top_k)),
-        constant_values=UNUSED_INDEX,
-    )
 
 
 def check_operands(

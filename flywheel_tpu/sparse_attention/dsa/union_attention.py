@@ -33,6 +33,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from flywheel_tpu.sparse_attention.common.utils import after
 from flywheel_tpu.sparse_attention.dsa.kernels.gather import NOPE_WORDS
 from flywheel_tpu.sparse_attention.dsa.kernels.union import (
     CHUNK_BLOCK_WORD,
@@ -87,13 +88,6 @@ topk_union_gather_chunk = jax.jit(
     dsa_topk_union_gather_pallas,
     static_argnames=("geometry", "shape", "page_size", "pages_per_seq"),
 )
-
-
-def after[Value](value: Value, anchor: object) -> Value:
-    """value, which XLA may use only once anchor exists. A SparseCore call
-    with a pinned operand launches after anchor; a SparseCore call's output
-    in value or anchor waits for the call there."""
-    return lax.optimization_barrier((value, anchor))[0]
 
 
 class TokenUnions(NamedTuple):
