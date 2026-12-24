@@ -23,6 +23,7 @@ lengths, so the layers of a step share it.
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.sparse_attention.dsa.cache_write import token_positions
 
@@ -34,18 +35,24 @@ MODE_UNION = 2
 # sparse. Masked-dense pays a whole q block a request and scores every position
 # up to the token at every head, so it takes requests of at least
 # MIN_MASKED_DENSE_Q_LEN tokens within a bound of positions: next to the union
-# mode, MAX_MASKED_DENSE_KV_LEN_WITH_UNION; next to sparse alone, more, by the
-# heads.
+# mode, MAX_MASKED_DENSE_KV_LEN_WITH_UNION; next to sparse alone, by the heads
+# and, at 128 heads, by the chip: MXU accumulators (v7x) lower the bound.
 MIN_UNION_Q_LEN = 5
 MIN_MASKED_DENSE_Q_LEN = 64
 MAX_MASKED_DENSE_KV_LEN_WITH_UNION = 3072
 MAX_MASKED_DENSE_KV_LEN_BY_HEADS = {16: 24576, 32: 15360, 64: 8192, 128: 4096}
+MAX_MASKED_DENSE_KV_LEN_BY_HEADS_WITH_ACCUMULATORS = {
+    **MAX_MASKED_DENSE_KV_LEN_BY_HEADS,
+    128: 2048,
+}
 
 
 def masked_dense_kv_len_bound(num_heads: int, has_union: bool) -> int:
     """The most positions of a request that attends masked-dense."""
     if has_union:
         return MAX_MASKED_DENSE_KV_LEN_WITH_UNION
+    elif pltpu.get_tpu_info().num_accumulators:
+        return MAX_MASKED_DENSE_KV_LEN_BY_HEADS_WITH_ACCUMULATORS[num_heads]
     else:
         return MAX_MASKED_DENSE_KV_LEN_BY_HEADS[num_heads]
 

@@ -73,10 +73,14 @@ def log_decay(
         return lower_bound * jax.nn.sigmoid(decay_rate * biased_gate)
 
 
-def silu(pre_activation: jax.Array) -> jax.Array:
+def silu_from_half(half_pre_activation: jax.Array) -> jax.Array:
+    """silu(2 * h) = h + h * tanh(h), saving a full-width 0.5 multiply when
+    the 0.5 factor is folded into the preceding conv1d weights and bias."""
     # Note (david): the tanh form of x * sigmoid(x) is one EUP push, against
     # exp + rcp for jax.nn.silu.
-    return 0.5 * pre_activation * (1.0 + jnp.tanh(0.5 * pre_activation))
+    return half_pre_activation + half_pre_activation * jnp.tanh(
+        half_pre_activation
+    )
 
 
 def get_mask_dtype(dtype: jnp.dtype) -> jnp.dtype:
