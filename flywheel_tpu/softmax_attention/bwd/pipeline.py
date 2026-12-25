@@ -452,7 +452,12 @@ def bwd_body(
                         NT_DIM_NUMBERS,
                         preferred_element_type=f32,
                     )
-                    ds = (dp - di_row) * p
+                    # p and ds enter the dV, dK and dQ matmuls in the input
+                    # dtype, cast once here; the matmuls still accumulate in
+                    # f32. Tokamax's splash backward casts the same operands
+                    # (p before dV, ds before dK and dQ).
+                    ds = ((dp - di_row) * p).astype(q_head_tile.dtype)
+                    p = p.astype(do_head_tile.dtype)
                     dk_tile = scale * lax.dot_general(
                         ds,
                         q_head_tile,
