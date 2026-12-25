@@ -117,6 +117,7 @@ def test_run_padded_to_blocks_slices_tokens_back(token_major, return_lse):
     seen = {}
 
     def run_kernel(q, k, v, rotary, *, varlen_sched, traits):
+        del v, rotary, traits
         seen["q"], seen["k"], seen["sched"] = q.shape, k.shape, varlen_sched
         o = jnp.zeros(q.shape, q.dtype)
         if not return_lse:
