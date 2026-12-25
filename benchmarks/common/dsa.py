@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """DeepSeek sparse attention (DSA) layer steps for the serving scenario
-benchmarks, and the SHA-pinned loader for vllm-torchtpu's DSA kernels.
+benchmarks, and the SHA-pinned loaders for vllm-torchtpu's and
+sglang-torchtpu's DSA kernels.
 
 A step is one DSA layer's forward: the index-K cache write, the latent cache
 write, the indexer's scores, their top-k and the sparse attention. With given
@@ -30,6 +31,9 @@ attention on the given rows.
                              sparse MLA op alone
   torchtpu_dsa_masked_dense  the same with masked-dense routing admitted, as
                              TPU_MLA_MASKED_DENSE_ENABLED=1 does for glm52
+  sglang_dsa                 sglang-torchtpu's sparse_mla_attention_fused
+                             (its cache write, then its attention); given
+                             indices only
 
 An indexer impl runs the indexer's scores and their top-k alone, on caches
 the impl writes before the clock:
@@ -42,6 +46,8 @@ the impl writes before the clock:
 kernel files are imported under stub parent packages, each verified against
 its SHA-256, so neither torch nor vLLM is installed. The torchtpu_* functions
 mirror the serving code around the kernels, whose files are verified only.
+--sglang-source is a sglang-torchtpu checkout at SGLANG_DSA_GIT_SHA, loaded
+the same way.
 """
 
 # Note (david): the scenario scripts import this module on their host-only
@@ -122,6 +128,7 @@ TORCHTPU_DSA = "torchtpu_dsa"
 TORCHTPU_DSA_MASKED_DENSE = "torchtpu_dsa_masked_dense"
 FLYWHEEL_DSA_INDEXER = "flywheel_dsa_indexer"
 TORCHTPU_DSA_INDEXER = "torchtpu_dsa_indexer"
+SGLANG_DSA = "sglang_dsa"
 TORCHTPU_DSA_IMPLS = (
     TORCHTPU_DSA,
     TORCHTPU_DSA_MASKED_DENSE,
@@ -132,6 +139,7 @@ DSA_IMPLS = (
     FLYWHEEL_DSA,
     TORCHTPU_DSA,
     TORCHTPU_DSA_MASKED_DENSE,
+    SGLANG_DSA,
     *DSA_INDEXER_IMPLS,
 )
 # Note (david): kernels/mla/dispatch.py admits masked-dense routing for this
@@ -233,6 +241,53 @@ TORCHTPU_PACKAGES = (
     "vllm_torchtpu.kernels.mla.masked_dense",
     "vllm_torchtpu.kernels.sparse_core",
 )
+SGLANG_DSA_GIT_SHA = "16a3d90e1134c58cbe7b32b636e9a8e5d3ac6233"
+# Paths relative to sglang_tpu of the checkout.
+SGLANG_DSA_SOURCE_SHA256 = {
+    "attention/pallas/mla_sparse_fused.py": (
+        "21f7c197ba30749f65f52cac64c3dae264c67ae6e499dcd1776cf867f1ea661b"
+    ),
+    "attention/pallas/mla_sparse_qblock.py": (
+        "0496d7880707b634b5e0a44c34a162f0ba7d5071e742c4b6124464e8e95187d1"
+    ),
+    "attention/pallas/mla_sparse_qblock_tokens.py": (
+        "05a9358d27253c8daa393eb638df60a96548e41d2f8532d8211665fe3c605e34"
+    ),
+    "attention/pallas/dsa_select_bits.py": (
+        "90da1b94845af87e6436f04592ab372a131e55a23641a7377055aafd1c78cd7b"
+    ),
+    "attention/pallas/mla_sparse/kernel.py": (
+        "adfcaccc23d1be707985946a3e595e5a3141048c79bfc41efa3af599ac0e88a1"
+    ),
+    "attention/pallas/mla_sparse/dsa_gather.py": (
+        "59294982d0368901765f69164969c2a692cfde7533f762c5daa6cc2e1e30d21c"
+    ),
+    "attention/pallas/mla_sparse/native_sc_gather.py": (
+        "bf0bfd1092472358d25310b6859a6c3074efba0d5ad914ab9cfb1040671d1d35"
+    ),
+    "attention/pallas/mla_sparse/native_sc_cache_layout.py": (
+        "0c638bfa1dd3ffd7f4b0eca66ed58587e6614bea093da9ca2d36be4e34696d37"
+    ),
+    "attention/pallas/mla_sparse/kv_cache_utils.py": (
+        "3a13701b67b1e98382d7d484e2779ae76ea2c25bb0b0fde1515993943e40a677"
+    ),
+    "attention/pallas/mla_sparse/scatter.py": (
+        "a9045bb60f5cb0cd7f5521863edf9fc17ef96970ec91ee1461a87fd16f4158e5"
+    ),
+    "attention/pallas/mla_sparse/scatter_utils.py": (
+        "ae0e21de50149b994c7ed85f4dae6b2342f49f0fdfe20b6599b341a68e10c198"
+    ),
+    "moe/pallas/sparse_core/core_map_helper.py": (
+        "a1fa00da9d42f1b7a2c668ef0067a3598358079cdc9048faf08dc14d04672b8c"
+    ),
+}
+SGLANG_PACKAGES = (
+    "sglang_tpu.attention.pallas.mla_sparse",
+    "sglang_tpu.moe.pallas.sparse_core",
+)
+# Note (david): sglang's runner pads a decode batch to a power of two from 1
+# and an extend's tokens to a power of two from this.
+SGLANG_MIN_EXTEND_TOKENS = 64
 TORCH_MODULES = (
     "torch",
     "torch_tpu",
@@ -734,19 +789,19 @@ def build_flywheel_indexer_layer(
     )
 
 
-def verify_sources(root: Path, expected: dict[str, str]) -> None:
+def verify_sources(root: Path, expected: dict[str, str], checkout: str) -> None:
+    """Fail unless every expected file under root has its SHA-256; checkout
+    names the source, e.g. "vllm-torchtpu <sha>"."""
     for name, digest in expected.items():
         path = root / name
         if not path.is_file():
             raise FileNotFoundError(
-                f"{path} is missing; --torchtpu-source must be a vllm-torchtpu"
-                f" checkout at {TORCHTPU_DSA_GIT_SHA}."
+                f"{path} is missing; the source must be a {checkout} checkout."
             )
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual != digest:
             raise ValueError(
-                f"{path} does not match vllm-torchtpu {TORCHTPU_DSA_GIT_SHA};"
-                f" got sha256 {actual}."
+                f"{path} does not match {checkout}; got sha256 {actual}."
             )
 
 
@@ -756,7 +811,9 @@ def torch_stubs() -> Iterator[None]:
     back whatever the process had."""
     previous = {name: sys.modules.get(name) for name in TORCH_MODULES}
     stubs = {
-        "torch": stub_module("torch", dtype=object),
+        "torch": stub_module(
+            "torch", dtype=object, Tensor=type("Tensor", (), {})
+        ),
         "torch_tpu": stub_module("torch_tpu"),
         "torch_tpu._internal": stub_module("torch_tpu._internal"),
         "torch_tpu._internal.pallas": stub_module(
@@ -774,10 +831,13 @@ def torch_stubs() -> Iterator[None]:
                 sys.modules[name] = module
 
 
-def install_torchtpu_packages(root: Path) -> None:
-    """Stub parent packages over root and a stdlib vllm_torchtpu.logger."""
+def stub_packages(
+    root: Path, packages: tuple[str, ...]
+) -> dict[str, types.ModuleType]:
+    """Empty modules for packages and their parents, each searching its
+    directory under root (the top package's), so no __init__.py runs."""
     modules = {}
-    for package in TORCHTPU_PACKAGES:
+    for package in packages:
         parts = package.split(".")
         for depth in range(1, len(parts) + 1):
             name = ".".join(parts[:depth])
@@ -785,9 +845,10 @@ def install_torchtpu_packages(root: Path) -> None:
             module.__path__ = [str(root.joinpath(*parts[1:depth]))]
             module.__package__ = name
             modules[name] = module
-    modules["vllm_torchtpu.logger"] = stub_module(
-        "vllm_torchtpu.logger", init_logger=logging.getLogger
-    )
+    return modules
+
+
+def install_modules(modules: dict[str, types.ModuleType]) -> None:
     for name, module in modules.items():
         sys.modules[name] = module
         parent, _, child = name.rpartition(".")
@@ -795,12 +856,23 @@ def install_torchtpu_packages(root: Path) -> None:
             setattr(modules[parent], child, module)
 
 
+def install_torchtpu_packages(root: Path) -> None:
+    """Stub parent packages over root and a stdlib vllm_torchtpu.logger."""
+    modules = stub_packages(root, TORCHTPU_PACKAGES)
+    modules["vllm_torchtpu.logger"] = stub_module(
+        "vllm_torchtpu.logger", init_logger=logging.getLogger
+    )
+    install_modules(modules)
+
+
 @functools.cache
 def load_torchtpu_dsa(source_root: Path) -> types.SimpleNamespace:
     """The pinned vllm-torchtpu modules a DSA layer step calls."""
     root = Path(source_root).expanduser().resolve() / "src" / "vllm_torchtpu"
     verify_sources(
-        root, {**TORCHTPU_DSA_SOURCE_SHA256, **TORCHTPU_SERVING_SHA256}
+        root,
+        {**TORCHTPU_DSA_SOURCE_SHA256, **TORCHTPU_SERVING_SHA256},
+        f"vllm-torchtpu {TORCHTPU_DSA_GIT_SHA}",
     )
     if "vllm_torchtpu" in sys.modules:
         raise RuntimeError(
@@ -825,6 +897,25 @@ def load_torchtpu_dsa(source_root: Path) -> types.SimpleNamespace:
         sparse=importlib.import_module(f"{kernels}.mla.sparse.kernel"),
         dispatch=importlib.import_module(f"{kernels}.mla.dispatch"),
     )
+
+
+@functools.cache
+def load_sglang_dsa(source_root: Path) -> types.ModuleType:
+    """The pinned sglang-torchtpu module of the sparse MLA op."""
+    root = Path(source_root).expanduser().resolve() / "sglang_tpu"
+    verify_sources(
+        root, SGLANG_DSA_SOURCE_SHA256, f"sglang-torchtpu {SGLANG_DSA_GIT_SHA}"
+    )
+    if "sglang_tpu" in sys.modules:
+        raise RuntimeError(
+            "sglang_tpu was imported before the pinned DSA source; refusing to"
+            " benchmark an ambiguous baseline."
+        )
+    install_modules(stub_packages(root, SGLANG_PACKAGES))
+    with torch_stubs():
+        return importlib.import_module(
+            "sglang_tpu.attention.pallas.mla_sparse_fused"
+        )
 
 
 def patch_pallas_fori_lowering() -> None:
@@ -1264,6 +1355,107 @@ def build_torchtpu_indexer_layer(
     )
 
 
+def sglang_padded_tokens(num_tokens: int, batch: int) -> int:
+    """sglang's token bucket of a call: a decode batch's power of two, an
+    extend's from SGLANG_MIN_EXTEND_TOKENS."""
+    from flywheel_tpu.softmax_attention.config import next_pow2
+
+    if num_tokens == batch:
+        return next_pow2(num_tokens)
+    return max(SGLANG_MIN_EXTEND_TOKENS, next_pow2(num_tokens))
+
+
+def sglang_empty_caches(sglang, num_pages: int) -> tuple[jax.Array, ...]:
+    """An index cache in the shared index-K layout (the step never reads
+    it), then sglang's TensorCore-layout nope and rope buffers."""
+    import jax.numpy as jnp
+
+    from flywheel_tpu.sparse_attention.dsa.indexer import index_cache_shape
+
+    # pylint: disable-next=protected-access
+    nope_spec, rope_spec = sglang._split_specs(num_pages, DSA_PAGE)
+    return (
+        jnp.zeros(index_cache_shape(num_pages, DSA_PAGE), jnp.uint8),
+        jnp.zeros(nope_spec.shape, nope_spec.jax_dtype),
+        jnp.zeros(rope_spec.shape, rope_spec.jax_dtype),
+    )
+
+
+def sglang_write(sglang, caches, keys, *meta):
+    """sparse_mla_attention_fused's cache write alone."""
+    index_cache, nope_cache, rope_cache = caches
+    # pylint: disable-next=protected-access
+    nope_cache, rope_cache = sglang._store_step(
+        nope_cache, rope_cache, keys.latent, keys.rope, *meta
+    )
+    return index_cache, nope_cache, rope_cache
+
+
+def sglang_step(sglang, geometry, caches, queries, keys, *meta):
+    """sparse_mla_attention_fused on the top-k that meta ends with: its cache
+    write, then its attention."""
+    index_cache, nope_cache, rope_cache = caches
+    *requests, topk = meta
+    out, nope_cache, rope_cache = sglang.sparse_mla_attention_fused(
+        queries.q_nope,
+        queries.q_pe,
+        keys.latent,
+        keys.rope,
+        nope_cache,
+        rope_cache,
+        *requests,
+        topk,
+        sm_scale=geometry.sm_scale,
+        k_scale=DSA_KV_SCALE,
+    )
+    return (out, topk), (index_cache, nope_cache, rope_cache)
+
+
+def build_sglang_layer(
+    geometry: DsaGeometry,
+    *,
+    num_tokens: int,
+    batch: int,
+    source: Path,
+    indices_path: Path,
+) -> DsaLayer:
+    """sglang's sparse MLA op on indices_path's rows of the tokens'
+    positions, on its runner's token and request buckets."""
+    import jax
+
+    from flywheel_tpu.softmax_attention.config import next_pow2
+
+    sglang = load_sglang_dsa(source)
+    padded_tokens = sglang_padded_tokens(num_tokens, batch)
+    padded_seqs = next_pow2(batch)
+    write = jax.jit(
+        functools.partial(sglang_write, sglang), donate_argnums=(0,)
+    )
+    step = jax.jit(
+        functools.partial(sglang_step, sglang, geometry), donate_argnums=(0,)
+    )
+    layer = DsaLayer(
+        empty_caches=functools.partial(sglang_empty_caches, sglang),
+        write=lambda caches, keys, requests: write(
+            caches, keys, *torchtpu_meta(requests, len(requests.kv_lens))
+        ),
+        queries=lambda queries: DsaQueries(
+            *(pad_tokens(values, padded_tokens) for values in queries)
+        ),
+        keys=lambda keys: DsaKeys(
+            *(pad_tokens(values, padded_tokens) for values in keys)
+        ),
+        meta=lambda requests: torchtpu_meta(requests, padded_seqs),
+        step=step,
+        selection=torchtpu_selection,
+        attention_out=lambda outputs: outputs[0],
+        info={"padded_tokens": padded_tokens, "padded_seqs": padded_seqs},
+    )
+    return given_indices_layer(
+        layer, step, indices_path, geometry.top_k, padded_tokens
+    )
+
+
 def build_dsa_layer(
     impl: str,
     geometry: DsaGeometry,
@@ -1272,13 +1464,26 @@ def build_dsa_layer(
     batch: int,
     max_seqlen_k: int,
     torchtpu_source: Path | None,
+    sglang_source: Path | None = None,
     route: str | None = None,
     indices_path: Path | None = None,
 ) -> DsaLayer:
     """impl's layer for calls of num_tokens tokens of batch requests whose
     kv_lens stay within max_seqlen_k; route pins flywheel's route, and
     indices_path gives the layer its indices."""
-    if impl == FLYWHEEL_DSA and indices_path is not None:
+    if impl == SGLANG_DSA and (sglang_source is None or indices_path is None):
+        raise ValueError(
+            f"--impl {impl} needs --sglang-source and --dsa-indices."
+        )
+    elif impl == SGLANG_DSA:
+        return build_sglang_layer(
+            geometry,
+            num_tokens=num_tokens,
+            batch=batch,
+            source=sglang_source,
+            indices_path=indices_path,
+        )
+    elif impl == FLYWHEEL_DSA and indices_path is not None:
         return build_flywheel_from_indices_layer(
             geometry, max_seqlen_k, route, indices_path, num_tokens
         )
