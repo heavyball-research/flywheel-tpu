@@ -661,10 +661,20 @@ def flash_attn_bwd(
     # build past that gate runs as q-row chunks that each fit. Chunks are
     # equalized rather than filled to the gate, so a full-mask build compiles
     # one kernel, not two.
-    chunk_blocks = dq_acc_limit // (dq_acc_bytes // traits.num_q_blocks)
+    chunk_dq_limit = dq_acc_limit
+    if is_gqa:
+        # A GQA chunk still stages its whole q group, and the fold gate below
+        # counts that staging on top of dq_acc, so the chunk's dq_acc gets only
+        # what the staging leaves under fold_limit. Without this, a group whose
+        # staging takes more than fold_limit - dq_acc_limit (an 8-head d128
+        # group at block 1024 under v7x's 64 MiB) fails the gate.
+        chunk_dq_limit = min(
+            dq_acc_limit, fold_limit - (scratch_bytes - dq_acc_bytes)
+        )
+    chunk_blocks = chunk_dq_limit // (dq_acc_bytes // traits.num_q_blocks)
     should_chunk = (
         (head_fold == 1 or is_gqa)
-        and dq_acc_bytes > dq_acc_limit
+        and dq_acc_bytes > chunk_dq_limit
         and chunk_blocks > 0
     )
 
