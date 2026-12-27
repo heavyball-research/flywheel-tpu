@@ -18,7 +18,6 @@ each chunk's top-k, union and gather in one SparseCore call."""
 
 import dataclasses
 import functools
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -26,23 +25,17 @@ import numpy as np
 import pytest
 
 from flywheel_tpu.core.tpu import NUM_LANES
-from flywheel_tpu.sparse_attention.dsa.attention import (
-    assemble_indices,
-    attend_selected,
-    dsa_attention,
-)
+from flywheel_tpu.sparse_attention.dsa.attention import dsa_attention
 from flywheel_tpu.sparse_attention.dsa.cache_write import dsa_cache_shapes
 from flywheel_tpu.sparse_attention.dsa.indexer import (
     index_cache_shape,
     score_columns,
 )
-from flywheel_tpu.sparse_attention.dsa.sparse_mla import chunk_starts
 from flywheel_tpu.sparse_attention.dsa.union_attention import (
-    attend_given,
     chunk_union_slots,
     max_unions,
     token_unions,
-    union_pass,
+    union_attention,
 )
 from tests.softmax_attention.mla.reference import SM_SCALE, check_is_allclose
 from tests.sparse_attention.dsa_reference import (
@@ -140,41 +133,34 @@ def test_union_subset(param, force_replay):
         jnp.ones((batch,), bool),
         num_unions,
     )
-    is_kept = jnp.isin(unions.request, jnp.asarray(KEPT_REQUESTS))
-    unions = unions._replace(
-        num_tokens=jnp.where(is_kept, unions.num_tokens, 0)
-    )
+    first, counts, positions, requests = unions
+    is_kept = jnp.isin(requests, jnp.asarray(KEPT_REQUESTS))
+    unions = first, jnp.where(is_kept, counts, 0), positions, requests
     chunk_tokens = min(MAX_CHUNK_TOKENS, num_tokens)
-    starts = chunk_starts(num_tokens, chunk_tokens)
-    passes = functools.partial(
-        union_pass,
-        unions=unions,
-        starts=starts,
-        chunk_tokens=chunk_tokens,
-        index_starts=[0] * len(starts),
-        num_slots=chunk_union_slots(chunk_tokens, batch, 1, num_unions),
-        top_k=case.topk_indices.shape[1],
-        sm_scale=SM_SCALE,
-        max_seqlen_k=int(case.kv_lens.max()),
-        force_replay=force_replay,
-    )
 
     @jax.jit
     def attend(
         q_nope, q_pe, nope_cache, rope_cache, block_table, indices, out, scale
     ):
-        return attend_given(
-            passes(
-                q_nope,
-                q_pe,
-                nope_cache,
-                rope_cache,
-                block_table,
-                kv_scale=scale,
-            ),
-            indices,
+        return union_attention(
+            q_nope,
+            q_pe,
+            nope_cache,
+            rope_cache,
+            block_table,
+            unions,
             out,
-        )
+            num_tokens=num_tokens,
+            chunk_tokens=chunk_tokens,
+            num_slots=chunk_union_slots(chunk_tokens, batch, 1, num_unions),
+            top_k=case.topk_indices.shape[1],
+            sm_scale=SM_SCALE,
+            kv_scale=scale,
+            max_seqlen_k=int(case.kv_lens.max()),
+            force_replay=force_replay,
+            topk_indices=indices,
+            score_chunk=None,
+        )[0]
 
     previous_out = jnp.ones(case.q_nope.shape, jnp.bfloat16)
     out = attend(
@@ -198,18 +184,6 @@ def test_union_subset(param, force_replay):
     np.testing.assert_array_equal(np.asarray(out[other_rows], np.float32), 1.0)
 
 
-class GivenScores(NamedTuple):
-    """An IndexerChunks of given flat scores: a chunk's scores are its rows
-    of them."""
-
-    flat_scores: jax.Array
-    row_lengths: jax.Array
-
-    def scores(self, first, num_tokens, anchor):
-        del anchor  # Unused: the scores exist already.
-        return self.flat_scores[first : first + num_tokens]
-
-
 @requires_tpu
 @pytest.mark.parametrize("param", PARAMS, ids=param_id)
 def test_union_selection(param):
@@ -230,12 +204,17 @@ def test_union_selection(param):
     nope_cache, rope_cache = dsa_split_cache(case.kv_cache)
     num_unions = max_unions(num_tokens, batch, 1)
     chunk_tokens = min(MAX_CHUNK_TOKENS, num_tokens)
-    starts = chunk_starts(num_tokens, chunk_tokens)
 
     @jax.jit
     def attend(q_nope, q_pe, nope_cache, rope_cache, requests, flat, scale):
         cu_q_lens, kv_lens, block_table, row_lengths = requests
-        unions = union_pass(
+
+        def score_chunk(first, size, anchor):
+            del anchor
+            tokens = slice(first, first + size)
+            return flat[tokens], row_lengths[tokens]
+
+        return union_attention(
             q_nope,
             q_pe,
             nope_cache,
@@ -244,23 +223,17 @@ def test_union_selection(param):
             token_unions(
                 cu_q_lens, kv_lens, jnp.ones((batch,), bool), num_unions
             ),
-            starts,
-            chunk_tokens,
-            index_starts=starts,
+            jnp.zeros(q_nope.shape, q_nope.dtype),
+            num_tokens=num_tokens,
+            chunk_tokens=chunk_tokens,
             num_slots=chunk_union_slots(chunk_tokens, batch, 1, num_unions),
             top_k=param.top_k,
             sm_scale=SM_SCALE,
             kv_scale=scale,
             max_seqlen_k=max_seqlen_k,
+            topk_indices=None,
+            score_chunk=score_chunk,
         )
-        out, selections = attend_selected(
-            GivenScores(flat, row_lengths),
-            unions,
-            starts,
-            chunk_tokens,
-            jnp.zeros(q_nope.shape, q_nope.dtype),
-        )
-        return out, assemble_indices(selections, num_tokens)
 
     requests = (case.cu_q_lens, case.kv_lens, case.block_table, lengths)
     out, indices = attend(

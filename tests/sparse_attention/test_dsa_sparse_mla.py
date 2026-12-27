@@ -33,18 +33,22 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     ROPE_ROW_SLOTS,
     ROPE_WORDS,
     gather_compiler_params,
+    gather_slots,
     sparse_core_mesh,
 )
 from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
     MAX_STEP_SLOTS,
 )
 from flywheel_tpu.sparse_attention.dsa.sparse_mla import (
-    chunk_attention,
+    attend_chunk_rows,
     chunk_outputs,
     chunk_row,
     chunk_starts,
     default_chunk_tokens,
     dsa_sparse_mla,
+    gather_rows,
+    sparse_metadata,
+    whole_steps,
 )
 from flywheel_tpu.topk.kernels.sparse_core_topk import sparse_core_vmem_words
 from tests.softmax_attention.mla.reference import SM_SCALE, check_is_allclose
@@ -261,38 +265,48 @@ def poisoned_sparse_mla(
     poison and each attention over rows poisoned past its steps' slots."""
     num_tokens, num_heads, _ = q_nope.shape
     top_k = topk_indices.shape[1]
-    chunk = chunk_attention(
-        q_nope,
-        q_pe,
-        nope_cache,
-        rope_cache,
-        *requests,
-        top_k=top_k,
-        sm_scale=SM_SCALE,
-        kv_scale=kv_scale,
-        return_lse=True,
+    cu_q_lens, _, _ = requests
+    padded_tokens = whole_steps(num_tokens, top_k)
+    pad = ((0, padded_tokens - num_tokens), (0, 0), (0, 0))
+    q_nope = jnp.pad(q_nope, pad)
+    q_pe_t = jnp.pad(jnp.swapaxes(q_pe, 1, 2), pad)
+    num_slots = gather_slots(top_k)
+    table, meta, scalars = sparse_metadata(
+        *requests, kv_scale, padded_tokens, num_slots
     )
-    padded_tokens = chunk.q_nope.shape[0]
     chunk_tokens = min(
         default_chunk_tokens(padded_tokens, top_k), padded_tokens
     )
     outputs = None
     for first in chunk_starts(padded_tokens, chunk_tokens):
         row = jnp.maximum(chunk_row(first, first), poison_sparse_core_vmem())
-        nope_rows, rope_rows, flag_rows = chunk.gather_rows(
-            row, topk_indices.reshape(-1), chunk_tokens
+        nope_rows, rope_rows, flag_rows = gather_rows(
+            row,
+            topk_indices,
+            meta,
+            table,
+            nope_cache,
+            rope_cache,
+            num_tokens=chunk_tokens,
+            num_slots=num_slots,
         )
-        slots = chunk.token_meta[first : first + chunk_tokens, META_SLOTS]
+        slots = meta[first : first + chunk_tokens, META_SLOTS]
         rows = (
             poison_unwritten(nope_rows, slots, 1),
             poison_unwritten(rope_rows, slots, ROPE_ROW_SLOTS),
             poison_unwritten(flag_rows, slots, FLAG_ROW_SLOTS),
         )
-        outputs = chunk.attend_rows(
-            rows,
+        outputs = attend_chunk_rows(
+            q_nope,
+            q_pe_t,
+            *rows,
+            scalars,
             outputs,
-            first_token=first,
-            num_tokens=chunk_tokens,
-            scalars=chunk.scalars,
+            cu_q_lens=cu_q_lens,
+            first_token=jnp.full((1,), first, jnp.int32),
+            num_chunk_tokens=chunk_tokens,
+            sm_scale=SM_SCALE,
+            return_lse=True,
+            writes_padding=True,
         )
     return chunk_outputs(outputs, num_tokens, num_heads)

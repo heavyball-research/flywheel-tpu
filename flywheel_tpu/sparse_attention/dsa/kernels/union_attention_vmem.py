@@ -29,7 +29,6 @@ scores are in log2 units.
 """
 
 import functools
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -40,7 +39,6 @@ from jax.experimental.pallas import tpu as pltpu
 from flywheel_tpu.core.tpu import NUM_LANES
 from flywheel_tpu.softmax_attention.config import (
     LOG2E,
-    NT_DIM_NUMBERS,
     vmem_limit_bytes,
 )
 from flywheel_tpu.softmax_attention.kernels.decode import lane_broadcast
@@ -62,17 +60,13 @@ from flywheel_tpu.sparse_attention.dsa.kernels.masked_dense import (
     NO_KEY_MAX,
     ROPE_LANES,
     bitmap_rows,
-    lane_sums,
+    attend_kv_block,
     selected_keys,
     stage_keys,
-)
-from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
-    PROBABILITY_DTYPE,
 )
 from flywheel_tpu.sparse_attention.dsa.kernels.union_attention import (
     HEADER_FIRST_UNION,
     HEADER_LAST_UNION,
-    HEADER_NUM_REAL,
     HEADER_ROW,
     ROW_FIRST_ROW,
     ROW_FIRST_TOKEN,
@@ -100,45 +94,6 @@ STATE_PREFETCHED = 1
 STATE_PENDING = 2
 PENDING_WORDS = 2
 STATE_WORDS = STATE_PENDING + NUM_OUTPUT_SLOTS * PENDING_WORDS
-
-
-class VmemUnionParams(NamedTuple):
-    """Static parameters of one call. has_previous_out: out aliases an
-    earlier call's out; else the call zeros the rows past its real tokens."""
-
-    union_tokens: int
-    num_heads: int
-    num_unions: int
-    num_blocks: int
-    num_slabs: int
-    bitmap_rows: int
-    sm_scale_log2: float
-    has_previous_out: bool
-
-
-class VmemUnionRefs(NamedTuple):
-    """The kernel's operands, outputs and scratch."""
-
-    schedule: jax.Array
-    kv_scale: jax.Array
-    q_nope: jax.Array
-    q_pe_t: jax.Array
-    nope_rows: jax.Array
-    rope_rows: jax.Array
-    bitmap: jax.Array
-    previous_out: jax.Array | None
-    out: jax.Array
-    keys: jax.Array
-    rope_words: jax.Array
-    query_buffer: jax.Array
-    q_pe_stage: jax.Array
-    bitmap_stage: jax.Array
-    out_stage: jax.Array
-    row_max: jax.Array
-    row_sum: jax.Array
-    accumulator: jax.Array
-    state: jax.Array
-    sems: jax.Array
 
 
 def schedule_lane(schedule: jax.Array, union: jax.Array, lane: int):
@@ -192,134 +147,151 @@ def row_block(
     return jnp.clip(first_block + block, 0, num_unions * num_blocks - 1)
 
 
-class VmemUnionKernel:
+def union_attention_vmem_kernel(
+    schedule_ref: jax.Array,
+    kv_scale_ref: jax.Array,
+    q_nope_ref: jax.Array,
+    q_pe_t_ref: jax.Array,
+    nope_rows_ref: jax.Array,
+    rope_rows_ref: jax.Array,
+    bitmap_ref: jax.Array,
+    previous_out_ref: jax.Array,
+    out_ref: jax.Array,
+    keys_ref: jax.Array,
+    rope_words_ref: jax.Array,
+    query_buffer_ref: jax.Array,
+    q_pe_stage_ref: jax.Array,
+    bitmap_stage_ref: jax.Array,
+    out_stage_ref: jax.Array,
+    row_max_ref: jax.Array,
+    row_sum_ref: jax.Array,
+    accumulator_ref: jax.Array,
+    state_ref: jax.Array,
+    sems_ref: jax.Array,
+    *,
+    num_unions: int,
+    num_blocks: int,
+    num_slabs: int,
+    sm_scale_log2: float,
+) -> None:
     """One grid step (union, kv block) of the call."""
+    del previous_out_ref  # Aliased to out_ref.
+    _, union_tokens, num_heads, _ = query_buffer_ref.shape
+    kv_scale = kv_scale_ref[0]
+    # Note (deepolar): K and V share the cache's kv_scale, so it folds
+    # into the score scale and the output normalization, as in the
+    # accumulator kernel.
+    score_scale = kv_scale * sm_scale_log2
 
-    def __init__(self, params: VmemUnionParams, refs: VmemUnionRefs):
-        self.params = params
-        self.refs = refs
-        self.num_rows = params.union_tokens * params.num_heads
-        self.group_tokens = params.union_tokens // ROW_GROUPS
-        self.group_rows = self.group_tokens * params.num_heads
-        self.kv_scale = refs.kv_scale[0]
-        # Note (deepolar): K and V share the cache's kv_scale, so it folds
-        # into the score scale and the output normalization, as in the
-        # accumulator kernel.
-        self.score_scale = self.kv_scale * params.sm_scale_log2
-
-    def union_copies(self, union: jax.Array, slot: jax.Array) -> tuple:
+    def union_copies(union: jax.Array, slot: jax.Array) -> tuple:
         """The union's query and bitmap copies into its union slot."""
-        refs = self.refs
-        first_token = schedule_lane(refs.schedule, union, ROW_FIRST_TOKEN)
-        num_tokens = schedule_lane(refs.schedule, union, ROW_NUM_TOKENS)
-        sem = refs.sems.at[SEM_QUERY, slot]
+        first_token = schedule_lane(schedule_ref, union, ROW_FIRST_TOKEN)
+        num_tokens = schedule_lane(schedule_ref, union, ROW_NUM_TOKENS)
+        sem = sems_ref.at[SEM_QUERY, slot]
         tokens = pl.ds(first_token, num_tokens)
         staged = pl.ds(0, num_tokens)
-        rows = self.params.bitmap_rows
+        rows = bitmap_rows(num_slabs)
         return (
             pltpu.make_async_copy(
-                refs.q_nope.at[tokens],
-                refs.query_buffer.at[slot, staged, :, pl.ds(0, LATENT_DIM)],
+                q_nope_ref.at[tokens],
+                query_buffer_ref.at[slot, staged, :, pl.ds(0, LATENT_DIM)],
                 sem,
             ),
             pltpu.make_async_copy(
-                refs.q_pe_t.at[tokens], refs.q_pe_stage.at[slot, staged], sem
+                q_pe_t_ref.at[tokens], q_pe_stage_ref.at[slot, staged], sem
             ),
             pltpu.make_async_copy(
-                refs.bitmap.at[pl.ds(first_token * rows, num_tokens * rows)],
-                refs.bitmap_stage.at[slot, pl.ds(0, num_tokens * rows)],
+                bitmap_ref.at[pl.ds(first_token * rows, num_tokens * rows)],
+                bitmap_stage_ref.at[slot, pl.ds(0, num_tokens * rows)],
                 sem,
             ),
         )
 
-    def output_copy(self, first_token: jax.Array, num_tokens: jax.Array, slot):
+    def output_copy(first_token: jax.Array, num_tokens: jax.Array, slot):
         return pltpu.make_async_copy(
-            self.refs.out_stage.at[slot, pl.ds(0, num_tokens)],
-            self.refs.out.at[pl.ds(first_token, num_tokens)],
-            self.refs.sems.at[SEM_OUTPUT, slot],
+            out_stage_ref.at[slot, pl.ds(0, num_tokens)],
+            out_ref.at[pl.ds(first_token, num_tokens)],
+            sems_ref.at[SEM_OUTPUT, slot],
         )
 
-    def wait_output(self, slot) -> None:
+    def wait_output(slot) -> None:
         """Waits the output copy in flight from slot, if any."""
-        state = self.refs.state
+        state = state_ref
         pending = STATE_PENDING + slot * PENDING_WORDS
         num_tokens = state[pending + 1]
 
         @pl.when(num_tokens > 0)
         def _wait():
-            self.output_copy(state[pending], num_tokens, slot).wait()
+            output_copy(state[pending], num_tokens, slot).wait()
             state[pending + 1] = 0
 
-    def initialize(self) -> None:
+    def initialize() -> None:
         """Static lanes of the query buffer: token t's rows hold FLAG_QUERY
         in mask lane t and zeros in the other mask lanes; stale scratch could
         hold NaN, which a zero key lane turns into NaN."""
-        refs = self.refs
-        refs.query_buffer[...] = jnp.zeros(
-            refs.query_buffer.shape, refs.query_buffer.dtype
+        query_buffer_ref[...] = jnp.zeros(
+            query_buffer_ref.shape, query_buffer_ref.dtype
         )
-        shape = refs.query_buffer.shape[1:-1] + (MAX_BLOCK_Q,)
+        shape = query_buffer_ref.shape[1:-1] + (MAX_BLOCK_Q,)
         flags = jnp.where(
             lax.broadcasted_iota(jnp.int32, shape, 0)
             == lax.broadcasted_iota(jnp.int32, shape, 2),
             FLAG_QUERY,
             0.0,
-        ).astype(refs.query_buffer.dtype)
+        ).astype(query_buffer_ref.dtype)
         for slot in range(NUM_UNION_SLOTS):
-            refs.query_buffer[
+            query_buffer_ref[
                 slot, :, :, pl.ds(LATENT_DIM + ROPE_LANES, MAX_BLOCK_Q)
             ] = flags
-        refs.state[STATE_ORDINAL] = 0
-        refs.state[STATE_PREFETCHED] = -1
+        state_ref[STATE_ORDINAL] = 0
+        state_ref[STATE_PREFETCHED] = -1
         for slot in range(NUM_OUTPUT_SLOTS):
-            refs.state[STATE_PENDING + slot * PENDING_WORDS + 1] = 0
+            state_ref[STATE_PENDING + slot * PENDING_WORDS + 1] = 0
 
-    def start_union(self, union: jax.Array, slot: jax.Array) -> None:
+    def start_union(union: jax.Array, slot: jax.Array) -> None:
         """Waits for the union's copies, starting them first unless the
         union before started them, puts its rope queries in their lanes and
         starts the next union's copies if it has tokens."""
-        refs = self.refs
-        state = refs.state
+        state = state_ref
 
         @pl.when(state[STATE_PREFETCHED] != union)
         def _start():
-            for copy in self.union_copies(union, slot):
+            for copy in union_copies(union, slot):
                 copy.start()
 
-        for copy in self.union_copies(union, slot):
+        for copy in union_copies(union, slot):
             copy.wait()
         next_union = union + 1
-        has_next = next_union < self.params.num_unions
-        next_lane = jnp.minimum(next_union, self.params.num_unions - 1)
-        has_next &= has_tokens(refs.schedule, next_lane)
+        has_next = next_union < num_unions
+        next_lane = jnp.minimum(next_union, num_unions - 1)
+        has_next &= has_tokens(schedule_ref, next_lane)
         state[STATE_PREFETCHED] = jnp.where(has_next, next_union, -1)
 
         @pl.when(has_next)
         def _prefetch():
-            for copy in self.union_copies(next_lane, 1 - slot):
+            for copy in union_copies(next_lane, 1 - slot):
                 copy.start()
 
         # Note (deepolar): the rope queries arrive heads minor and narrower
         # than a lane tile; a transpose and vector stores place them.
-        q_pe = jnp.swapaxes(refs.q_pe_stage[slot].astype(jnp.float32), 1, 2)
-        refs.query_buffer[slot, :, :, pl.ds(LATENT_DIM, ROPE_DIM)] = (
-            q_pe.astype(refs.query_buffer.dtype)
+        q_pe = jnp.swapaxes(q_pe_stage_ref[slot].astype(jnp.float32), 1, 2)
+        query_buffer_ref[slot, :, :, pl.ds(LATENT_DIM, ROPE_DIM)] = q_pe.astype(
+            query_buffer_ref.dtype
         )
 
-    def stage(self, union: jax.Array, block: jax.Array, slot) -> None:
+    def stage(union: jax.Array, block: jax.Array, slot) -> None:
         """The block's keys into keys, each token masked to its bitmap;
         keys past the union's size are zero."""
-        refs = self.refs
         first_key = block * BLOCK_KV
 
         def _mask_lanes():
             is_selected = selected_keys(
-                refs.bitmap_stage.at[slot],
+                bitmap_stage_ref.at[slot],
                 first_key,
-                block_q=self.params.union_tokens,
+                block_q=union_tokens,
                 block_kv=BLOCK_KV,
-                num_slabs=self.params.num_slabs,
-                rows_per_token=self.params.bitmap_rows,
+                num_slabs=num_slabs,
+                rows_per_token=bitmap_rows(num_slabs),
             )
             lane = lax.broadcasted_iota(jnp.int32, is_selected.shape, 1)
             return jnp.where(
@@ -327,169 +299,74 @@ class VmemUnionKernel:
             )
 
         stage_keys(
-            refs.nope_rows,
-            refs.rope_rows,
-            refs.keys,
-            refs.rope_words,
-            schedule_lane(refs.schedule, union, ROW_SIZE) - first_key,
+            nope_rows_ref,
+            rope_rows_ref,
+            keys_ref,
+            rope_words_ref,
+            schedule_lane(schedule_ref, union, ROW_SIZE) - first_key,
             _mask_lanes,
         )
 
-    def softmax(self, slot, group: int, is_first: jax.Array) -> tuple:
-        """Row group group's online-softmax update by the staged block:
-        returns its rows, bf16 probabilities and the rescale of its earlier
-        sums."""
-        refs = self.refs
-        rows = pl.ds(group * self.group_rows, self.group_rows)
-        tokens = pl.ds(group * self.group_tokens, self.group_tokens)
-        queries = refs.query_buffer[slot, tokens].reshape(
-            self.group_rows, KEY_ROW_DIM
-        )
-        scores = lax.dot_general(
-            queries,
-            refs.keys[...],
-            NT_DIM_NUMBERS,
-            preferred_element_type=jnp.float32,
-        )
-        scores = scores * self.score_scale
-        previous_max = jnp.where(is_first, NO_KEY_MAX, refs.row_max[rows])
-        row_max = jnp.maximum(
-            previous_max,
-            lane_broadcast(scores.max(axis=1, keepdims=True), NUM_LANES),
-        )
-        rescale = jnp.exp2(previous_max - row_max)
-        probabilities = jnp.exp2(scores - lane_broadcast(row_max, BLOCK_KV))
-        refs.row_max[rows] = row_max
-        previous_sum = jnp.where(is_first, 0.0, refs.row_sum[rows])
-        refs.row_sum[rows] = rescale * previous_sum + lane_sums(probabilities)
-        return rows, probabilities.astype(PROBABILITY_DTYPE), rescale
-
-    def accumulate(self, rows, probabilities, rescale, is_first) -> None:
-        refs = self.refs
-        pv = jnp.dot(
-            probabilities,
-            refs.keys[:, pl.ds(0, LATENT_DIM)],
-            preferred_element_type=jnp.float32,
-        )
-        previous = jnp.where(is_first, 0.0, refs.accumulator[rows])
-        refs.accumulator[rows] = (
-            lane_broadcast(rescale, LATENT_DIM) * previous + pv
-        )
-
-    def attend(self, slot, is_first: jax.Array) -> None:
-        """The union's update by the staged block, each row group's P @ V
-        after the next group's softmax."""
-        pending = self.softmax(slot, 0, is_first)
-        for group in range(1, ROW_GROUPS):
-            current = self.softmax(slot, group, is_first)
-            self.accumulate(*pending, is_first)
-            pending = current
-        self.accumulate(*pending, is_first)
-
-    def finish_union(self, union: jax.Array, slot) -> None:
+    def finish_union(union: jax.Array, slot) -> None:
         """The union's normalized rows into its output slot, whose copy
         starts; a row that saw no key gets 0."""
-        refs = self.refs
-        self.wait_output(slot)
-        row_max = refs.row_max[...]
+        wait_output(slot)
+        row_max = row_max_ref[...]
         row_sum = lane_broadcast(
-            refs.row_sum[...].sum(axis=1, keepdims=True), NUM_LANES
+            row_sum_ref[...].sum(axis=1, keepdims=True), NUM_LANES
         )
         has_keys = row_max > 0.5 * NO_KEY_MAX
-        inverse = jnp.where(has_keys, self.kv_scale / row_sum, 0.0)
-        refs.out_stage[slot] = (
-            (refs.accumulator[...] * lane_broadcast(inverse, LATENT_DIM))
-            .reshape(
-                self.params.union_tokens, self.params.num_heads, LATENT_DIM
-            )
-            .astype(refs.out_stage.dtype)
+        inverse = jnp.where(has_keys, kv_scale / row_sum, 0.0)
+        out_stage_ref[slot] = (
+            (accumulator_ref[...] * lane_broadcast(inverse, LATENT_DIM))
+            .reshape(union_tokens, num_heads, LATENT_DIM)
+            .astype(out_stage_ref.dtype)
         )
-        first_token = schedule_lane(refs.schedule, union, ROW_FIRST_TOKEN)
-        num_tokens = schedule_lane(refs.schedule, union, ROW_NUM_TOKENS)
-        self.output_copy(first_token, num_tokens, slot).start()
+        first_token = schedule_lane(schedule_ref, union, ROW_FIRST_TOKEN)
+        num_tokens = schedule_lane(schedule_ref, union, ROW_NUM_TOKENS)
+        output_copy(first_token, num_tokens, slot).start()
         pending = STATE_PENDING + slot * PENDING_WORDS
-        refs.state[pending] = first_token
-        refs.state[pending + 1] = num_tokens
+        state_ref[pending] = first_token
+        state_ref[pending + 1] = num_tokens
 
-    def zero_padding(self) -> None:
-        """Zero the output rows past the call's real tokens, which no union
-        holds."""
-        refs = self.refs
-        num_tokens = refs.out.shape[0]
-        union_tokens = self.params.union_tokens
-        first_padding = refs.schedule[HEADER_ROW, HEADER_NUM_REAL]
-        num_chunks = (
-            num_tokens - first_padding + union_tokens - 1
-        ) // union_tokens
+    union = pl.program_id(0)
+    block = pl.program_id(1)
+    pl.when((union == 0) & (block == 0))(initialize)
+    live_blocks = union_blocks(schedule_ref, union)
 
-        @pl.when(num_chunks > 0)
-        def _zero():
-            refs.out_stage[0] = jnp.zeros(
-                refs.out_stage.shape[1:], refs.out_stage.dtype
-            )
-
-            def _chunk(chunk, carry):
-                start = first_padding + chunk * union_tokens
-                copy = self.output_copy(
-                    start, jnp.minimum(union_tokens, num_tokens - start), 0
-                )
-                copy.start()
-                copy.wait()
-                return carry
-
-            lax.fori_loop(0, num_chunks, _chunk, 0)
-
-    def run(self) -> None:
-        refs = self.refs
-        params = self.params
-        union = pl.program_id(0)
-        block = pl.program_id(1)
-        pl.when((union == 0) & (block == 0))(self.initialize)
-        num_blocks = union_blocks(refs.schedule, union)
-
-        @pl.when(has_tokens(refs.schedule, union) & (block < num_blocks))
-        def _attend():
-            ordinal = refs.state[STATE_ORDINAL]
-            slot = lax.rem(ordinal, NUM_UNION_SLOTS)
-            pl.when(block == 0)(
-                functools.partial(self.start_union, union, slot)
-            )
-            self.stage(union, block, slot)
-            self.attend(slot, block == 0)
-
-            @pl.when(block == num_blocks - 1)
-            def _finish():
-                self.finish_union(union, lax.rem(ordinal, NUM_OUTPUT_SLOTS))
-                refs.state[STATE_ORDINAL] = ordinal + 1
-
-        @pl.when(
-            (union == params.num_unions - 1) & (block == params.num_blocks - 1)
+    @pl.when(has_tokens(schedule_ref, union) & (block < live_blocks))
+    def _attend():
+        ordinal = state_ref[STATE_ORDINAL]
+        slot = lax.rem(ordinal, NUM_UNION_SLOTS)
+        pl.when(block == 0)(functools.partial(start_union, union, slot))
+        stage(union, block, slot)
+        attend_kv_block(
+            query_buffer_ref,
+            keys_ref,
+            row_max_ref,
+            row_sum_ref,
+            accumulator_ref,
+            slot,
+            score_scale,
+            block == 0,
+            ROW_GROUPS,
         )
-        def _end():
-            for slot in range(NUM_OUTPUT_SLOTS):
-                self.wait_output(slot)
-            if not params.has_previous_out:
-                self.zero_padding()
+
+        @pl.when(block == live_blocks - 1)
+        def _finish():
+            finish_union(union, lax.rem(ordinal, NUM_OUTPUT_SLOTS))
+            state_ref[STATE_ORDINAL] = ordinal + 1
+
+    @pl.when((union == num_unions - 1) & (block == num_blocks - 1))
+    def _end():
+        for slot in range(NUM_OUTPUT_SLOTS):
+            wait_output(slot)
 
 
-def split_refs(refs: tuple, params: VmemUnionParams) -> VmemUnionRefs:
-    """The pallas_call's refs, in dsa_union_attention_vmem_pallas's order,
-    as VmemUnionRefs; previous_out None when absent."""
-    refs = list(refs)
-    if not params.has_previous_out:
-        refs.insert(VmemUnionRefs._fields.index("previous_out"), None)
-    return VmemUnionRefs(*refs)
-
-
-def union_attention_vmem_kernel(
-    *refs: jax.Array, params: VmemUnionParams
-) -> None:
-    VmemUnionKernel(params, split_refs(refs, params)).run()
-
-
-def scratch_shapes(params: VmemUnionParams, q_dtype: jnp.dtype) -> list:
-    """The kernel's scratch, in VmemUnionRefs order."""
-    union_tokens, num_heads = params.union_tokens, params.num_heads
+def scratch_shapes(
+    union_tokens: int, num_heads: int, num_slabs: int, q_dtype: jnp.dtype
+) -> list:
+    """Scratch buffers in kernel argument order."""
     num_rows = union_tokens * num_heads
     return [
         pltpu.VMEM((BLOCK_KV, KEY_ROW_DIM), FP8_DTYPE),
@@ -501,7 +378,7 @@ def scratch_shapes(params: VmemUnionParams, q_dtype: jnp.dtype) -> list:
             (NUM_UNION_SLOTS, union_tokens, ROPE_DIM, num_heads), q_dtype
         ),
         pltpu.VMEM(
-            (NUM_UNION_SLOTS, union_tokens * params.bitmap_rows, NUM_LANES),
+            (NUM_UNION_SLOTS, union_tokens * bitmap_rows(num_slabs), NUM_LANES),
             jnp.int32,
         ),
         pltpu.VMEM(
@@ -538,7 +415,7 @@ def dsa_union_attention_vmem_pallas(
     num_unions: int,
     sm_scale: float,
     num_slabs: int,
-    previous_out: jax.Array | None,
+    previous_out: jax.Array,
     force_replay: bool = False,
 ) -> jax.Array:
     """dsa_union_attention_pallas without MXU accumulators: the same
@@ -557,25 +434,24 @@ def dsa_union_attention_vmem_pallas(
             f"row groups of {ROW_GROUPS}."
         )
     num_heads = q_nope.shape[1]
-    params = VmemUnionParams(
-        union_tokens=union_tokens,
-        num_heads=num_heads,
-        num_unions=num_unions,
-        num_blocks=num_rows // num_unions // BLOCK_KV,
-        num_slabs=num_slabs,
-        bitmap_rows=bitmap_rows(num_slabs),
-        sm_scale_log2=sm_scale * LOG2E,
-        has_previous_out=previous_out is not None,
-    )
+    num_blocks = num_rows // num_unions // BLOCK_KV
 
     def _nope_map(union, block, schedule):
         return (
-            row_block(union, block, schedule, num_unions, params.num_blocks),
+            row_block(union, block, schedule, num_unions, num_blocks),
             0,
         )
 
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
-    inputs = [kv_scale, q_nope, q_pe_t, nope_rows, rope_rows, bitmap]
+    inputs = [
+        kv_scale,
+        q_nope,
+        q_pe_t,
+        nope_rows,
+        rope_rows,
+        bitmap,
+        previous_out,
+    ]
     in_specs = [
         pl.BlockSpec(memory_space=pltpu.SMEM),
         hbm_spec,
@@ -583,23 +459,28 @@ def dsa_union_attention_vmem_pallas(
         pl.BlockSpec((BLOCK_KV, NOPE_WORDS), _nope_map),
         pl.BlockSpec((ROPE_BLOCK_ROWS, NOPE_WORDS), _nope_map),
         hbm_spec,
+        hbm_spec,
     ]
-    aliases = {}
-    if previous_out is not None:
-        aliases = {1 + len(inputs): 0}
-        inputs.append(previous_out)
-        in_specs.append(hbm_spec)
     return pl.pallas_call(
-        functools.partial(union_attention_vmem_kernel, params=params),
+        functools.partial(
+            union_attention_vmem_kernel,
+            num_unions=num_unions,
+            num_blocks=num_blocks,
+            num_slabs=num_slabs,
+            sm_scale_log2=sm_scale * LOG2E,
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            grid=(num_unions, params.num_blocks),
+            grid=(num_unions, num_blocks),
             in_specs=in_specs,
             out_specs=hbm_spec,
-            scratch_shapes=scratch_shapes(params, q_nope.dtype),
+            scratch_shapes=scratch_shapes(
+                union_tokens, num_heads, num_slabs, q_nope.dtype
+            ),
         ),
         out_shape=jax.ShapeDtypeStruct(q_nope.shape, q_nope.dtype),
-        input_output_aliases=aliases,
+        # The schedule is scalar-prefetched; the last input aliases out.
+        input_output_aliases={len(inputs): 0},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary"),
             vmem_limit_bytes=vmem_limit_bytes(),

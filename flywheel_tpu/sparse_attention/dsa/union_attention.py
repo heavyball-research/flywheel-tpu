@@ -24,8 +24,6 @@ the indexer's scores, the chunk's top-k, union and gather run in one
 SparseCore call.
 """
 
-from typing import NamedTuple
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -33,8 +31,13 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.sparse_attention.common.utils import after
-from flywheel_tpu.sparse_attention.dsa.kernels.gather import NOPE_WORDS
+from flywheel_tpu.sparse_attention.common.utils import (
+    after,
+    chunk_starts,
+    lane_rows,
+    slot_indices,
+)
+from flywheel_tpu.sparse_attention.dsa.kernels.gather import NOPE_WORDS, ROPE_WORDS
 from flywheel_tpu.sparse_attention.dsa.kernels.union import (
     CHUNK_BLOCK_WORD,
     COUNT_UNIONS,
@@ -65,12 +68,14 @@ from flywheel_tpu.sparse_attention.dsa.routing import (
     cumulative_lens,
     request_q_lens,
 )
+from flywheel_tpu.sparse_attention.dsa.selection import (
+    ATTEND_LAG,
+    ScoreChunk,
+    assemble_indices,
+)
 from flywheel_tpu.sparse_attention.dsa.sparse_mla import (
-    SplitCache,
-    gather_chunk_rows,
-    lane_rows,
-    slot_indices,
-    split_cache,
+    gather_rows,
+    padded_block_table,
     whole_chunk_slots,
 )
 from flywheel_tpu.topk import topk
@@ -89,16 +94,8 @@ topk_union_gather_chunk = jax.jit(
     static_argnames=("geometry", "shape", "page_size", "pages_per_seq"),
 )
 
-
-class TokenUnions(NamedTuple):
-    """(U,) int32 union columns: first token, tokens, first token's
-    position and request. Unions past the call's hold no tokens and start
-    at cu_q_lens[B]."""
-
-    first_token: jax.Array
-    num_tokens: jax.Array
-    first_position: jax.Array
-    request: jax.Array
+# First token, token count, first position and request, one column per field.
+type UnionColumns = tuple[jax.Array, jax.Array, jax.Array, jax.Array]
 
 
 def max_unions(num_tokens: int, batch: int, min_q_len: int) -> int:
@@ -114,7 +111,7 @@ def token_unions(
     kv_lens: jax.Array,
     is_union: jax.Array,
     num_unions: int,
-) -> TokenUnions:
+) -> UnionColumns:
     """The tokens of the requests is_union marks in unions of UNION_TOKENS
     from the request's first, the last maybe partial; num_unions unions,
     the ones that hold tokens first, in token order."""
@@ -139,13 +136,11 @@ def token_unions(
     token_in_request = (union - union_start) * UNION_TOKENS
     first_token = q_start + token_in_request
     is_real = union < union_starts[batch]
-    return TokenUnions(
-        first_token=jnp.where(is_real, first_token, cu_q_lens[batch]),
-        num_tokens=jnp.where(
-            is_real, jnp.minimum(UNION_TOKENS, q_end - first_token), 0
-        ),
-        first_position=first_position + token_in_request,
-        request=request,
+    return (
+        jnp.where(is_real, first_token, cu_q_lens[batch]),
+        jnp.where(is_real, jnp.minimum(UNION_TOKENS, q_end - first_token), 0),
+        first_position + token_in_request,
+        request,
     )
 
 
@@ -187,18 +182,17 @@ def chunk_union_slots(
 
 
 def window_unions(
-    unions: TokenUnions, windows: list[tuple[int, int]], num_slots: int
-) -> tuple[TokenUnions, jax.Array]:
+    unions: UnionColumns, windows: list[tuple[int, int]], num_slots: int
+) -> tuple[UnionColumns, jax.Array]:
     """(C, num_slots) columns of each window's unions, the ones whose last
     token lies in its [first, end) tokens, in its first slots, the other
     slots without tokens; and each window's (C,) count of them."""
     first, end = (
         jnp.asarray(bound, jnp.int32)[:, None] for bound in zip(*windows)
     )
-    last_token = unions.first_token + unions.num_tokens - 1
-    is_window = (
-        (unions.num_tokens > 0) & (last_token >= first) & (last_token < end)
-    )
+    first_token, num_tokens, _, _ = unions
+    last_token = first_token + num_tokens - 1
+    is_window = (num_tokens > 0) & (last_token >= first) & (last_token < end)
     # Note (david): a union's rank among its window's unions counts the ones
     # up to it, so the window's union u is the first whose rank passes u.
     rank = jnp.cumsum(is_window.astype(jnp.int32), axis=1)
@@ -211,17 +205,17 @@ def window_unions(
     first_token, num_tokens, first_position, request = jnp.moveaxis(
         jnp.stack(unions, axis=-1)[union], -1, 0
     )
-    window = TokenUnions(
-        first_token=first_token,
-        num_tokens=jnp.where(slot < num_unions[:, None], num_tokens, 0),
-        first_position=first_position,
-        request=request,
+    window = (
+        first_token,
+        jnp.where(slot < num_unions[:, None], num_tokens, 0),
+        first_position,
+        request,
     )
     return window, num_unions
 
 
 def union_table(
-    windows: TokenUnions,
+    windows: UnionColumns,
     num_unions: jax.Array,
     index_starts: list[int],
     pages_per_seq: int,
@@ -230,18 +224,19 @@ def union_table(
     unions, P padded_union_slots of their slots: chunk c's block holds its
     count row, then its union rows, whose index rows count from the token
     index_starts[c]."""
-    num_chunks, num_slots = windows.first_token.shape
+    first_token, num_tokens, first_position, request = windows
+    num_chunks, num_slots = first_token.shape
     index_first = jnp.asarray(index_starts, jnp.int32)[:, None]
     previous_first = jnp.asarray(
         index_starts[:1] + index_starts[:-1], jnp.int32
     )[:, None]
     columns = {
-        UNION_FIRST_TOKEN: windows.first_token,
-        UNION_NUM_TOKENS: windows.num_tokens,
-        UNION_FIRST_POSITION: windows.first_position,
-        UNION_INDEX_ROW: windows.first_token - index_first,
-        UNION_PREVIOUS_ROW: windows.first_token - previous_first,
-        UNION_TABLE_OFFSET: windows.request * pages_per_seq,
+        UNION_FIRST_TOKEN: first_token,
+        UNION_NUM_TOKENS: num_tokens,
+        UNION_FIRST_POSITION: first_position,
+        UNION_INDEX_ROW: first_token - index_first,
+        UNION_PREVIOUS_ROW: first_token - previous_first,
+        UNION_TABLE_OFFSET: request * pages_per_seq,
     }
     rows = lane_rows(
         {lane: column.reshape(-1) for lane, column in columns.items()},
@@ -255,298 +250,197 @@ def union_table(
     ).reshape(-1)
 
 
-class UnionSelection(NamedTuple):
-    """A union chunk's union kernel call: the union table it was pinned
-    with, its positions, the gather's metadata rows and chunk row, the
-    tokens' bitmaps and the union attention's schedule."""
-
-    table: jax.Array
-    positions: jax.Array
-    meta: jax.Array
-    bitmap: jax.Array
-    schedule: jax.Array
-    gather_row: jax.Array
+def chunk_row(chunk: int, num_slots: int) -> jax.Array:
+    """Offset of this chunk's count row in the union table."""
+    row = np.zeros(UNION_WORDS, np.int32)
+    row[CHUNK_BLOCK_WORD] = (
+        chunk * (1 + padded_union_slots(num_slots)) * UNION_WORDS
+    )
+    return jnp.asarray(row)
 
 
-class GatheredRows(NamedTuple):
-    """A union chunk's gather: the pass's flat block table it was pinned
-    with, and the (nope, rope) rows of its positions, slot s's from row
-    s * union_slots, as the cache holds them."""
-
-    block_table: jax.Array
-    nope_rows: jax.Array
-    rope_rows: jax.Array
-
-
-class SelectedChunk(NamedTuple):
-    """A union chunk's top-k, union and gather call: the (T_c, top_k) top-k
-    of its tokens, its union and its gathered rows."""
-
-    indices: jax.Array
-    selection: UnionSelection
-    gathered: GatheredRows
-
-
-class UnionPass(NamedTuple):
-    """The operands every union chunk of a call shares: the queries, the
-    gather's view of the cache and the union table of the num_chunks chunks
-    of num_slots slots. Each kernel reads its chunk's part itself."""
-
-    q_nope: jax.Array
-    q_pe: jax.Array
-    cache: SplitCache
-    table: jax.Array
-    num_chunks: int
-    num_slots: int
-    top_k: int
-    sm_scale: float
-    kv_scale: jax.Array
-    max_seqlen_k: int
-    force_replay: bool
-
-    @property
-    def num_slabs(self) -> int:
-        return bitmap_slabs(UNION_TOKENS * self.top_k)
-
-    @property
-    def union_shape(self) -> UnionShape:
-        return UnionShape(
-            num_tokens=self.q_nope.shape[0],
-            union_tokens=UNION_TOKENS,
-            union_slots=self.cache.top_k,
-            num_slabs=self.num_slabs,
-            max_seqlen_k=self.max_seqlen_k,
-            num_slots=self.num_slots,
-        )
-
-    def queries(self, anchor: object) -> tuple[jax.Array, jax.Array]:
-        """(q_nope, q_pe heads minor) as the union attention reads them,
-        computed after anchor if one is given."""
-        q_nope, q_pe = self.q_nope, self.q_pe
-        if anchor is not None:
-            q_nope, q_pe = after((q_nope, q_pe), anchor)
-        return q_nope, jnp.swapaxes(q_pe, 1, 2)
-
-    def chunk_row(self, chunk: int) -> jax.Array:
-        """The union kernel's (UNION_WORDS,) row naming chunk's block of the
-        table, a constant."""
-        row = np.zeros(UNION_WORDS, np.int32)
-        block_words = (1 + padded_union_slots(self.num_slots)) * UNION_WORDS
-        row[CHUNK_BLOCK_WORD] = chunk * block_words
-        return jnp.asarray(row)
-
-    def select(
-        self,
-        chunk: int,
-        indices: jax.Array,
-        previous_indices: jax.Array,
-        anchor: object,
-    ) -> UnionSelection:
-        """The union of chunk's unions on the SparseCores, launched after
-        anchor if one is given; indices and previous_indices hold the rows
-        the chunk's union rows name."""
-        table = self.table
-        if anchor is not None:
-            table = after(table, anchor)
-        outputs = unite_chunk(
-            indices,
-            previous_indices,
-            table,
-            self.chunk_row(chunk),
-            shape=self.union_shape,
-        )
-        return UnionSelection(table, *outputs)
-
-    def select_and_gather(
-        self,
-        chunk: int,
-        scores: jax.Array,
-        row_lengths: jax.Array,
-        previous_indices: jax.Array | None,
-        anchor: object,
-    ) -> SelectedChunk:
-        """The top-k of chunk's tokens from their flat scores and
-        row_lengths, the union of chunk's unions from it and the gather of
-        their positions in one SparseCore call, launched after anchor if one
-        is given. previous_indices: the chunk before's top-k, which its
-        union rows name before the chunk's first token; None for the first
-        chunk, whose unions start in its tokens."""
-        table = self.table
-        if anchor is not None:
-            table = after(table, anchor)
-        num_tokens = scores.shape[0]
-        if previous_indices is None:
-            previous_indices = lax.empty((num_tokens, self.top_k), jnp.int32)
-        # Note (david): a top-k whose subcores share a row, of fewer rows than
-        # workers, hangs the gather that reuses its VMEM, so the call's top-k
-        # selects a row or more a worker: empty rows after the chunk's.
-        num_padding = max(num_union_workers() - num_tokens, 0)
-        scores = jnp.pad(scores, ((0, num_padding), (0, 0), (0, 0)))
-        row_lengths = jnp.pad(row_lengths, (0, num_padding))
-        geometry = topk.flat_topk_geometry(
-            scores, row_lengths, self.top_k, sparse_core_vmem_words()
-        )
-        cache = self.cache
-        indices, *union_outputs, nope_rows, rope_rows, _ = (
-            topk_union_gather_chunk(
-                row_lengths,
-                scores,
-                previous_indices,
-                table,
-                self.chunk_row(chunk),
-                cache.block_table,
-                cache.nope_cache,
-                cache.rope_cache,
-                geometry=geometry,
-                shape=self.union_shape,
-                page_size=cache.page_size,
-                pages_per_seq=cache.pages_per_seq,
-            )
-        )
-        return SelectedChunk(
-            indices[:num_tokens],
-            UnionSelection(table, *union_outputs),
-            GatheredRows(cache.block_table, nope_rows, rope_rows),
-        )
-
-    def gather(self, selection: UnionSelection, anchor: object) -> GatheredRows:
-        """The gather of the selection's positions on the SparseCores, the
-        slots past its unions skipped, launched after anchor if one is
-        given."""
-        # Note (david): the pass's flat block table is its own, so its pin
-        # leaves the call's block table to the other routes.
-        cache = self.cache
-        if anchor is not None:
-            cache = cache._replace(block_table=after(cache.block_table, anchor))
-        nope_rows, rope_rows, _ = gather_chunk_rows(
-            selection.gather_row,
-            selection.positions,
-            selection.meta,
-            num_tokens=self.num_slots,
-            writes_cache_rows=True,
-            **cache._asdict(),
-        )
-        return GatheredRows(cache.block_table, nope_rows, rope_rows)
-
-    def attend(
-        self,
-        selection: UnionSelection,
-        gathered: GatheredRows,
-        queries: tuple[jax.Array, jax.Array],
-        out: jax.Array,
-        anchor: object,
-    ) -> jax.Array:
-        """out with the rows of the selection's tokens written in place: the
-        union attention over the gathered rows, after anchor if one is
-        given."""
-        if anchor is not None:
-            out = after(out, anchor)
-        # Note (deepolar): the explicit MXU pipeline keeps its scores and
-        # P @ V in MXU accumulators, which v7x has and v6e does not.
-        if pltpu.get_tpu_info().num_accumulators:
-            union_attention = dsa_union_attention_pallas
-        else:
-            union_attention = dsa_union_attention_vmem_pallas
-        return union_attention(
-            *queries,
-            gathered.nope_rows,
-            gathered.rope_rows.reshape(-1, NOPE_WORDS),
-            selection.bitmap,
-            selection.schedule,
-            self.kv_scale,
-            union_tokens=UNION_TOKENS,
-            num_unions=self.num_slots,
-            sm_scale=self.sm_scale,
-            num_slabs=self.num_slabs,
-            previous_out=out,
-            force_replay=self.force_replay,
-        )
-
-
-def union_pass(
+def union_attention(
     q_nope: jax.Array,
     q_pe: jax.Array,
     nope_cache: jax.Array,
     rope_cache: jax.Array,
     block_table: jax.Array,
-    unions: TokenUnions,
-    starts: list[int],
-    chunk_tokens: int,
+    unions: UnionColumns,
+    out: jax.Array,
     *,
-    index_starts: list[int],
+    num_tokens: int,
+    chunk_tokens: int,
     num_slots: int,
     top_k: int,
     sm_scale: float,
     kv_scale: jax.Array,
     max_seqlen_k: int,
+    topk_indices: jax.Array | None,
+    score_chunk: ScoreChunk | None,
     force_replay: bool = False,
-) -> UnionPass:
-    """The union chunks of the token chunks of chunk_tokens from starts:
-    chunk c's window runs from chunk c - 1's end to its own, and its index
-    rows count from the token index_starts[c]; the kernels read top_k up to
-    whole chunks. force_replay: the union attention replays every union."""
-    top_k = whole_chunk_slots(top_k)
+) -> tuple[jax.Array, jax.Array]:
+    """Write union requests into out and return the whole batch's selections.
+
+    Each union belongs to the chunk containing its last token. Given indices
+    are relative to the batch; fused top-k reads this chunk and its predecessor.
+    """
+    starts = chunk_starts(q_nope.shape[0], chunk_tokens)
+    num_chunks = len(starts)
     ends = [first + chunk_tokens for first in starts]
-    windows, num_unions = window_unions(
+    windows, counts = window_unions(
         unions, list(zip([0] + ends[:-1], ends)), num_slots
     )
-    cache = split_cache(nope_cache, rope_cache, block_table, union_slots(top_k))
-    return UnionPass(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        cache=cache,
-        table=union_table(
-            windows, num_unions, index_starts, cache.pages_per_seq
-        ),
-        num_chunks=len(starts),
-        num_slots=num_slots,
-        top_k=top_k,
-        sm_scale=sm_scale,
-        kv_scale=jnp.asarray(kv_scale, jnp.float32).reshape(1),
+    pages = padded_block_table(block_table)
+    index_starts = starts if topk_indices is None else [0] * num_chunks
+    table = union_table(windows, counts, index_starts, pages.shape[1])
+    top_k = whole_chunk_slots(top_k)
+    shape = UnionShape(
+        num_tokens=q_nope.shape[0],
+        union_tokens=UNION_TOKENS,
+        union_slots=union_slots(top_k),
+        num_slabs=bitmap_slabs(UNION_TOKENS * top_k),
         max_seqlen_k=max_seqlen_k,
-        force_replay=force_replay,
+        num_slots=num_slots,
     )
+    # v7x keeps QK and PV in MXU accumulators; v6e stages them in VMEM.
+    if pltpu.get_tpu_info().num_accumulators:
+        kernel = dsa_union_attention_pallas
+    else:
+        kernel = dsa_union_attention_vmem_pallas
+    scale = jnp.asarray(kv_scale, jnp.float32).reshape(1)
 
-
-def attend_given(
-    unions: UnionPass, indices: jax.Array, out: jax.Array
-) -> jax.Array:
-    """out with the unions' rows written in place, from the (T, top_k)
-    indices of every token. The queries' layout copies run under gather 0;
-    gather c + 1 and union c + 2 launch before attention c and run under
-    it."""
-    indices = slot_indices(indices, unions.top_k)
-    num_chunks = unions.num_chunks
-    selections, gathered = [None] * num_chunks, [None] * num_chunks
-
-    def unite(chunk, anchor):
-        selections[chunk] = unions.select(chunk, indices, indices, anchor)
-
-    def gather(chunk, anchor):
-        gathered[chunk] = unions.gather(selections[chunk], anchor)
-
-    unite(0, None)
-    if num_chunks > 1:
-        unite(1, None)
-    gather(0, selections[0].meta)
-    step = queries = unions.queries(gathered[0].block_table)
-    for chunk in range(num_chunks):
-        launched = []
-        if chunk + 1 < num_chunks:
-            gather(chunk + 1, step)
-            launched += [
-                selections[chunk + 1].meta,
-                gathered[chunk + 1].block_table,
-            ]
-        if chunk + 2 < num_chunks:
-            unite(chunk + 2, step)
-            launched.append(selections[chunk + 2].table)
-        out = unions.attend(
-            selections[chunk],
-            gathered[chunk],
-            queries,
-            out,
-            (step, launched),
+    def attend(
+        queries, nope_rows, rope_rows, bitmap, schedule, previous, anchor
+    ):
+        return kernel(
+            *queries,
+            nope_rows,
+            rope_rows.reshape(-1, NOPE_WORDS),
+            bitmap,
+            schedule,
+            scale,
+            union_tokens=UNION_TOKENS,
+            num_unions=num_slots,
+            sm_scale=sm_scale,
+            num_slabs=shape.num_slabs,
+            previous_out=after(previous, anchor),
+            force_replay=force_replay,
         )
-        step = out
-    return out
+
+    if topk_indices is not None:
+        # Launch gather c + 1 and union c + 2 before attending c. Pin their
+        # inputs, not their outputs, so the attention need not wait for them.
+        indices = slot_indices(topk_indices, top_k)
+
+        def unite(chunk, anchor):
+            pinned = table if anchor is None else after(table, anchor)
+            selection = unite_chunk(
+                indices,
+                indices,
+                pinned,
+                chunk_row(chunk, num_slots),
+                shape=shape,
+            )
+            return selection, pinned
+
+        def gather(selection, anchor):
+            positions, meta, bitmap, schedule, row = selection
+            pinned = after(pages, meta if anchor is None else anchor)
+            nope, rope, _ = gather_rows(
+                row,
+                positions,
+                meta,
+                pinned,
+                nope_cache,
+                rope_cache,
+                num_tokens=num_slots,
+                num_slots=shape.union_slots,
+                writes_cache_rows=True,
+            )
+            return (nope, rope, bitmap, schedule), (meta, pinned)
+
+        first, _ = unite(0, None)
+        upcoming = unite(1, None)[0] if num_chunks > 1 else None
+        current, (_, first_pages) = gather(first, None)
+        q, pe = after((q_nope, q_pe), first_pages)
+        step = queries = (q, jnp.swapaxes(pe, 1, 2))
+        for chunk in range(1, num_chunks):
+            following, launched = gather(upcoming, step)
+            if chunk + 1 < num_chunks:
+                upcoming, pinned = unite(chunk + 1, step)
+                launched = (*launched, pinned)
+            step = out = attend(queries, *current, out, (step, launched))
+            current = following
+        return attend(queries, *current, out, step), topk_indices
+
+    # An off-boundary union may start in the previous chunk, never earlier.
+    if num_chunks > 2 and chunk_tokens < UNION_TOKENS:
+        raise ValueError(
+            f"Fused union requires chunk_tokens >= {UNION_TOKENS} for more"
+            f" than two chunks; got {chunk_tokens}."
+        )
+    lag = min(ATTEND_LAG, num_chunks - 1)
+    scored = []
+    selected = []
+    padding = max(num_union_workers() - chunk_tokens, 0)
+
+    def score(first, anchor):
+        scores, lengths = score_chunk(first, chunk_tokens, anchor)
+        scored.append((scores, lengths))
+        return scores
+
+    def select_and_gather(chunk, anchor):
+        previous = (
+            selected[-1]
+            if chunk
+            else lax.empty((chunk_tokens, top_k), jnp.int32)
+        )
+        # The fused top-k must not split one row across subcores: the
+        # following gather reuses its VMEM. Give every worker at least one row.
+        scores, lengths = scored[chunk]
+        logits = jnp.pad(scores, ((0, padding), (0, 0), (0, 0)))
+        valid = jnp.pad(lengths, (0, padding))
+        geometry = topk.flat_topk_geometry(
+            logits, valid, top_k, sparse_core_vmem_words()
+        )
+        indices, _, _, bitmap, schedule, _, nope, rope, _ = (
+            topk_union_gather_chunk(
+                valid,
+                logits,
+                previous,
+                table if anchor is None else after(table, anchor),
+                chunk_row(chunk, num_slots),
+                pages.reshape(-1),
+                nope_cache.reshape(-1, NOPE_WORDS),
+                rope_cache.reshape(-1, ROPE_WORDS),
+                geometry=geometry,
+                shape=shape,
+                page_size=nope_cache.shape[1],
+                pages_per_seq=pages.shape[1],
+            )
+        )
+        selected.append(indices[:chunk_tokens])
+        return nope, rope, bitmap, schedule
+
+    # Warm up, then launch selection c + 1 and score c + lag before MLA c.
+    step = score(starts[0], None)
+    current = select_and_gather(0, None)
+    for first in starts[1 : lag + 1]:
+        step = score(first, step)
+    q, pe = after((q_nope, q_pe), step)
+    step = queries = (q, jnp.swapaxes(pe, 1, 2))
+    for chunk in range(num_chunks):
+        following = (
+            select_and_gather(chunk + 1, step)
+            if chunk + 1 < num_chunks
+            else None
+        )
+        later = chunk + lag
+        if chunk > 0 and later < num_chunks:
+            step = score(starts[later], step)
+        step = out = attend(queries, *current, out, step)
+        current = following
+    # Reading the selections earlier would wait for the SparseCore launches.
+    return out, assemble_indices(
+        list(zip(starts, after(selected, out))), num_tokens
+    )
