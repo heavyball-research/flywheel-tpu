@@ -19,8 +19,8 @@
 [heavyball-research](https://github.com/heavyball-research). It implements
 softmax attention (MHA and MQA/GQA) behind flash-attn's API, the fused
 linear attention layers of hybrid models (GDN and KDA), DeepSeek sparse
-attention (DSA), and the routed experts of MoE layers as one fused MLP
-kernel, on TPU v6e and v7x.
+attention (DSA and CSA2), and the routed experts of MoE layers as one fused
+MLP kernel, on TPU v6e and v7x.
 
 ## Why FlyWheel?
 
@@ -68,6 +68,11 @@ kernel, on TPU v6e and v7x.
 - **Shared selections**: `dsa_indices` and `dsa_attention_from_indices` split
   a layer into selection and attention, for models whose layers share
   indices; all three live in `flywheel_tpu.sparse_attention.dsa.attention`
+- **CSA2** (v7x only): `csa2_attention` runs DeepSeek-V4.1's compressed
+  sparse attention, where each token attends its selected fp8 records, a
+  sliding window and a per-head sink; the SparseCore gathers one chunk's
+  records while the TensorCore attends the chunk before. It lives in
+  `flywheel_tpu.sparse_attention.csa2.attention`
 
 ### Linear Attention
 - **Fused GDN and KDA**: causal conv1d + silu and the chunked delta rule in
@@ -158,8 +163,9 @@ Off TPU, pass `interpret=True` to run the Pallas TPU interpreter.
 
 ### Documentation
 
-- [API reference](docs/api.md): every argument of the softmax and linear
-  attention and MoE kernels, and where the layouts differ from flash-attn's
+- [API reference](docs/api.md): every argument of the softmax, sparse and
+  linear attention and MoE kernels, and where the layouts differ from
+  flash-attn's
 - [Benchmarks](docs/benchmarks.md) on v6e, and the [v7x results](docs/v7x.md)
 - [End-to-end evaluation](docs/e2e_evaluation.md): reproduce the paper's
   RULER, BABILong and Video-MME results with vLLM
