@@ -61,6 +61,7 @@ from flywheel_tpu.sparse_attention.common.gather import (
     ROW_WORDS,
     SEM_ROWS,
     TABLE_GRANULE,
+    TABLE_OFFSET,
     UNUSED_INDEX,
     SecondStream,
     TokenRows,
@@ -396,6 +397,228 @@ def ring_pages(ring, records) -> jax.Array:
     return lax.shift_right_logical(records + page_records - 1, ring.page_shift)
 
 
+# A scalar FP32 scale read transfers a full 32-byte granule. Adjacent IDs
+# in the same granule can share one read without reordering any KV rows.
+SCALES_PER_LINE = TABLE_GRANULE
+SCALE_LINE_SHIFT = SCALES_PER_LINE.bit_length() - 1
+
+
+class VerifyStream(NamedTuple):
+    """Private boundaries and scales; small batches share the page table."""
+
+    batch: int
+    shared_table_words: int
+    num_outputs = 1
+    # Output scale, line ID, VMEM offset and the fetched line.
+    words_per_slot = 3 + SCALES_PER_LINE
+
+    @property
+    def start_words(self):
+        return pl.cdiv(self.batch + 1, META_WORDS) * META_WORDS
+
+    @property
+    def fixed_words(self):
+        workers = pltpu.get_tpu_info().sparse_core.num_subcores
+        return self.start_words + pl.cdiv(self.shared_table_words, workers)
+
+    def out_types(self, num_slots):
+        return (jax.ShapeDtypeStruct((num_slots,), SCALE_DTYPE),)
+
+    def scratch_types(self, num_buffers, chunk_slots):
+        scratch = (
+            pltpu.VMEM((num_buffers, chunk_slots), SCALE_DTYPE),
+            pltpu.VMEM((num_buffers, chunk_slots), jnp.int32),
+            pltpu.VMEM((num_buffers, chunk_slots), jnp.int32),
+            pltpu.VMEM(
+                (num_buffers, chunk_slots, SCALES_PER_LINE), SCALE_DTYPE
+            ),
+            pltpu.VMEM((self.start_words,), jnp.int32),
+        )
+        if self.shared_table_words:
+            scratch += (
+                pltpu.VMEM_SHARED((self.shared_table_words,), jnp.int32),
+            )
+        return scratch
+
+    def bind(self, cache_hbm, outputs, scratch):
+        return VerifyRows(cache_hbm, *outputs, *scratch, batch=self.batch)
+
+
+class VerifyRows(SecondStream):
+    """Resolve requests on each subcore and write scales in TensorCore order."""
+
+    fixed_slots = True
+
+    def __init__(
+        self,
+        cache,
+        out,
+        buffer,
+        line_ids,
+        offsets,
+        lines,
+        starts,
+        tables=None,
+        *,
+        batch,
+    ):
+        self.cache, self.out, self.buffer = cache, out, buffer
+        self.line_ids, self.offsets, self.lines = line_ids, offsets, lines
+        self.starts, self.tables, self.batch = starts, tables, batch
+
+    def prime_verify(self, ring, rows, first_index, num_local):
+        """Start independent reads before looking up the first request."""
+        # Retire the prefix before slot zero issues its first record read.
+        prefix = pltpu.make_async_copy(
+            ring.refs.token_meta_hbm,
+            self.starts.at[pl.ds(0, self.batch + 1)],
+            ring.refs.sems.at[SEM_ROWS, 0],
+        )
+        prefix.start()
+        if self.tables is not None:
+            workers = pltpu.get_tpu_info().sparse_core.num_subcores
+            assert self.tables.shape[0] % (workers * TABLE_GRANULE) == 0
+            words = self.tables.shape[0] // workers
+            segment = pl.ds(lax.axis_index("subcore") * words, words)
+            table = pltpu.make_async_copy(
+                ring.refs.block_table_hbm.at[segment],
+                self.tables.at[segment],
+                rows.table_sem,
+            )
+            table.start()
+        pl.when(num_local > 0)(first_index.start)
+        prefix.wait()
+        if self.tables is not None:
+            table.wait()
+            plsc.subcore_barrier()
+
+    def load_token_rows(self, ring, token, rows, pages_per_seq):
+        lanes = ring.num_lanes
+        # The first boundary is zero. Count past ends, including empty
+        # requests; the batch index itself labels the padding tokens.
+        request = jnp.int32(-1)
+        for col in range(0, self.starts.shape[0], lanes):
+            ends = self.starts[pl.ds(col, lanes)]
+            past = (ends <= token) & (col + jnp.arange(lanes) <= self.batch)
+            request += jnp.sum(jnp.where(past, 1, 0), dtype=jnp.int32)
+        # A request row is split into runs of 128 entries in an 8x128
+        # tile, one sublane per request. Keep that physical order.
+        page = (request // NUM_SUBLANES) * (pages_per_seq * NUM_SUBLANES)
+        page += (request & (NUM_SUBLANES - 1)) * NUM_LANES
+        # All chunks are present. Only the exclusive limit is used by
+        # the lane mask, so keep it in vector form across the whole token.
+        end = jnp.where(
+            request < self.batch, pages_per_seq << ring.page_shift, 0
+        )
+        rows.meta[pl.ds(0, lanes)] = jnp.full((lanes,), end)
+
+        # The source uses 8 x 128 tiles. Collect one sublane per tile
+        # into the private VMEM row used by the indexed loads.
+        @pl.when(
+            (request < self.batch) & (page != rows.table_state[TABLE_OFFSET])
+        )
+        def _stage():
+            source = (
+                ring.refs.block_table_hbm
+                if self.tables is None
+                else self.tables
+            )
+
+            def copy(first, count):
+                return pltpu.make_async_copy(
+                    source.at[pl.ds(page + first * NUM_SUBLANES, count)],
+                    rows.table.at[pl.ds(first, count)],
+                    rows.table_sem,
+                )
+
+            @pl.loop(0, pages_per_seq // NUM_LANES)
+            def _send(index):
+                copy(index * NUM_LANES, NUM_LANES).start()
+
+            # All strips share a semaphore. Wait once for their total size.
+            copy(0, pages_per_seq).wait()
+            rows.table_state[TABLE_OFFSET] = page
+
+    def prepare_indices(self, ring, slot, first_slot, index_at, meta, table):
+        """Issue independent page lookups before consuming their results."""
+        del first_slot
+        lanes = ring.num_lanes
+        # Verify's aligned table covers every slot. The exclusive upper
+        # bound is zero for padding; unsigned comparison also rejects -1.
+        limit = ring.meta_row(meta).astype(jnp.uint32)
+        indices = [
+            (lane, index_at(lane)) for lane in range(0, ring.chunk_slots, lanes)
+        ]
+        pending = []
+        for lane, index in indices:
+            valid = index.astype(jnp.uint32) < limit
+            entry = lax.shift_right_logical(index, ring.page_shift)
+            page = plsc.load_gather(table, [entry], mask=valid)
+            pending.append((lane, index, valid, page))
+        for lane, index, valid, page in pending:
+            ring.store_rows(slot, lane, index, valid, page)
+
+    def start_rows(self, ring, rows_copy, rows, slot):
+        """Issue KV first, then coalesce runs within each scale vector."""
+        rows_copy.start()
+        lanes = ring.num_lanes
+        positions = jnp.arange(lanes, dtype=jnp.int32)
+        records = ring.refs.row_vmem.at[slot]
+        pieces = []
+        for lane in range(0, ring.chunk_slots, lanes):
+            cols = pl.ds(lane, lanes)
+            row = ring.refs.row_vmem[slot, cols]
+            pieces.append((cols, row, positions + lane))
+
+        previous = [
+            plsc.load_gather(records, [(offset - 1) & (ring.chunk_slots - 1)])
+            for _, _, offset in pieces
+        ]
+        for (cols, row, offset), adjacent in zip(pieces, previous, strict=True):
+            # Signed shift preserves IGNORED_ROW (-1). The first lane
+            # always starts a run, even across a vector of identical IDs.
+            line = row >> SCALE_LINE_SHIFT
+            head = (positions == 0) | (line != (adjacent >> SCALE_LINE_SHIFT))
+            self.line_ids[slot, cols] = jnp.where(head, line, IGNORED_ROW)
+            # Only the head receives the DMA. Prefix max broadcasts its
+            # VMEM base to the tail; each lane keeps its own word offset.
+            base = jnp.where(head, offset << SCALE_LINE_SHIFT, 0)
+            source = plsc.cummax(base.astype(jnp.uint32)).astype(jnp.int32)
+            self.offsets[slot, cols] = source | (row & (SCALES_PER_LINE - 1))
+
+    def gather_copy(self, rows, slot, sem):
+        ids = plsc.Indices(self.line_ids.at[slot], ignored_value=IGNORED_ROW)
+        return pltpu.make_async_copy(
+            self.cache.reshape(-1, SCALES_PER_LINE).at[ids],
+            self.lines.at[slot],
+            sem,
+        )
+
+    def prepare(self, ring, slot):
+        lines = self.lines.at[slot].reshape(-1)
+        pending = []
+        for offset in range(0, ring.chunk_slots, ring.num_lanes):
+            cols = pl.ds(offset, ring.num_lanes)
+            indices = self.offsets[slot, cols]
+            used = ring.refs.flag_vmem[slot, cols] == 0
+            value = plsc.load_gather(lines, [indices], mask=used)
+            pending.append((cols, used, value))
+        for cols, used, value in pending:
+            self.buffer[slot, cols] = jnp.where(used, value, 0.0)
+
+    def out_copies(self, ring, first_slot, slot, sem):
+        token = first_slot // RECORD_SLOTS
+        col = first_slot & (RECORD_SLOTS - 1)
+        offset = tiled_index_slot(token, col, RECORD_SLOTS)
+        return (
+            pltpu.make_async_copy(
+                self.buffer.at[slot],
+                self.out.at[pl.ds(offset, ring.chunk_slots)],
+                sem,
+            ),
+        )
+
+
 class SampledRows(ScaleRows):
     """Share one selected chunk per subcore, indexed by physical record row.
 
@@ -724,7 +947,7 @@ class SharedScaleRows(ScaleRows):
 
 
 def csa2_gather_pallas(
-    chunk_row: jax.Array,
+    chunk_row: jax.Array | None,
     *,
     indices: jax.Array,
     token_meta: jax.Array,
@@ -735,7 +958,7 @@ def csa2_gather_pallas(
     num_slots: int,
     page_records: int,
     pages_per_seq: int,
-    stream: ScaleStream,
+    stream: ScaleStream | VerifyStream,
 ) -> tuple[jax.Array, jax.Array]:
     """The gather's SparseCore call for num_tokens consecutive tokens, on
     GatherOperands' operands, with the static scale and record stream;
@@ -874,6 +1097,76 @@ def gather_operands(
         pages_per_seq=pages_per_seq,
         stream=stream,
     )
+
+
+def gather_verified(cache, scales, indices, pages, starts, page_size: int):
+    """Gather validated logical indices without changing the tiled layouts."""
+    tokens = indices.shape[0]
+    check_indices(indices, tokens)
+    if not tokens or tokens % NUM_SUBLANES or indices.shape[1] != RECORD_SLOTS:
+        raise ValueError("Expected 512 selection slots and whole token tiles")
+    if (
+        pages.ndim != 2
+        or min(pages.shape) == 0
+        or starts.shape != (pages.shape[0] + 1,)
+    ):
+        raise ValueError("Main KV pages and request boundaries disagree")
+    if page_size not in (128, 256):
+        raise ValueError("Expected 128 or 256 records in a main page")
+    if (
+        cache.ndim != 2
+        or cache.shape[1] != RECORD_WORDS
+        or cache.dtype != RECORD_DTYPE
+    ):
+        raise ValueError("The word pool must have 128 INT32 words per row")
+    if scales.shape != cache.shape[:1] or scales.dtype != SCALE_DTYPE:
+        raise ValueError("The pool must have one FP32 scale per row")
+    if pages.dtype != RECORD_DTYPE or starts.dtype != RECORD_DTYPE:
+        raise ValueError("Main pages and request boundaries must be INT32")
+    width = pages.shape[1]
+    padded_width = pl.cdiv(width, NUM_LANES) * NUM_LANES
+    pages = jnp.pad(pages, ((0, 0), (0, padded_width - width)))
+    token = jnp.arange(tokens, dtype=jnp.int32)
+    live = token < starts[-1]
+    # Overlap the page-table transfer with the request boundary read when
+    # each subcore contributes at most one row. Larger batches load just
+    # the requested rows to avoid duplicating the full table on every core.
+    sc = pltpu.get_tpu_info().sparse_core
+    requests = pl.cdiv(pages.shape[0], NUM_SUBLANES) * NUM_SUBLANES
+    share_table = (
+        requests <= sc.num_subcores
+        and padded_width <= CHUNK_SLOTS * RECORD_WORDS
+    )
+    stream = VerifyStream(
+        pages.shape[0], requests * padded_width if share_table else 0
+    )
+    # SparseCore can reshape a 2-D HBM ref into lines, but not a 1-D ref.
+    # A full page is a multiple of NUM_LANES, so this is a serving bitcast.
+    aligned = jnp.pad(scales, (0, -scales.shape[0] % NUM_LANES))
+    words, values = gather_chunk_records(
+        None,
+        indices=tiled_indices(indices),
+        token_meta=starts,
+        block_table=tiled_indices(pages),
+        record_cache=cache,
+        record_scales=aligned.reshape(-1, NUM_LANES),
+        num_tokens=tokens,
+        num_slots=RECORD_SLOTS,
+        page_records=page_size,
+        pages_per_seq=padded_width,
+        stream=stream,
+    )
+    counts = jnp.where(live, jnp.sum(indices >= 0, axis=1, dtype=jnp.int32), 0)
+    # Undo the view from VerifyRows.out_copies. On TPU this is a bitcast,
+    # not an extra HBM pass to convert [T * 512] to tiled [T, 512].
+    tiles = values.reshape(
+        tokens // NUM_SUBLANES,
+        RECORD_SLOTS // NUM_LANES,
+        NUM_SUBLANES,
+        NUM_LANES,
+    )
+    values = tiles.transpose(0, 2, 1, 3).reshape(tokens, RECORD_SLOTS)
+    return words.reshape(tokens, RECORD_SLOTS, RECORD_WORDS), values, counts
 
 
 def tiled_indices(indices: jax.Array) -> jax.Array:
