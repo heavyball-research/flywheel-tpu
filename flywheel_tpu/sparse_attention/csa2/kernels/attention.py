@@ -37,8 +37,9 @@ its SWA logits (log2 units), so a common shift of a token's logits and sink
 leaves every exp2 argument unchanged: p = exp2(logit - anchor), P = bf16(p
 * record scale) rounded once, an f32 denominator with exp2(sink - anchor),
 the output normalized after P @ V by 1 / denominator, which the softmax
-stores as lanes. Without main records the denominator lies in [1,
-TILE_ROWS + 1]. A record logit may exceed the anchor: a step with a token
+stores as lanes. Without main records the denominator sums the same bf16
+weights as PV, plus the f32 sink term, and lies in [1, TILE_ROWS + 1].
+A record logit may exceed the anchor: a step with a token
 whose denominator exceeds DEN_HIGH in a row is flagged and its tokens are
 recomputed after the stream with the row max over all keys (two passes).
 
@@ -145,6 +146,10 @@ LOOP_STEPS = 2
 # there, and slower with two runs a step or a tile per token at 64 heads.
 PV_LAG = 1
 LOGITS_PV_LAG = 2
+# For gathered prefill, issue the first PV block of each token in a group
+# before the second blocks. Forward the last two tokens' probabilities.
+PV_GROUP_TOKENS = 4
+PV_FORWARD_TOKENS = 2
 # Note (david): ring depths are powers of two so every slot index lowers to a
 # single-cycle bitmask instead of sdivrem.u32. Prefetch leads give 2-4 full
 # steps of HBM latency hiding so DMA waits never stall the VIF.
@@ -341,6 +346,7 @@ class Csa2KernelParams(NamedTuple):
     is_flat_q: bool = False
     caches_full_table: bool = False
     has_swa_pages: bool = True
+    use_prefill_schedule: bool = False
 
 
 FULL_TABLE_MAX_ENTRIES = 32768
@@ -401,6 +407,18 @@ class Csa2Refs(NamedTuple):
     bitmap_ring: jax.Array | None
     record_table_ring: jax.Array | None
     sems: jax.Array
+
+
+def grouped_pv_items(items: list) -> list:
+    """Issue PV block-major within each group, preserving per-token order."""
+    stride = RECORD_BLOCKS * PV_GROUP_TOKENS
+    assert len(items) % stride == 0
+    return [
+        items[first + token * RECORD_BLOCKS + block]
+        for first in range(0, len(items), stride)
+        for block in range(RECORD_BLOCKS)
+        for token in range(PV_GROUP_TOKENS)
+    ]
 
 
 def issue(items) -> None:
@@ -467,6 +485,11 @@ def exp2_in_lane0(logits: jax.Array) -> jax.Array:
     lane 0 only, so that a row's lane sum counts it once."""
     lane = lax.broadcasted_iota(jnp.int32, logits.shape, 1)
     return jnp.where(lane == 0, jnp.exp2(logits), 0.0)
+
+
+def swa_only_sum_terms(weights: jax.Array) -> jax.Array:
+    """Round each weight as for PV before any folding or f32 reduction."""
+    return weights.astype(jnp.bfloat16).astype(jnp.float32)
 
 
 def inverse_lanes(lanes: jax.Array) -> jax.Array:
@@ -679,6 +702,9 @@ class Csa2Kernel:
         pages the record pages and table windows."""
         params, refs = self.params, self.refs
         self.has_main = params.main != MAIN_NONE
+        self.use_grouped_pv = (
+            params.main == MAIN_KEYS and params.use_prefill_schedule
+        )
         if self.is_paged_qp:
             self.tail_count = 0
         elif self.is_paged:
@@ -1822,26 +1848,26 @@ class Csa2Kernel:
             ))
         return items
 
-    def record_pv_items(self, index, yset, parity: int, tiles=None) -> list:
-        """The P @ V of step index's main records, record block m on MXU m."""
+    def record_pv_items(
+        self, index, yset, parity: int, tiles=None, forwarded=None
+    ) -> list:
+        """Main P @ V, with optional same-step probabilities by token."""
         key_slot = self.pg_key_slot(index)
         tile_indices = range(self.record_tiles) if tiles is None else tiles
         tail_start = self.params.group - self.tail_count
+
+        def probability(token, block):
+            if forwarded is not None and token in forwarded:
+                return forwarded[token][block]
+            ref = self.p_main_nd if token < tail_start else self.refs.p_main
+            return ref[parity, token, :, pl.ds(block * MXU_TILE, MXU_TILE)]
+
         items = []
         for record_tile in tile_indices:
             for block in range(RECORD_BLOCKS):
                 matmuls = [
                     (
-                        functools.partial(
-                            lambda t, b, ref: ref[
-                                parity, t, :, pl.ds(b * MXU_TILE, MXU_TILE)
-                            ],
-                            token,
-                            block,
-                            self.p_main_nd
-                            if token < tail_start
-                            else self.refs.p_main,
-                        ),
+                        functools.partial(probability, token, block),
                         yset[0][token],
                         None,
                         yset[1][token],
@@ -2039,6 +2065,8 @@ class Csa2Kernel:
         anchor = jnp.maximum(sink, logits.max(axis=1, keepdims=True))
         p = jnp.exp2(logits - lane_tiles(anchor, SWA_LANE_TILES))
         refs.p_swa[parity, token] = p.astype(jnp.bfloat16)
+        if not self.has_main:
+            p = swa_only_sum_terms(p)
         sums = p[:, :NUM_LANES] + p[:, NUM_LANES:]
         if self.has_main:
             refs.part_sum[parity, token] = sums
@@ -2088,7 +2116,7 @@ class Csa2Kernel:
             refs.part_sum[parity, token] = p_folded
             refs.anchors[parity, token] = anchor
         else:
-            refs.inv_den[parity, token] = p_folded
+            refs.inv_den[parity, token] = swa_only_sum_terms(p_folded)
         return sink - anchor, p_folded
 
     def swa_softmax_step(self, view, parity: int, xset) -> None:
@@ -2168,6 +2196,7 @@ class Csa2Kernel:
         xset,
         sink_exp,
         step_flag=None,
+        forward_to=None,
     ):
         """The token's main scores into P and 1 / den, tiled per MXU/128-lane
         strip to cut peak live registers 4x; folds its (1, 128) row-reduced
@@ -2199,6 +2228,7 @@ class Csa2Kernel:
         )
         for m in range(NUM_MXUS):
             scores_m = scores_pair[m]
+            strips = []
             for sub in range(2):
                 tile_idx = m * 2 + sub
                 s_tile = scale_tiles[tile_idx]
@@ -2209,9 +2239,15 @@ class Csa2Kernel:
                     jnp.where(is_used, sc * factor + neg_anchor, -jnp.inf)
                 )
                 lanes = lanes + p_tile
-                refs.p_main[
-                    parity, token, :, pl.ds(tile_idx * NUM_LANES, NUM_LANES)
-                ] = (p_tile * s_tile).astype(jnp.bfloat16)
+                part = (p_tile * s_tile).astype(jnp.bfloat16)
+                if forward_to is not None:
+                    strips.append(part)
+                else:
+                    refs.p_main[
+                        parity, token, :, pl.ds(tile_idx * NUM_LANES, NUM_LANES)
+                    ] = part
+            if forward_to is not None:
+                forward_to.append(jnp.concatenate(strips, axis=1))
         inverse = inverse_lanes(lanes)
         refs.inv_den[parity, token] = inverse
         tok_flag = jnp.where(inverse >= 1.0 / DEN_HIGH, 0.0, 1.0).max(
@@ -2783,7 +2819,9 @@ class Csa2Kernel:
                     need_mask,
                 )
 
-    def finish_tail_main(self, prev_index, previous, prev_parity: int, yset):
+    def finish_tail_main(
+        self, prev_index, previous, prev_parity: int, yset, forwarded=None
+    ):
         """Finishes the last tail_count tokens' main_softmax of prev_index and
         stores its step flag (and starts paged writeback if enabled)."""
         group = self.params.group
@@ -2802,6 +2840,7 @@ class Csa2Kernel:
                 yset,
                 sink_exp,
                 step_flag,
+                forward_to=None if forwarded is None else forwarded.get(token),
             )
         if step_flag is not None:
             self.store_flags(prev_index, step_flag)
@@ -2818,6 +2857,11 @@ class Csa2Kernel:
         xset, yset = self.sets[parity], self.sets[1 - parity]
         group = self.params.group
         main_sm_count = group - self.tail_count
+        # Build the PV thunks now. finish_tail_main fills these lists before
+        # run_item reads them. Fill and drain use the regular VMEM path.
+        forwarded = None
+        if self.use_grouped_pv and previous is not None:
+            forwarded = {t: [] for t in range(group - PV_FORWARD_TOKENS, group)}
         self.cur_q_slot_ref = self.bind_q_slot(index)
         self.cur_out_slot_ref = (
             self.bind_out_slot(index - 1) if previous is not None else None
@@ -2884,13 +2928,17 @@ class Csa2Kernel:
             ) + interleaved
         else:
             rec_pv = (
-                self.record_pv_items(index - 1, yset, 1 - parity)
+                self.record_pv_items(
+                    index - 1, yset, 1 - parity, forwarded=forwarded
+                )
                 if previous is not None
                 else []
             )
             qk_toks = [
                 self.main_qk_items(index, view, t, xset) for t in range(group)
             ]
+            if self.use_grouped_pv:
+                rec_pv = grouped_pv_items(rec_pv)
             all_items = (
                 (swa_pv + swa_qk if swa_pv_first else swa_qk + swa_pv)
                 + rec_pv
@@ -2967,7 +3015,9 @@ class Csa2Kernel:
         cursor = 0
         if swa_pv_first:
             if previous is not None:
-                self.finish_tail_main(index - 1, previous, 1 - parity, yset)
+                self.finish_tail_main(
+                    index - 1, previous, 1 - parity, yset, forwarded=forwarded
+                )
             for _ in range(len(swa_front)):
                 run_item(cursor)
                 cursor += 1
@@ -3358,7 +3408,7 @@ class Csa2Kernel:
             self.refs.p_swa[parity, t] = jnp.concatenate(
                 [p_lo, p_hi], axis=1
             ).astype(jnp.bfloat16)
-            self.refs.inv_den[parity, t] = pf
+            self.refs.inv_den[parity, t] = swa_only_sum_terms(pf)
             diff = sink - anchor
             packed_sink = (
                 diff
@@ -3457,7 +3507,7 @@ class Csa2Kernel:
                         sink, logits.max(axis=1, keepdims=True)
                     )
                     pf = jnp.exp2(logits - anchor)
-                    self.refs.inv_den[1 - parity, t] = pf
+                    self.refs.inv_den[1 - parity, t] = swa_only_sum_terms(pf)
                     diff = sink - anchor
                     packed_sink = (
                         diff

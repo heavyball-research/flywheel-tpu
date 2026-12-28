@@ -1010,12 +1010,19 @@ WINDOW_PARAMS = [
         for ratio in (0, 2)
     ),
 ]
-# The selection cells whose gathered records the reuse test replays: a small,
-# a medium and a large batch.
+# The selection cells whose gathered records the reuse test replays.
 GATHERED_PARAMS = [
     length_params()[0],
     length_params(compress_ratio=1, top_k=TOP_KS[1])[1],
     length_params()[2],
+    # A full prefill bucket with a sparse request crossing the former
+    # chunk boundary, a masked-dense request and partial final steps.
+    Csa2Param(
+        q_lens=(513, 9) + (0,) * 14,
+        kv_lens=(4096, 256) + (0,) * 14,
+        padded_tokens=2048 - 513 - 9,
+        name="prefill_gather_reuse",
+    ),
 ]
 # Note (david): a serving decode batch: DECODE_BATCH requests and no padding
 # rows (T = B, a tile per token), with a selection, so that the call is cut

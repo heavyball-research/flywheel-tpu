@@ -43,6 +43,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.sparse_attention.csa2 import attention as attention_module
 from flywheel_tpu.sparse_attention.csa2 import gather as csa2_gather
@@ -162,12 +163,16 @@ def grid(params: list[Csa2Param], is_always_run: bool = False) -> list:
     return list(cells.values())
 
 
-@functools.partial(jax.jit, static_argnames="chunk_tokens")
-def gather_in_chunks(selection, cu_q_lens, kv_lens, *, chunk_tokens: int):
+@functools.partial(jax.jit, static_argnames=("chunk_tokens", "sampled"))
+def gather_in_chunks(
+    selection, cu_q_lens, kv_lens, *, chunk_tokens: int, sampled: bool = False
+):
     """Every token's gathered (words, scales), chunk after chunk of
     chunk_tokens tokens, each chunk's gather after a poison of the
     SparseCore VMEM."""
-    operands = gather_operands(selection, cu_q_lens, kv_lens, chunk_tokens)
+    operands = gather_operands(
+        selection, cu_q_lens, kv_lens, chunk_tokens, sampled=sampled
+    )
     num_tokens = selection.topk_indices.shape[0]
     words, scales, num_covered = [], [], 0
     for first in chunk_starts(num_tokens, chunk_tokens):
@@ -247,6 +252,38 @@ def run_gather(case: Csa2Case, block_table: np.ndarray, chunk_tokens=None):
 def test_csa2_gather(param):
     case = make_csa2_case(param)
     check_gathered(case, *run_gather(case, case.selection.block_table))
+
+
+@pytest.mark.skipif(
+    pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X,
+    reason="The sampled prefill ring is specific to TPU7x.",
+)
+def test_csa2_sampled_prefill():
+    """Identical logical IDs in different requests, both scale paths,
+    unused sample lanes and entire subcores with only padding."""
+    param = Csa2Param(
+        q_lens=(192, 0, 192, 128) + (0,) * 12,
+        kv_lens=(63488, 0, 66048, 4096) + (0,) * 12,
+        padded_tokens=2048 - 512,
+        record_lens_zero_stride=137,
+        top_k=385,
+    )
+    case = make_csa2_case(param)
+    selection = case.selection._replace(
+        block_table=case.selection.block_table[:, :768]
+    )
+    ids = selection.topk_indices
+    ids[:512] = np.arange(param.top_k, dtype=np.int32)
+    ids[:512, ::31] = -1
+    ids[:512, 1::31] = selection.record_lens[:512, None]
+    words, scales = gather_in_chunks(
+        Csa2Selection(*selection.operands()),
+        jnp.asarray(case.cu_q_lens),
+        jnp.asarray(case.kv_lens),
+        chunk_tokens=ids.shape[0],
+        sampled=True,
+    )
+    check_gathered(case, np.asarray(words), np.asarray(scales))
 
 
 @pytest.mark.parametrize(

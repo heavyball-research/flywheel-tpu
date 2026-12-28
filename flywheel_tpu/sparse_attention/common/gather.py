@@ -190,10 +190,20 @@ class SecondStream:
         """Runs at the ring's reset."""
 
     def call_prologue(
-        self, ring: "GatherRing", rows: "TokenRows", chunk_row, pages_per_seq
+        self,
+        ring: "GatherRing",
+        rows: "TokenRows",
+        chunk_row,
+        pages_per_seq,
+        indices_hbm,
+        first_chunk,
     ) -> None:
-        """Runs once a call on every worker before its ring, chunk_row the
-        call's chunk row as a vector."""
+        """Runs before the ring, even on workers with no active chunks."""
+
+    def primary_rows(self, rows, slot):
+        """Indices for the primary HBM read; the second stream keeps rows."""
+        del slot
+        return rows
 
     def start_rows(self, ring: "GatherRing", rows_copy, rows, slot) -> None:
         """Starts the chunk's primary rows into buffer slot, by default
@@ -442,6 +452,12 @@ class GatherRing:
         )
 
     def load_token(self, token, rows: TokenRows, pages_per_seq: int) -> None:
+        self.load_token_rows(token, rows, pages_per_seq)
+        self.stream.load_token(self, rows)
+
+    def load_token_rows(
+        self, token, rows: TokenRows, pages_per_seq: int
+    ) -> None:
         """Loads the token's metadata row, and its request's table entries
         through the page of the last entry its used slots may name."""
         pltpu.sync_copy(self.refs.token_meta_hbm.at[token], rows.meta)
@@ -449,7 +465,6 @@ class GatherRing:
         self.load_table(
             rows, meta[META_TABLE_OFFSET], meta[META_POSITION], pages_per_seq
         )
-        self.stream.load_token(self, rows)
 
     def load_table(self, rows: TokenRows, offset, bound, pages_per_seq: int):
         """Loads the pieces of the table entries of the request at table
@@ -500,7 +515,7 @@ class GatherRing:
         refs = self.refs
         rows = plsc.Indices(refs.row_vmem.at[slot], ignored_value=IGNORED_ROW)
         rows_copy = pltpu.make_async_copy(
-            refs.rows_cache_hbm.at[rows],
+            refs.rows_cache_hbm.at[self.stream.primary_rows(rows, slot)],
             refs.rows_buffer.at[slot],
             refs.sems.at[SEM_ROWS, slot],
         )
@@ -527,9 +542,9 @@ class GatherRing:
             *self.stream.out_copies(self, first_slot, slot, sem),
         )
 
-    def compute_rows(self, slot, first_slot, index_at, meta, table) -> None:
-        """The chunk's physical rows and unused-slot flags; index_at(lane) is
-        the vector of the chunk's logical indices from lane on."""
+    def compute_rows(self, slot, first_slot, index_at, meta, table):
+        """Write physical rows and unused flags; return logical positions
+        and validity for the second stream."""
         refs = self.refs
         lanes = self.num_lanes
         page_mask = (1 << self.page_shift) - 1
@@ -554,7 +569,7 @@ class GatherRing:
                 is_used, 0, UNUSED_FLAG
             )
             positions.append((lane, position, is_used))
-        self.stream.fill(self, slot, positions)
+        return positions
 
     def start_chunk(self, slot, first_slot, index_at, meta, table) -> None:
         """Starts the gather of the chunk from first_slot into buffer slot, if
@@ -571,7 +586,10 @@ class GatherRing:
 
         @pl.when(is_active)
         def _gather():
-            self.compute_rows(slot, first_slot, index_at, meta, table)
+            positions = self.compute_rows(
+                slot, first_slot, index_at, meta, table
+            )
+            self.stream.fill(self, slot, positions)
             self.gather(slot, is_start=True)
 
     def zero_unused_rows(self, slot) -> None:
@@ -765,7 +783,9 @@ def gather_kernel(
     # Note (david): every worker runs the stream's prologue, one without
     # chunks too: it may meet the other subcores at a barrier.
     token_rows.table_state[TABLE_OFFSET] = NO_REQUEST
-    ring.stream.call_prologue(ring, token_rows, chunk_row, pages_per_seq)
+    ring.stream.call_prologue(
+        ring, token_rows, chunk_row, pages_per_seq, indices_hbm, first_chunk
+    )
 
     @pl.when(num_local > 0)
     def _work():

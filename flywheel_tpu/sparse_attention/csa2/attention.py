@@ -17,9 +17,8 @@ attends its selected compressed records, its sliding window of SWA rows and
 a per-head sink, and the output's rope dims rotate back by its position.
 
 Three call forms: the sliding window alone; with a selection, whose records
-the SparseCore gathers chunk after chunk while the TensorCore attends the
-chunk before; with the records a selection call gathered (Csa2Gathered),
-which the selection call writes, already byte transposed, when asked to.
+the SparseCore gathers in one or more chunks; or with the byte-transposed
+records a selection call returned (Csa2Gathered).
 
 With records, each request takes a mode (routing.py): sparse, as above, or
 masked-dense (masked_dense.py), whose pass writes its requests' rows into
@@ -46,7 +45,6 @@ from flywheel_tpu.sparse_attention.common.utils import (
     token_values,
 )
 from flywheel_tpu.sparse_attention.csa2.gather import (
-    RECORD_WORDS,
     Csa2Selection,
     GatherOperands,
     check_indices,
@@ -56,11 +54,8 @@ from flywheel_tpu.sparse_attention.csa2.gather import (
     gather_operands,
     has_shared_copy,
     read_once,
-    shared_copy_records,
-    shared_records,
     table_width,
     tiled_indices,
-    token_metadata,
 )
 from flywheel_tpu.sparse_attention.csa2.kernels.attention import (
     MAIN_KEYS,
@@ -75,6 +70,7 @@ from flywheel_tpu.sparse_attention.csa2.kernels.schedule import (
     ACCUMULATOR_ROWS,
     CHUNK_ROWS,
     HEAD_DIM,
+    MAX_TOKENS_PER_STEP,
     ONE_RUN,
     RECORD_SLOTS,
     STEP_WORDS,
@@ -100,11 +96,11 @@ MAX_HEADS = 128
 HEAD_MULTIPLE = 8
 MIN_SWA_PAGE_SIZE = CHUNK_ROWS
 QUERY_DTYPE = jnp.dtype(jnp.bfloat16)
-# Note (david): a call with records cuts its tokens into chunks, so that
-# each chunk's gather runs under the attention of the chunk before. Chunks
-# cost fixed fill and drain each, and both cores slow down while both run;
-# measured best were one chunk up to ONE_CHUNK_TOKENS tokens, two below
-# FOUR_CHUNK_TOKENS, then four of at most MAX_CHUNK_TOKENS.
+# The default schedule overlaps a chunk's gather with the preceding
+# chunk's attention. For this prefill bucket, concurrent gather and KV
+# writeback contend for HBM. Keep that call in one chunk instead.
+PREFILL_SHAPE = (2048, 16, 64)  # Tokens, padded requests, query heads.
+PREFILL_PAGE_RECORDS = 128
 ONE_CHUNK_TOKENS = 32
 FOUR_CHUNK_TOKENS = 512
 MAX_CHUNK_TOKENS = 512
@@ -323,25 +319,37 @@ def attend_routed_selection(
         routes = request_routes(cu_q_lens, record_lens)
     num_tokens = params.num_tokens
     num_requests = kv_lens.shape[0]
-    if not has_shared_copy(num_tokens, num_requests) and num_tokens <= 64:
+    single_prefill = (
+        params.use_prefill_schedule
+        and return_gathered
+        and selection.record_cache.shape[1] == PREFILL_PAGE_RECORDS
+    )
+    # The sampled record directory and larger scale copy use the TPU7x
+    # subcore's 512 KiB VMEM. Other shapes keep their whole-page plans.
+    sampled_prefill = (
+        single_prefill
+        and pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
+    )
+    if single_prefill or (
+        num_tokens <= 64 and not has_shared_copy(num_tokens, num_requests)
+    ):
         chunk = num_tokens
     else:
         chunk = chunk_tokens(num_tokens)
     if routes is None:
-        gather = gather_operands(selection, cu_q_lens, kv_lens, chunk, None)
+        gather = gather_operands(
+            selection, cu_q_lens, kv_lens, chunk, sampled=sampled_prefill
+        )
         outputs, _ = attend_selection(
             operands, params, gather, return_gathered, None
         )
         return outputs
-    pages_per_seq = check_selection(selection, cu_q_lens, kv_lens)
-    page_records = selection.record_cache.shape[1]
     largest = jnp.max(routes, keepdims=True)
     has_routed = largest[0] >= 0
     has_sparse = jnp.any((cu_q_lens[1:] > cu_q_lens[:-1]) & (routes < 0))
     kernel_routes = jnp.concatenate(
         [routes, largest, has_sparse.astype(jnp.int32).reshape(1)]
     )
-    indices = tiled_indices(slot_indices(selection.topk_indices, RECORD_SLOTS))
 
     def _make_bitmap(idx):
         token = jnp.arange(num_tokens, dtype=jnp.int32)
@@ -360,48 +368,29 @@ def attend_routed_selection(
         )
 
     def _run_sparse():
-        capacity = (
-            shared_records(pages_per_seq, page_records)
-            if has_shared_copy(num_tokens, num_requests)
-            else 0
-        )
-        gather = GatherOperands(
-            indices=indices,
-            token_meta=token_metadata(
-                cu_q_lens,
-                kv_lens,
-                selection.record_lens,
-                pages_per_seq,
-                RECORD_SLOTS,
-                page_records=page_records,
-                chunk_tokens=chunk,
-                capacity=capacity,
-                routes=routes,
-            ),
-            block_table=selection.block_table,
-            record_cache=selection.record_cache.reshape(-1, RECORD_WORDS),
-            record_scales=selection.record_scales,
-            num_tokens=num_tokens,
-            chunk_tokens=chunk,
-            num_slots=RECORD_SLOTS,
-            page_records=page_records,
-            pages_per_seq=pages_per_seq,
-            shared_copy_rows=(
-                shared_copy_records(pages_per_seq) if capacity else 0
-            ),
+        gather = gather_operands(
+            selection,
+            cu_q_lens,
+            kv_lens,
+            chunk,
+            routes,
+            sampled=sampled_prefill,
         )
         outputs, first_words = attend_selection(
             operands, params, gather, return_gathered, kernel_routes
         )
         bitmap = lax.cond(
             has_routed,
-            lambda: _make_bitmap(after(indices, first_words)),
+            lambda: _make_bitmap(after(gather.indices, first_words)),
             _uninit_bitmap,
         )
         return tuple(outputs), bitmap
 
     def _skip_sparse():
         outputs = uninit_outputs(operands.q, return_gathered)
+        indices = tiled_indices(
+            slot_indices(selection.topk_indices, RECORD_SLOTS)
+        )
         bitmap = lax.cond(
             has_routed, lambda: _make_bitmap(indices), _uninit_bitmap
         )
@@ -497,6 +486,13 @@ def call_params(
         chunk_tokens=num_tokens,
         sm_scale_log2=sm_scale * LOG2E,
         has_previous=False,
+        use_prefill_schedule=(
+            main in (MAIN_WORDS, MAIN_KEYS)
+            and (num_tokens, num_requests, num_heads) == PREFILL_SHAPE
+            and windows is None
+            and layout == ONE_RUN
+            and group == MAX_TOKENS_PER_STEP
+        ),
     )
 
 
