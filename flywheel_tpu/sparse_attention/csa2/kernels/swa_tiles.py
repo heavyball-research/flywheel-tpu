@@ -23,16 +23,19 @@ every chunk is masked by row before an MXU reads it: the rows of a chunk
 that was not read come out 0.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tpu import NUM_LANES
+from flywheel_tpu.core.tpu import BF16_TILE_ROWS, NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.sparse_attention.csa2.kernels.schedule import (
     CHUNK_ROWS,
     HEAD_DIM,
+    SWA_WINDOW,
     TILE_CHUNKS,
     TILE_ROWS,
     Tile,
@@ -49,6 +52,19 @@ LOW_ROW_BITS = 0xFFFF
 HIGH_ROW_BITS = ~0xFFFF
 
 
+def verify_window_rows(group: int) -> int:
+    """Rows needed for a shared window starting on a BF16 tile boundary."""
+    # K5 needs at most 128 + 5 live rows and 15 leading rows, rounded
+    # up to 160. The packed DMA still lands at the original page offset.
+    span = SWA_WINDOW + group - 1 + BF16_TILE_ROWS - 1
+    return pl.cdiv(span, BF16_TILE_ROWS) * BF16_TILE_ROWS
+
+
+def verify_window_origin(tile: Tile):
+    """Position of the first row in the compact BF16 window."""
+    return tile.lo & -BF16_TILE_ROWS
+
+
 def swa_in_window(first_position, lo, hi) -> jax.Array:
     """(1, TILE_ROWS) bool: True at the rows in [lo, hi) of the tile from
     first_position, False elsewhere."""
@@ -63,6 +79,19 @@ def swa_bias(first_position, lo, hi) -> jax.Array:
     """(1, TILE_ROWS) f32: 0 at the rows in [lo, hi) of the tile from
     first_position, -inf elsewhere."""
     return jnp.where(swa_in_window(first_position, lo, hi), 0.0, -jnp.inf)
+
+
+def verify_swa_lanes(first_position, lo, hi) -> tuple[jax.Array, jax.Array]:
+    """For each folded lane, return its tile half and window validity.
+
+    A verify run starts within the first 64 rows and advances at most five
+    rows. For each lane the first candidate at or after lo is therefore in
+    the low half if delta >= 0, otherwise in the high half. Its distance
+    from lo is delta modulo 128, even with a clipped or empty window.
+    """
+    lane = lax.broadcasted_iota(jnp.int32, (1, NUM_LANES), 1)
+    delta = lane + (first_position - lo)
+    return delta >= 0, (delta & (NUM_LANES - 1)) < (hi - lo)
 
 
 def folded_swa_in_window(first_position, lo, hi) -> jax.Array:
@@ -152,6 +181,8 @@ class SwaTiles:
         full_table: bool = False,
     ):
         self.swa_cache = swa_cache
+        self.packed = swa_cache.dtype == jnp.int32
+        self.rows_per_token = 2 if self.packed else 1
         self.full_table = full_table
         self.table_entries = swa_table.shape[0]
         if full_table:
@@ -174,7 +205,11 @@ class SwaTiles:
         self.num_tiles = num_tiles
         self.page_size = page_size
         self.page_shift = page_size.bit_length() - 1
-        self.table_width = swa_table.shape[0] // num_requests
+        self.table_width = (
+            swa_table.shape[0]
+            if self.packed
+            else swa_table.shape[0] // num_requests
+        )
 
     def page_entry(self, tile: Tile, position) -> jax.Array:
         """The flat table entry of the tile's request's page at position."""
@@ -207,6 +242,11 @@ class SwaTiles:
 
     def page(self, tile: Tile, table_slot, index: int, chunk: int):
         start = tile.first_position + chunk * CHUNK_ROWS
+        if self.packed:
+            origin = self.table_ring_ro[0, tile.request]
+            offset = lax.shift_right_arithmetic(start - origin, self.page_shift)
+            column = jnp.clip(offset, 0, self.table_width - 3)
+            return self.table_ring_ro[2 + column, tile.request]
         if self.full_table:
             entry = jnp.clip(
                 self.page_entry(tile, start), 0, self.table_entries - 1
@@ -241,11 +281,82 @@ class SwaTiles:
             lax.shift_left(page, self.page_shift) + row, CHUNK_ROWS
         )
         dst_row = pl.multiple_of(dst_row_base + chunk * CHUNK_ROWS, CHUNK_ROWS)
+        rows = CHUNK_ROWS * self.rows_per_token
         return pltpu.make_async_copy(
-            self.swa_cache.at[pl.ds(src_row, CHUNK_ROWS)],
-            dst_ref.at[pl.ds(dst_row, CHUNK_ROWS)],
+            self.swa_cache.at[pl.ds(src_row * self.rows_per_token, rows)],
+            dst_ref.at[pl.ds(dst_row * self.rows_per_token, rows)],
             sem,
         )
+
+    def start_compact(self, tile: Tile, slot, dst, live, *, trim: bool):
+        """Read one window. Return packed rows if trimmed, else pages."""
+        first = tile.first_position - self.table_ring_ro[0, tile.request]
+        column = lax.shift_right_arithmetic(first, self.page_shift)
+        rows = self.rows_per_token * CHUNK_ROWS
+        if trim:
+            return self.start_range(tile, slot, dst, live, column, rows)
+        span = jnp.where(
+            live & (tile.lo < tile.hi), tile.hi - tile.first_position, 0
+        )
+        count = lax.shift_right_logical(span + CHUNK_ROWS - 1, self.page_shift)
+        for i in range(TILE_CHUNKS):
+            col = jnp.clip(column + i, 0, self.table_width - 3)
+            page = self.table_ring_ro[2 + col, tile.request]
+            read = i < count
+            length = pl.multiple_of(jnp.where(read, rows, 0), rows)
+            source = pl.multiple_of(jnp.where(read, page * rows, 0), rows)
+            target = pl.multiple_of((slot * TILE_CHUNKS + i) * rows, rows)
+            pltpu.make_async_copy(
+                self.swa_cache.at[pl.ds(source, length)],
+                dst.at[pl.ds(target, length)],
+                self.chunk_sems.at[slot],
+            ).start()
+        return count
+
+    def start_range(self, tile: Tile, slot, dst, live, column, rows):
+        """Read the aligned intersection with each page at its original offset.
+
+        Four tokens fill eight packed rows. The mask still covers the whole
+        tile, including any stale rows we skip at either end of the window.
+        """
+        assert self.packed and self.rows_per_token == 2
+        align = NUM_SUBLANES // self.rows_per_token
+        lo = tile.lo - tile.first_position
+        start = pl.multiple_of(
+            (lo & -align) * self.rows_per_token, NUM_SUBLANES
+        )
+        hi = tile.hi - tile.first_position
+        end = pl.multiple_of(
+            ((hi + align - 1) & -align) * self.rows_per_token, NUM_SUBLANES
+        )
+        stop = pl.multiple_of(
+            jnp.where(live & (tile.lo < tile.hi), end, start), NUM_SUBLANES
+        )
+
+        def copy_range(page, skip, target, length):
+            source = pl.multiple_of(page * rows + skip, NUM_SUBLANES)
+            pltpu.make_async_copy(
+                self.swa_cache.at[pl.ds(source, length)],
+                dst.at[pl.ds(target, length)],
+                self.chunk_sems.at[slot],
+            ).start()
+
+        for i in range(TILE_CHUNKS):
+            col = jnp.clip(column + i, 0, self.table_width - 3)
+            page = self.table_ring_ro[2 + col, tile.request]
+            skip = start if i == 0 else 0
+            length = pl.multiple_of(
+                jnp.clip(stop - i * rows, 0, rows) - skip, NUM_SUBLANES
+            )
+            target = pl.multiple_of(
+                (slot * TILE_CHUNKS + i) * rows + skip, NUM_SUBLANES
+            )
+
+            pl.when(length > 0)(
+                functools.partial(copy_range, page, skip, target, length)
+            )
+
+        return stop - start
 
     def start_chunks(
         self,
@@ -439,9 +550,47 @@ class SwaTiles:
         )
 
     def mask_from(
-        self, tile: Tile, src_ref, src_row_base, slot, index: int
+        self,
+        tile: Tile,
+        src_ref,
+        src_row_base,
+        slot,
+        index: int,
+        *,
+        rows=TILE_ROWS,
     ) -> None:
         """Masks all chunks of tile from src_ref into swa_ring[slot, index]."""
+        if self.packed:
+            # All pages in the tile belong to one request. Mask the paired
+            # rows before bitcasting so an unused NaN is never a matrix input.
+            count = TILE_ROWS * self.rows_per_token
+            start = pl.multiple_of(src_row_base * self.rows_per_token, count)
+            first = tile.first_position
+            if rows < TILE_ROWS:
+                first = verify_window_origin(tile)
+                start += pl.multiple_of(
+                    (first - tile.first_position) * self.rows_per_token,
+                    BF16_TILE_ROWS * self.rows_per_token,
+                )
+            even = first + 2 * jnp.arange(rows // 2, dtype=jnp.int32)
+            lo, hi = tile.lo, tile.hi
+            mask = jnp.where((lo <= even) & (even < hi), LOW_ROW_BITS, 0)
+            mask |= jnp.where(
+                (lo <= even + 1) & (even + 1 < hi), HIGH_ROW_BITS, 0
+            )
+            dst_base = pl.multiple_of(
+                self.tile_row_base(slot, index), TILE_ROWS
+            )
+            # Consecutive INT32 rows are different columns of the same
+            # token pair. Strided loads place pairs on consecutive sublanes.
+            strips = HEAD_DIM // NUM_LANES
+            for strip in range(strips):
+                packed = src_ref[pl.ds(start + strip, rows // 2, stride=strips)]
+                self.swa_ring[
+                    pl.ds(dst_base, rows),
+                    pl.ds(strip * NUM_LANES, NUM_LANES),
+                ] = pltpu.bitcast(packed & mask[:, None], jnp.bfloat16)
+            return
         for chunk in range(TILE_CHUNKS):
             self.mask_chunk_from(
                 tile, src_ref, src_row_base, slot, index, chunk

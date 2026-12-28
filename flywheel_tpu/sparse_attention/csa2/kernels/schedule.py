@@ -212,6 +212,7 @@ class Schedule:
         routes=None,
         attends_routed: bool = False,
         skips=False,
+        swa_metadata=None,
     ):
         assert routes is None or layout == ONE_RUN, layout
         self.cu_q_lens = cu_q_lens
@@ -222,14 +223,21 @@ class Schedule:
         self.steps = steps
         self.token_requests_ro = pltpu.annotate(token_requests, no_store=True)
         self.token_positions_ro = pltpu.annotate(token_positions, no_store=True)
-        self.steps_ro = pltpu.annotate(steps, no_store=True)
+        self.steps_ro = (
+            steps
+            if swa_metadata is not None
+            else pltpu.annotate(steps, no_store=True)
+        )
         self.first = first
         self.end_real = end_real
         self.group = group
         self.is_token_tiles = layout == TOKEN_TILES
         self.has_two_runs = layout == TWO_RUNS
         self.num_tiles = tiles_per_step(layout, group)
-        self.num_requests = kv_lens.shape[0]
+        self.num_requests = cu_q_lens.shape[0] - 1
+        self.swa_metadata = swa_metadata
+        if swa_metadata is not None:
+            assert layout == ONE_RUN and windows is None
         self.routes = routes
         self.attends_routed = attends_routed
         self.skips = skips
@@ -238,22 +246,47 @@ class Schedule:
         return (self.routes[request] >= 0) == self.attends_routed
 
     def position(self, token, request):
+        if self.swa_metadata is not None:
+            # In the compact layout the scalar operand is per-token positions.
+            return self.kv_lens[token]
         return self.kv_lens[request] - self.cu_q_lens[request + 1] + token
 
     def window(self, token, request):
         """The token's window [lo, hi)."""
-        return self.window_at(token, lambda: self.position(token, request))
+        return self.window_at(
+            token, lambda: self.position(token, request), request
+        )
 
-    def window_at(self, token, position):
+    def default_window_start(self, position, request):
+        """Causal lower bound with the replay floor, before clipping to hi."""
+        lo = jnp.maximum(position - (SWA_WINDOW - 1), 0)
+        if self.swa_metadata is not None:
+            lo = jnp.maximum(lo, self.swa_metadata[1, request])
+        return lo
+
+    def verify_tile(self, request, first_position, count) -> Tile:
+        """Union of a contiguous run's causal windows on the compact table."""
+        # The first queries may have empty windows. Clipping the floor to
+        # the first query's end would expose stale KV rows to the shared PV.
+        hi = first_position + count
+        lo = jnp.minimum(self.default_window_start(first_position, request), hi)
+        return tile_of(request, lo, hi)
+
+    def window_at(self, token, position, request):
         """The token's given window, or the default one at position()."""
         if self.windows is not None:
             row = (token - self.first) * WINDOW_WORDS
             return self.windows[row], self.windows[row + 1]
         at = position()
-        return jnp.maximum(at - (SWA_WINDOW - 1), 0), at + 1
+        lo = self.default_window_start(at, request)
+        if self.swa_metadata is not None:
+            lo = jnp.minimum(lo, at + 1)
+        return lo, at + 1
 
     def build(self) -> jax.Array:
         """Writes the token table or the step rows; returns the steps."""
+        if self.swa_metadata is not None:
+            return self.pack_verify()
         if self.is_token_tiles:
             self.map_requests()
             num_tokens = jnp.maximum(self.end_real - self.first, 0)
@@ -348,6 +381,33 @@ class Schedule:
             return jnp.maximum(position, end), request + 1
 
         return lax.while_loop(_is_skipped, _skip, (position, request))
+
+    def pack_verify(self) -> jax.Array:
+        """Build one-run steps without a nested search for the next request."""
+
+        def _step(carry):
+            position, request, index = carry
+            stop = jnp.minimum(self.cu_q_lens[request + 1], self.end_real)
+            following = jnp.minimum(stop, position + self.group)
+            # Empty requests advance only the request cursor. Their provisional
+            # row is overwritten by the next live run before it can be read.
+            row = index * STEP_WORDS
+            self.steps[row + STEP_FIRST] = position
+            self.steps[row + STEP_COUNT] = following - position
+            self.steps[row + STEP_REQUEST_A] = request
+            self.steps[row + STEP_POS_BASE_A] = self.kv_lens[position]
+            return (
+                following,
+                request + (following == stop).astype(jnp.int32),
+                index + (position < stop).astype(jnp.int32),
+            )
+
+        _, _, num_steps = lax.while_loop(
+            lambda carry: carry[0] < self.end_real,
+            _step,
+            (self.first, jnp.int32(0), jnp.int32(0)),
+        )
+        return num_steps
 
     def pack_steps(self, skips: bool) -> jax.Array:
         """Greedy shared-tile steps: a run from the step's first token, then
@@ -477,7 +537,11 @@ class StepView:
         return self.cached(
             ("window", slot),
             lambda: self.schedule.window_at(
-                self.token(slot), lambda: self.position(slot)
+                self.token(slot),
+                lambda: self.position(slot),
+                self.request_a
+                if self.schedule.swa_metadata is not None
+                else None,
             ),
         )
 
@@ -489,6 +553,10 @@ class StepView:
         shared tile serves no position when the step has one run."""
         if self.schedule.is_token_tiles:
             return tile_of(self.request(index), *self.window(index))
+        if self.schedule.swa_metadata is not None and index == 0:
+            return self.schedule.verify_tile(
+                self.request_a, self.pos_base_a, self.count
+            )
         if index == 0:
             first, last = 0, self.split - 1
         else:
