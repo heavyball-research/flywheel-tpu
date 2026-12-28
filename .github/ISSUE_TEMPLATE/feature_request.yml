@@ -1,0 +1,72 @@
+name: 🚀 Kernel / Feature Request
+description: Request a kernel, hardware support, framework integration, API, or performance improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: checkboxes
+    id: presubmit
+    attributes:
+      label: Before submitting
+      options:
+        - label: I have searched existing issues and this request has not been filed yet.
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is blocked or inefficient today? Link a profile or a minimal script if you have one.
+    validations:
+      required: true
+  - type: textarea
+    id: requested-outcome
+    attributes:
+      label: Requested outcome
+      description: The capability or behavior you want, rather than a specific implementation.
+    validations:
+      required: true
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Target hardware
+      multiple: true
+      options:
+        - TPU v6e
+        - TPU v7x
+        - Hardware-independent
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: framework
+    attributes:
+      label: Framework
+      description: Where would you use this?
+      multiple: true
+      options:
+        - tpu-inference (vLLM)
+        - SGLang-TorchTPU
+        - JAX directly
+        - Other
+        - Not applicable
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Model and workload
+      description: For kernel and performance requests, enough detail to pick representative shapes.
+      value: |
+        - Model (with a public link):
+        - Dtype and quantization:
+        - Batch size or concurrency:
+        - Sequence lengths:
+        - Relevant shapes (heads, KV heads, head dimension, experts, top-k, page size):
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Current workaround, related issues or PRs, papers, reference implementations.
+    validations:
+      required: false

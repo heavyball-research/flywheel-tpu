@@ -1,0 +1,74 @@
+name: 🐛 Bug Report
+description: Report something broken, wrong, or slower than it used to be.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: checkboxes
+    id: presubmit
+    attributes:
+      label: Before submitting
+      options:
+        - label: I have searched existing issues and did not find a solution or an existing report.
+          required: true
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Hardware
+      description: Select every platform where the bug reproduces.
+      multiple: true
+      options:
+        - TPU v6e
+        - TPU v7x
+        - CPU (Pallas interpret mode)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: |
+        Run these in the environment where the bug reproduces and paste the full output (with uv, use `uv pip list`). If you installed from source, add the commit hash.
+        ```
+        python -c "import jax; jax.print_environment_info()"
+        pip list | grep -iE "flywheel|jax|libtpu"
+        ```
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug description
+      description: >
+        What happened, and what did you expect to happen instead? For a
+        slowdown, give the before and after numbers, and say whether they are
+        kernel time or wall-clock time, and whether compilation is included.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+      description: >
+        The smallest self-contained script that reproduces the issue. Call the
+        FlyWheel API directly rather than through a serving framework, and
+        include the exact shapes, dtypes and arguments.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error messages / logs
+      description: Full stack trace, error output, or logs.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Related issues, workarounds you tried, XProf traces, anything else useful.
+    validations:
+      required: false
