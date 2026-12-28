@@ -421,6 +421,205 @@ Return:
 
 Implementation: [mla/prefill.py](../flywheel_tpu/softmax_attention/mla/prefill.py).
 
+## Sparse attention
+
+Two DeepSeek sparse attentions run as fused serving layers over paged caches.
+Both take a ragged batch packed along the token axis, use the SparseCore to
+gather what each token selected while the TensorCore attends, and are
+inference-only (no backward pass):
+
+- **DSA** (v6e, v7x): the lightning indexer scores every cached position, each
+  token keeps its top-k, and MLA attends the selected latents.
+- **CSA2** (v7x only): DeepSeek-V4.1's compressed sparse attention over
+  selected records, a sliding window and a sink.
+
+The implementations are in [dsa/](../flywheel_tpu/sparse_attention/dsa/) and
+[csa2/](../flywheel_tpu/sparse_attention/csa2/), with tests in
+[tests/sparse_attention/](../tests/sparse_attention/).
+
+```python
+from flywheel_tpu.sparse_attention.csa2.attention import Csa2Selection, csa2_attention
+from flywheel_tpu.sparse_attention.dsa.attention import (
+    dsa_attention, dsa_attention_from_indices, dsa_indices,
+)
+from flywheel_tpu.sparse_attention.dsa.cache_write import dsa_cache_shapes, dsa_cache_write
+from flywheel_tpu.sparse_attention.dsa.index_cache_write import dsa_index_cache_write
+from flywheel_tpu.sparse_attention.dsa.indexer import index_cache_shape
+```
+
+These arguments mean the same in every function below, for B requests and T
+packed tokens:
+
+- `cu_q_lens`: (B + 1,), int32, from 0. Request r's tokens are rows
+  `[cu_q_lens[r], cu_q_lens[r + 1])`; rows past `cu_q_lens[B]` are padding, with
+  a zero output.
+- `kv_lens`: (B,), int32. The length of each request including its new tokens,
+  which are the last of it.
+
+### dsa_attention
+
+```python
+dsa_attention(index_queries, index_weights, index_cache, q_nope, q_pe, nope_cache,
+              rope_cache, cu_q_lens, kv_lens, block_table, *, max_seqlen_k, sm_scale,
+              kv_scale, top_k=2048, return_lse=False, return_indices=False,
+              chunk_tokens=None, max_seqlen_q=None, route=None):
+"""One DSA layer: each token attends the top_k cached positions that its request's
+indexer scores highest among those it sees. Write the batch's keys and latents into the
+caches first, with dsa_index_cache_write and dsa_cache_write.
+
+Arguments:
+    index_queries: (T, index_heads, 128), float8_e4m3fn. index_heads must be a multiple
+        of 32.
+    index_weights: (T, index_heads), float32. The weight of each index head's score.
+    index_cache: index_cache_shape(num_pages, page_size), uint8. The index keys.
+    q_nope: (T, nheads, 512), bfloat16. The queries with W_UK absorbed. nheads must be a
+        multiple of 8, at most 128.
+    q_pe: (T, nheads, 64), bfloat16. The rope queries.
+    nope_cache, rope_cache: dsa_cache_shapes(num_pages, page_size), int32. The latents.
+    block_table: (B, pages_per_seq), int32. The page of each request page, shared by all
+        three caches, so they have one page_size: a power of two of at least 128.
+    max_seqlen_k: int. A static bound on kv_lens.
+    sm_scale: float. The scale of q_nope . latent + q_pe . rope.
+    kv_scale: float32 scalar. The scale of the fp8 latent caches. It is traced, so a new
+        value does not recompile.
+    top_k: int. Positions a token attends, a multiple of 128.
+    return_lse: bool. Whether to also return the natural-log lse.
+    return_indices: bool. Whether to also return the selection, for
+        dsa_attention_from_indices.
+    chunk_tokens: int. Tokens per chunk of the pipeline. Default: chosen from T.
+    max_seqlen_q: int. A static bound on the new tokens of a request. Default: T. Pass 1
+        for a decode step.
+    route: "sparse", "masked_dense" or "union" puts every request on that mode, and raises
+        where the mode cannot serve the call. Default: each request takes a mode by its
+        lengths.
+Return:
+    out: (T, nheads, 512), bfloat16.
+    lse [optional, if return_lse=True]: (nheads, T), float32. +inf for a token that sees
+        no key.
+    indices [optional, if return_indices=True]: (T, top_k), int32, as in dsa_indices.
+"""
+```
+
+### dsa_indices
+
+```python
+dsa_indices(index_queries, index_weights, index_cache, cu_q_lens, kv_lens, block_table,
+            *, max_seqlen_k, top_k=2048, chunk_tokens=None):
+"""The selection of dsa_attention without its attention. The arguments are as in
+dsa_attention.
+
+Return:
+    indices: (T, top_k), int32. Positions within each token's request, -1 for an unused
+        slot.
+"""
+```
+
+### dsa_attention_from_indices
+
+```python
+dsa_attention_from_indices(q_nope, q_pe, nope_cache, rope_cache, topk_indices, cu_q_lens,
+                           kv_lens, block_table, *, max_seqlen_k, sm_scale, kv_scale,
+                           return_lse=False, chunk_tokens=None, max_seqlen_q=None,
+                           route=None):
+"""The attention of dsa_attention over a given selection, for a layer that reuses another
+layer's.
+
+Arguments:
+    topk_indices: (T, top_k), int32. The selection, as dsa_indices returns it, with
+        top_k from 1 to 16384. A token's slots from min(top_k, position + 1) on are
+        ignored. A request that holds at most top_k
+        positions may attend its whole causal prefix, so its tokens must name every
+        position they see.
+    The other arguments are as in dsa_attention.
+Return:
+    out, and lse if return_lse=True, as in dsa_attention.
+"""
+```
+
+### DSA cache writes
+
+```python
+dsa_index_cache_write(keys, index_cache, cu_q_lens, kv_lens, block_table):
+"""Quantizes the new index keys to fp8, with one scale per token, and writes them into
+index_cache. index_cache is donated: rebind the returned cache.
+
+Arguments:
+    keys: (T, 128), bfloat16. The Hadamard-rotated index keys.
+Return:
+    index_cache: The updated cache.
+"""
+```
+
+```python
+dsa_cache_write(new_nope, new_rope, nope_cache, rope_cache, cu_q_lens, kv_lens,
+                block_table):
+"""Writes the new latents into the split latent cache. nope_cache and rope_cache are
+donated: rebind the returned caches.
+
+Arguments:
+    new_nope: (T, 512), float8_e4m3fn. The latents, already quantized with the kv_scale
+        that dsa_attention takes.
+    new_rope: (T, 64), float8_e4m3fn. The rope keys, likewise.
+Return:
+    (nope_cache, rope_cache): The updated caches.
+"""
+```
+
+Under an outer `jax.jit`, donate the caches on that jit instead.
+
+### csa2_attention
+
+```python
+csa2_attention(q, swa_cache, swa_block_table, cu_q_lens, kv_lens, sink, cos_sin, *,
+               sm_scale, selection=None, gathered=None, swa_windows=None,
+               return_gathered=False):
+"""Each token attends the records it selected, the rows of its sliding window and a
+per-head sink. A record or row is both the key and the value; the sink only adds
+exp(sink) to the softmax denominator. The last 64 dims of the output are then rotated
+back by the token's position.
+
+Without selection and gathered, a token attends its window and the sink alone. A layer
+that shares another layer's selection takes that layer's gathered records instead of
+gathering them again.
+
+The kernel does not check lengths or page ids: a length past its cache or table reads
+unrelated memory without an error. The caller writes both caches.
+
+Arguments:
+    q: (T, nheads, 512), bfloat16. nheads must be a multiple of 8, at most 128.
+    swa_cache: (num_pages, page_size, 512), bfloat16. The sliding window's rows. page_size
+        must be a power of two of at least 64.
+    swa_block_table: (B * swa_pages_per_seq,), int32. The page of each request page,
+        request after request.
+    sink: (nheads,), float32. The sink logit of each head. A head at +inf outputs 0; one
+        at -inf has no sink.
+    cos_sin: (max_position * 64,), float32. The 32 cosines, then the 32 sines, of each
+        position.
+    sm_scale: float. The scale of q . k.
+    selection [optional]: Csa2Selection. The records each token attends (below).
+    gathered [optional]: The records that a call with return_gathered returned for the
+        same tokens. Not together with selection.
+    swa_windows [optional]: (2 * T,), int32. Each token's window [lo, hi), as lo, hi pairs.
+        lo and hi must not decrease within a request, and hi - lo must be at most 192.
+        Default: the last 128 positions up to the token.
+    return_gathered: bool. Whether to also return the gathered records. Needs selection.
+Return:
+    out: (T, nheads, 512), bfloat16.
+    gathered [optional, if return_gathered=True]: Csa2Gathered. Pass it on as is; its
+        layout is internal.
+"""
+```
+
+`Csa2Selection` is a named tuple:
+
+| Field | Shape, dtype | Meaning |
+|---|---|---|
+| `record_cache` | (num_pages, page_records, 128), int32 | The fp8 (e4m3) records, four dims a word: byte b of word w holds dim 128 b + w. `page_records` must be a power of two of at least 8. |
+| `record_scales` | (num_pages * page_records,), float32 | The scale of each record: its value is fp8 * scale. |
+| `block_table` | (B * pages_per_seq,), int32 | The record page of each request page, request after request. |
+| `topk_indices` | (T, top_k), int32 | The records each token selects, distinct within a token. `top_k` is from 1 to 512. |
+| `record_lens` | (T,), int32 | The records each token sees. A slot is used if it is below this length and its index is in [0, `record_lens[t]`). |
+
 ## Linear attention
 
 The linear-attention layers of hybrid models, Gated DeltaNet (GDN, e.g.
@@ -447,8 +646,9 @@ fused_conv1d_gdn(qkv, b, a, conv_state, recurrent_state, conv_weight, conv_bias,
                  a_log, dt_bias, query_start_loc, state_indices, distribution,
                  seq_lens, read_state_indices, read_offsets=None, *, n_kq, n_v,
                  d_k, d_v, kernel_size, num_spec_tokens=0, zero_initialize_out=True,
-                 compute_precision=jnp.float32, decode_tile_size=4,
-                 mixed_tile_size=128, compute_chunk_size=64):
+                 compute_precision=jnp.float32, decode_tile_size=None,
+                 mixed_tile_size=128, compute_chunk_size=64,
+                 split_out_heads=False, batched_only=False):
 """Per token t of a sequence, after the conv1d + silu, with one (d_k, d_v) state S per
 value head:
     q_t = l2norm(q_t) / sqrt(d_k),  k_t = l2norm(k_t)
@@ -497,13 +697,18 @@ Arguments:
     zero_initialize_out: bool. Whether to zero the output rows past the last real token,
         which no sequence owns.
     compute_precision: dtype. The dtype of the in-kernel math.
-    decode_tile_size: int. Sequences per decode tile.
+    decode_tile_size: int. Sequences per decode tile. None picks it from the batch and
+        head counts.
     mixed_tile_size: int. Tokens per prefill tile, a multiple of compute_chunk_size.
     compute_chunk_size: int. Tokens per chunked delta-rule step: a multiple of 16 larger
         than kernel_size - 1; above 64 a multiple of 64, above 256 of 256, and so on.
+    split_out_heads: bool. Return out as (num_tokens, n_v, d_v).
+    batched_only: bool. The call holds only decodes or verify windows
+        (distribution[0] == distribution[2]), so the prefill kernel is skipped.
 Return:
     (conv_state, recurrent_state): The updated caches, in their input dtypes.
-    out: (num_tokens, n_v * d_v), bfloat16.
+    out: (num_tokens, n_v * d_v), bfloat16, or (num_tokens, n_v, d_v) with
+        split_out_heads.
     The full return is ((conv_state, recurrent_state), out).
 """
 ```
@@ -533,7 +738,8 @@ Arguments:
     lower_bound [optional]: float. A finite negative bound on the log decay, switching the
         gate to the sigmoid form above.
     beta_is_activated: bool. Whether b already holds beta, skipping its sigmoid.
-    The other arguments and the return are as in fused_conv1d_gdn.
+    The other arguments and the return are as in fused_conv1d_gdn, without
+        split_out_heads and batched_only; decode_tile_size must be an int.
 """
 ```
 

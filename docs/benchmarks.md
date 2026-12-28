@@ -93,8 +93,13 @@ PYTHONPATH=. uv run --no-sync python benchmarks/softmax_attention/segments.py \
     results/benchmark/softmax_attention/traces
 ```
 
-Only fixed-shape prefill is benchmarked; the varlen and KV-cache APIs have
-no benchmark entrypoint.
+The figure covers fixed-shape prefill only. Two more scripts time the paged
+KV cache:
+[`varlen_prefill.sh`](../benchmarks/softmax_attention/varlen_prefill.sh)
+ragged prefill batches, and
+[`kvcache_scenarios.sh`](../benchmarks/softmax_attention/kvcache_scenarios.sh)
+chunked prefill, decode and speculative verify. The header of each lists its
+kernels and settings.
 
 ## MLA decode
 
