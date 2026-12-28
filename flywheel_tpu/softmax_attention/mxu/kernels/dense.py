@@ -15,7 +15,7 @@
 """Dense forward rows on the explicit MXU pipeline."""
 
 # A dense build with traits.uses_mxu_pipeline runs its rows through
-# DenseMxuLoop: a row is one pipeline over its kv blocks, from its first tile to
+# A dense row is one pipeline over its kv blocks, from its first tile to
 # its drain, and keeps its row state at MXU_ROW_PARITY.
 #
 # A row's blocks are the left edge (a left window bound hides keys), the
@@ -47,11 +47,14 @@ from jax.experimental import pallas as pl
 from flywheel_tpu.core.tpu import MXU_COLUMNS
 from flywheel_tpu.softmax_attention.block_stream import (
     BlockDesc,
-    DenseBlockStream,
     RowVisits,
+    dense_desc,
+    dense_first_blocks,
+    needs_kv_load,
+    row_after,
     select_desc,
 )
-from flywheel_tpu.softmax_attention.fwd_blocks import (
+from flywheel_tpu.softmax_attention.fwd_io import (
     NUM_KV_STAGES,
     KVRefs,
     OutRefs,
@@ -64,6 +67,7 @@ from flywheel_tpu.softmax_attention.fwd_blocks import (
     head_sinks,
     o_copy,
     row_out_slot,
+    start_kv_block,
     wait_rotated_kv_block,
     wait_rotated_q_row,
     wait_row_out_slot,
@@ -112,6 +116,7 @@ from flywheel_tpu.softmax_attention.mxu.row_state import (
     tile_bounds,
 )
 from flywheel_tpu.softmax_attention.schedule import FwdSchedule
+from flywheel_tpu.softmax_attention.softmax import fold_sink, output_scale
 from flywheel_tpu.softmax_attention.traits import FwdTraits
 from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
 
@@ -895,12 +900,12 @@ class DenseFragmentOps:
             out += self.state.o_vmem_ref[MXU_ROW_PARITY, rows, :]
         row_sum = self.state.row_sum_vmem_ref[MXU_ROW_PARITY, rows, :]
         if self.row_end.sink is not None:
-            _, _, out_scale = self.variant.fold_sink(
+            _, _, out_scale = fold_sink(
                 self.state.row_max_vmem_ref[rows, :], row_sum, self.row_end.sink
             )
             row_sum = 1.0 / out_scale
         scale = jnp.tile(
-            self.variant.output_scale(row_sum, self.operands),
+            output_scale(row_sum, self.operands.v_scale),
             (1, self.traits.head_dim_v_repeats),
         )
         self.o_stage_vmem_ref[self.row_end.out_slot, rows, :] = (
@@ -1067,184 +1072,363 @@ def dense_row_layout(
     return DenseRowLayout(traits, schedule, geometry, plan)
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class DenseMxuLoop:
-    """The rows of a dense build on the explicit MXU pipeline, over
-    dense_fwd_body's refs. row_end_sum_vmem_ref holds the largest finished
-    row sum of a drained row; check_refs the check units' scratch, None in a
-    build without checked units. num_valid_keys is the keys of a kv axis
-    padded to whole blocks where the mask shows a padded key to a row, else
-    None."""
-
-    traits: FwdTraits
-    variant: Variant
-    operands: VariantOperands
-    schedule: FwdSchedule
-    pipeline: MxuPipeline
-    blocks: DenseBlockStream
-    layout: DenseRowLayout
-    q_refs: QRefs
-    kv_refs: KVRefs
-    out_refs: OutRefs
-    state: RowStateRefs
-    row_end_sum_vmem_ref: jax.Ref  # [NUM_SUBLANES, L] f32
-    check_refs: CheckRefs | None
-    num_valid_keys: int | None = None
-
-    def __post_init__(self) -> None:
-        traits, delays = self.traits, self.pipeline.delays
-        assert traits.head_fold == 1, traits.head_fold
-        assert (self.check_refs is not None) == self.has_checked_units
-        # A first body's tail holds none of its first tile's items.
-        assert not self.has_checked_units or (
-            self.num_fragments >= delays.pv_pop
+def make_dense_mxu_row(
+    *,
+    traits: FwdTraits,
+    variant: Variant,
+    operands: VariantOperands,
+    schedule: FwdSchedule,
+    q_refs: QRefs,
+    kv_refs: KVRefs,
+    out_refs: OutRefs,
+    row_state: RowStateRefs,
+    row_end_sum_vmem_ref: jax.Ref,
+    check_refs: CheckRefs | None,
+    num_valid_keys: int | None = None,
+) -> tuple[
+    Callable[[jax.Array, jax.Array, tuple], tuple],
+    Callable[[jax.Array], RowVisits],
+]:
+    """Bind the staged refs once and return the row step and its visit order."""
+    num_fragments = traits.bq // FRAGMENT_ROWS
+    pipeline = MxuPipeline.allocate(
+        head_dim_v=traits.head_dim_v,
+        has_mode_free_accumulate=zeroes_row_start(num_fragments),
+    )
+    layout = dense_row_layout(
+        traits,
+        variant,
+        schedule,
+        variant.mask_offset(operands),
+        pipeline.delays,
+        num_valid_keys,
+    )
+    geometry = layout.geometry
+    body_tiles = dense_body_tiles(num_fragments)
+    bodies_per_block = traits.num_k_compute_tiles // body_tiles
+    last_block_keys = None
+    last_block_tiles = traits.num_k_compute_tiles
+    if num_valid_keys is not None:
+        last_block_keys = (
+            num_valid_keys - (schedule.num_kv_blocks - 1) * traits.bkv
         )
-        if not self.runs_loop_bodies:
-            return
-        # A row's first body precedes the body that ends it, and a body
-        # finishes items of the body before it alone.
-        assert traits.num_k_compute_tiles % self.body_tiles == 0, traits
-        assert (
-            min(self.bodies_per_block, self.last_block_bodies)
-            >= MIN_BLOCK_BODIES
-        ), (self.bodies_per_block, self.last_block_bodies)
-        assert self.body_tiles * self.num_fragments >= delays.pv_pop, traits
+        last_block_tiles = -(-last_block_keys // MXU_COLUMNS)
+    last_block_bodies = -(-last_block_tiles // body_tiles)
+    has_checked_units = dense_has_checked_units(
+        schedule.num_kv_blocks, num_fragments
+    )
+    has_masked_interior = (
+        layout.plan is None and geometry.left is not None and has_checked_units
+    )
+    mask_single_block = masks_single_block_rows(
+        variant, traits.block_sizes, schedule.num_kv_blocks
+    )
+    is_single_block_row = schedule.num_kv_blocks == 1 and (
+        variant.window == (None, None) or mask_single_block
+    )
+    assert traits.head_fold == 1, traits.head_fold
+    assert (check_refs is not None) == has_checked_units
+    assert not has_checked_units or num_fragments >= pipeline.delays.pv_pop
+    if not is_single_block_row and (
+        layout.plan is None or not layout.never_visits_interior
+    ):
+        assert traits.num_k_compute_tiles % body_tiles == 0, traits
+        assert min(bodies_per_block, last_block_bodies) >= MIN_BLOCK_BODIES
+        assert body_tiles * num_fragments >= pipeline.delays.pv_pop, traits
+    loop_items = body_items(traits)
 
-    @functools.cached_property
-    def body_tiles(self) -> int:
-        return dense_body_tiles(self.num_fragments)
+    def _run_row(g: jax.Array, si: jax.Array, carry: tuple) -> tuple:
+        """A row: one pipeline from its first tile to its drain, then the guard
+        replay, the lse and the output copy. carry is dense_fwd_body's row
+        carry."""
+        q_loaded, q_inflight, q_slot, kv_carry, num_out_copies = carry
+        next_g, next_si = row_after(schedule, g, si)
+        ahead = dense_first_blocks(
+            traits, schedule, next_g, next_si, layout.visits
+        )
+        (base_head, q_tok), (q_loaded, q_inflight, q_slot) = _advance_q_row(
+            (g, si), (next_g, next_si), (q_loaded, q_inflight, q_slot)
+        )
+        finish = RowFinish(
+            is_live=jnp.int32(1),
+            si=si,
+            q_tok=q_tok,
+            base_head=base_head,
+            num_blend_rows=jnp.int32(0),
+            prev_out_tok=jnp.int32(0),
+            out_count=num_out_copies,
+            parity=MXU_ROW_PARITY,
+        )
+        out_slot = row_out_slot(traits, finish)
+        # The row's last items write its stage slot.
+        wait_row_out_slot(traits, out_refs, finish, out_slot)
+        sink = _row_sink(base_head)
+        if zeroes_row_start(num_fragments):
+            o_ref = row_state.o_vmem_ref.at[MXU_ROW_PARITY]
+            o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
+        row = _dense_row(si, base_head, q_slot, kv_carry, out_slot, sink)
+        if is_single_block_row:
+            run = _run_single_block_row
+        elif layout.plan is None:
+            run = _run_runtime_row
+        else:
+            run = _run_static_row
+        kv_carry, last = run(row, ahead)
+        _finish_row(g, row, finish, sink, last.slot)
+        wait_row_block(kv_carry)
+        return q_loaded, q_inflight, q_slot, kv_carry, num_out_copies + 1
 
-    @property
-    def bodies_per_block(self) -> int:
-        return self.traits.num_k_compute_tiles // self.body_tiles
-
-    @property
-    def last_block_keys(self) -> int | None:
-        """The valid keys of the kv axis's last block; None when the mask shows
-        no padded key."""
-        if self.num_valid_keys is None:
-            return None
-        return (
-            self.num_valid_keys
-            - (self.schedule.num_kv_blocks - 1) * self.traits.bkv
+    def _dense_row(
+        si: jax.Array,
+        base_head: jax.Array,
+        q_slot: jax.Array,
+        kv_carry: tuple,
+        out_slot: jax.Array,
+        sink: jax.Array | None,
+    ) -> DenseRow:
+        """Row si of the head at base_head as it starts, its Q at q_slot."""
+        visits = layout.visits(si)
+        interior_start, interior_end, num_masked = layout.interior_visits(
+            si, visits, has_masked_interior=has_masked_interior
+        )
+        return DenseRow(
+            visits=visits,
+            base_head=base_head,
+            ops=_row_ops(q_slot, layout.q_first(si)),
+            kv_carry=kv_carry,
+            interior_start=interior_start,
+            interior_end=interior_end,
+            num_masked=num_masked,
+            row_end=RowEnd(out_slot, sink, row_end_sum_vmem_ref),
+            start_state=pipeline.idle_state(),
         )
 
-    @property
-    def last_block_tiles(self) -> int:
-        """The tiles of the kv axis's last block that hold a valid key."""
-        if self.last_block_keys is None:
-            return self.traits.num_k_compute_tiles
-        return -(-self.last_block_keys // MXU_COLUMNS)
+    def _row_ops(q_slot: jax.Array, q_first: jax.Array) -> DenseFragmentOps:
+        """The ops of the row whose Q, from row q_first, is staged at q_slot."""
+        return DenseFragmentOps(
+            traits,
+            variant,
+            operands,
+            q_refs,
+            kv_refs,
+            row_state,
+            out_refs.o_stage_vmem_ref,
+            q_slot,
+            geometry,
+            q_first,
+        )
 
-    @property
-    def last_block_bodies(self) -> int:
-        """The bodies of the kv axis's last block that hold a valid key."""
-        return -(-self.last_block_tiles // self.body_tiles)
+    def _run_single_block_row(
+        row: DenseRow, ahead: tuple[BlockDesc, BlockDesc]
+    ) -> tuple[tuple, StagedBlocks]:
+        """A row over a kv axis of one block: one segment, then the drain."""
+        kv_carry, staged = _step_block(
+            0, row.visits, ahead, row.base_head, row.kv_carry
+        )
+        state = pipeline.advance(
+            row.start_state,
+            _single_block_row_items(),
+            row.ops.with_tiles(staged.slot, staged.key, 0, row.row_end),
+        )
+        _drain_row(row, state)
+        return kv_carry, staged
 
-    def last_visit_bodies(self, row: DenseRow) -> jax.Array | int:
+    def _run_runtime_row(
+        row: DenseRow, ahead: tuple[BlockDesc, BlockDesc]
+    ) -> tuple[tuple, StagedBlocks]:
+        """A row under the runtime layout: masked row-start segment, interior
+        visits, masked visits, masked last body."""
+        entry, staged = _run_row_start(row, is_masked=True)
+        kv_carry, probs, staged = _run_interior(row, ahead, entry, staged)
+        kv_carry, probs, staged = _run_masked_visits(
+            row, ahead, entry, (kv_carry, probs, staged)
+        )
+        assumed = _loop_tail(row.ops.masked(), entry.state)
+        _run_row_end(row, probs, assumed, staged)
+        return kv_carry, staged
+
+    def _run_full_row(
+        row: DenseRow, ahead: tuple[BlockDesc, BlockDesc]
+    ) -> tuple[tuple, StagedBlocks]:
+        """A row without a mask: row-start segment, visits, last body."""
+        entry, staged = _run_row_start(row, is_masked=False)
+        kv_carry, probs, staged = _run_interior(row, ahead, entry, staged)
+        _run_row_end(row, probs, _loop_tail(row.ops, entry.state), staged)
+        return kv_carry, staged
+
+    def _run_static_row(
+        row: DenseRow, ahead: tuple[BlockDesc, BlockDesc]
+    ) -> tuple[tuple, StagedBlocks]:
+        """A row under the static plan: left segments, then interior visits and
+        right segments up to the drain."""
+        plan = layout.plan
+        if not (plan.left or plan.right):
+            return _run_full_row(row, ahead)
+        kv_carry, state = row.kv_carry, row.start_state
+        staged = None
+        if plan.left:
+            kv_carry, state, staged = _run_segments(
+                row,
+                ahead,
+                plan.left,
+                0,
+                (kv_carry, state),
+                stages_next=bool(plan.right),
+                writes_checkpoints=True,
+            )
+        if not plan.right:
+            _drain_row(row, state)
+            return kv_carry, staged
+        return _run_interior_and_right(
+            row._replace(kv_carry=kv_carry, start_state=state),
+            ahead,
+            staged,
+        )
+
+    def _run_interior_and_right(
+        row: DenseRow,
+        ahead: tuple[BlockDesc, BlockDesc],
+        left_blocks: StagedBlocks | None,
+    ) -> tuple[tuple, StagedBlocks]:
+        """A static row after its left segments, which left row.start_state and
+        the blocks left_blocks (None without them): interior visits, right
+        segments, drain. A row that visits no interior block starts on the right
+        segments; both copies run to the drain, so each leaves the MXUs' staging
+        registers empty."""
+        plan = layout.plan
+
+        def _right(kv_carry, state, first_segment):
+            kv_carry, state, staged = _run_segments(
+                row,
+                ahead,
+                (first_segment, *plan.right[1:]),
+                row.interior_end,
+                (kv_carry, state),
+                stages_next=False,
+            )
+            _drain_row(row, state)
+            return kv_carry, staged
+
+        def _with_interior(kv_carry):
+            interior_row = row._replace(kv_carry=kv_carry)
+            entry, staged = _run_row_start(
+                interior_row, is_masked=bool(plan.left), prev=left_blocks
+            )
+            kv_carry, probs, _ = _run_interior(
+                interior_row, ahead, entry, staged
+            )
+            state = PipelineState(
+                probs=probs, tail=_loop_tail(row.ops, entry.state)
+            )
+            return _right(kv_carry, state, plan.right[0])
+
+        def _without_interior(kv_carry):
+            segment = plan.right_row_start or plan.right[0]
+            return _right(kv_carry, row.start_state, segment)
+
+        if _always_visits_interior():
+            return _with_interior(row.kv_carry)
+        if layout.never_visits_interior:
+            return _without_interior(row.kv_carry)
+        return lax.cond(
+            row.interior_end > row.interior_start,
+            _with_interior,
+            _without_interior,
+            row.kv_carry,
+        )
+
+    def _finish_row(
+        g: jax.Array,
+        row: DenseRow,
+        finish: RowFinish,
+        sink: jax.Array | None,
+        last_slot: jax.Array,
+    ) -> None:
+        """A row's lse, the replay of its final unit when its finished row sums
+        flag the guard, and its output copy. last_slot holds its last block."""
+        out_slot = row_out_slot(traits, finish)
+        row_guard = guard_flag(traits, row_end_sum_vmem_ref[...])
+        if variant.return_lse:
+            finish_row_lse(
+                traits,
+                row_state,
+                out_refs,
+                g,
+                finish,
+                None if sink is None else [sink],
+                None,
+            )
+
+        @pl.when(row_guard > 0)
+        def _replay():
+            _replay_row_end(row, finish, last_slot)
+            finish_row_sums(traits, row_state, MXU_ROW_PARITY)
+            finish_row_lse_and_sinks(
+                traits,
+                variant,
+                operands,
+                schedule,
+                row_state,
+                out_refs,
+                g,
+                finish,
+            )
+            _normalize_row_out(out_slot)
+
+        o_copy(
+            traits, out_refs, finish.base_head, finish.q_tok, out_slot
+        ).start()
+
+    def _last_visit_bodies(row: DenseRow) -> jax.Array | int:
         """The bodies of row's last visit: last_block_bodies when it is the kv
         axis's last block."""
-        if self.last_block_bodies == self.bodies_per_block:
-            return self.bodies_per_block
-        if self.geometry.right is None:
-            return self.last_block_bodies
+        if last_block_bodies == bodies_per_block:
+            return bodies_per_block
+        if geometry.right is None:
+            return last_block_bodies
         visits = row.visits
         return jnp.where(
             visits.block_of(visits.num_visits - 1)
-            == self.schedule.num_kv_blocks - 1,
-            self.last_block_bodies,
-            self.bodies_per_block,
+            == schedule.num_kv_blocks - 1,
+            last_block_bodies,
+            bodies_per_block,
         )
 
-    def padded_tiles(self, first_tile: int, num_tiles: int) -> frozenset[int]:
+    def _padded_tiles(first_tile: int, num_tiles: int) -> frozenset[int]:
         """Which of num_tiles tiles from first_tile of the kv axis's last block,
         counted from first_tile, hold a padded key."""
-        if self.last_block_keys is None:
+        if last_block_keys is None:
             return frozenset()
         return frozenset(
             tile
             for tile in range(num_tiles)
-            if (first_tile + tile + 1) * MXU_COLUMNS > self.last_block_keys
+            if (first_tile + tile + 1) * MXU_COLUMNS > last_block_keys
         )
 
-    @property
-    def num_fragments(self) -> int:
-        return self.traits.bq // FRAGMENT_ROWS
-
-    @property
-    def has_checked_units(self) -> bool:
-        return dense_has_checked_units(
-            self.schedule.num_kv_blocks, self.num_fragments
-        )
-
-    @property
-    def masks_single_block_rows(self) -> bool:
-        return masks_single_block_rows(
-            self.variant, self.traits.block_sizes, self.schedule.num_kv_blocks
-        )
-
-    @property
-    def is_single_block_row(self) -> bool:
-        """Whether a row is one segment over a kv axis of one block: without a
-        mask, or under one whose items the segment masks."""
-        return self.schedule.num_kv_blocks == 1 and (
-            self.variant.window == (None, None) or self.masks_single_block_rows
-        )
-
-    @functools.cached_property
-    def single_block_row_items(self) -> tuple[WorkItem, ...]:
+    def _single_block_row_items() -> tuple[WorkItem, ...]:
         """The one segment of a single-block row. Without a mask it masks the
         tiles that hold a padded key; under a static mask it runs the items
         that see a key, masked where the mask cuts them; under a runtime
         offset it masks every item."""
-        traits, schedule = self.traits, self.schedule
         num_tiles = traits.num_k_compute_tiles
-        if not self.masks_single_block_rows:
-            return single_block_items(traits, self.padded_tiles(0, num_tiles))
-        if not isinstance(self.geometry.shift, int):
+        if not mask_single_block:
+            return single_block_items(traits, _padded_tiles(0, num_tiles))
+        if not isinstance(geometry.shift, int):
             return single_block_items(traits, frozenset(range(num_tiles)))
         q_blocks = range(
             schedule.first_row, schedule.first_row + schedule.num_rows
         )
-        return masked_block_items(traits, self.geometry, q_blocks)
+        return masked_block_items(traits, geometry, q_blocks)
 
-    @property
-    def runs_loop_bodies(self) -> bool:
-        """Whether a row may run rolled loop bodies: not when every row is one
-        segment or static segments alone."""
-        if self.is_single_block_row:
-            return False
-        layout = self.layout
-        return layout.plan is None or not layout.never_visits_interior
-
-    @property
-    def geometry(self) -> MaskGeometry:
-        return self.layout.geometry
-
-    @property
-    def has_masked_interior(self) -> bool:
-        """Whether a runtime-plan row's interior loop masks its items: under a
-        left bound in a build with checked units."""
-        return (
-            self.layout.plan is None
-            and self.geometry.left is not None
-            and self.has_checked_units
-        )
-
-    def final_unit(self, row: DenseRow) -> jax.Array | int:
+    def _final_unit(row: DenseRow) -> jax.Array | int:
         """The first visit of row's final unit, its masked visits and at least
         its last FINAL_UNIT_SPAN; 0 when no unit is checked."""
-        if not self.has_checked_units:
+        if not has_checked_units:
             return 0
         span = jnp.maximum(row.num_masked + 1, FINAL_UNIT_SPAN)
         return jnp.maximum(row.visits.num_visits - span, 0)
 
-    @functools.cached_property
-    def loop_items(self) -> tuple[WorkItem, ...]:
-        return body_items(self.traits)
-
-    def step_block(
-        self,
+    def _step_block(
         visit: jax.Array | int,
         visits: RowVisits,
         ahead: tuple[BlockDesc, BlockDesc],
@@ -1254,20 +1438,18 @@ class DenseMxuLoop:
         """Step the kv ring at the top of visit visit: start the block two
         visits ahead; ahead is the next row's first two descriptors. The visit
         waits for the next visit's block where it first reads it."""
-        ahead_block = self.ahead_block(
-            visit, visits, ahead, base_head, kv_carry
+        ahead_block = _ahead_block(visit, visits, ahead, base_head, kv_carry)
+        return start_ahead_block(kv_carry, ahead_block), _staged_blocks(
+            visits, visit, kv_carry
         )
-        return self.start_ahead_block(
-            kv_carry, ahead_block
-        ), self.staged_blocks(visits, visit, kv_carry)
 
-    def staged_blocks(
-        self, visits: RowVisits, visit: jax.Array | int, kv_carry: tuple
+    def _staged_blocks(
+        visits: RowVisits, visit: jax.Array | int, kv_carry: tuple
     ) -> StagedBlocks:
         """Visit visit's block and the next visit's, by the kv carry at the
         visit's top."""
         slot, next_slot, _, is_next_fresh, _, _ = kv_carry
-        bkv = self.traits.bkv
+        bkv = traits.bkv
         return StagedBlocks(
             slot=slot,
             next_slot=next_slot,
@@ -1276,8 +1458,7 @@ class DenseMxuLoop:
             is_next_fresh=is_next_fresh,
         )
 
-    def ahead_block(
-        self,
+    def _ahead_block(
         visit: jax.Array | int,
         visits: RowVisits,
         ahead: tuple[BlockDesc, BlockDesc],
@@ -1285,19 +1466,23 @@ class DenseMxuLoop:
         kv_carry: tuple,
     ) -> tuple[BlockDesc, jax.Array, jax.Array]:
         """The descriptor, slot and freshness of the block two visits ahead."""
-        blocks = self.blocks
         _, next_slot, _, _, _, next_desc = kv_carry
         first_next_row_desc, second_next_row_desc = ahead
         ahead_desc = select_desc(
             visit + 2 < visits.num_visits,
-            blocks.desc(base_head, visits.block_of(visit + 2)),
+            dense_desc(
+                traits,
+                schedule,
+                base_head,
+                visits.block_of(visit + 2),
+            ),
             select_desc(
                 visit + 2 == visits.num_visits,
                 first_next_row_desc,
                 second_next_row_desc,
             ),
         )
-        is_ahead_fresh = blocks.is_fresh(ahead_desc, next_desc).astype(
+        is_ahead_fresh = needs_kv_load(traits, ahead_desc, next_desc).astype(
             jnp.int32
         )
         ahead_slot = jnp.where(
@@ -1306,7 +1491,7 @@ class DenseMxuLoop:
         return ahead_desc, ahead_slot, is_ahead_fresh
 
     def wait_next_block(
-        self, staged: StagedBlocks, is_due: jax.Array | bool = True
+        staged: StagedBlocks, is_due: jax.Array | bool = True
     ) -> None:
         """Wait for the block of the visit after staged's where is_due, when it
         is fresh: before the visit's last tile, which stages that block's first
@@ -1316,19 +1501,18 @@ class DenseMxuLoop:
 
         @pl.when(jnp.logical_and(is_due, staged.is_next_fresh > 0))
         def _wait_next_block():
-            wait_rotated_kv_block(self.traits, self.kv_refs, staged.next_slot)
+            wait_rotated_kv_block(traits, kv_refs, staged.next_slot)
 
-    def wait_row_block(self, kv_carry: tuple) -> None:
+    def wait_row_block(kv_carry: tuple) -> None:
         """Wait for the next row's first block, which a row's last visit leaves
         in flight; kv_carry is the carry that visit's step returned."""
         slot, _, is_fresh, _, _, _ = kv_carry
 
         @pl.when(is_fresh > 0)
         def _wait_row_block():
-            wait_rotated_kv_block(self.traits, self.kv_refs, slot)
+            wait_rotated_kv_block(traits, kv_refs, slot)
 
     def start_ahead_block(
-        self,
         kv_carry: tuple,
         ahead_block: tuple[BlockDesc, jax.Array, jax.Array],
     ) -> tuple:
@@ -1338,7 +1522,7 @@ class DenseMxuLoop:
 
         @pl.when(is_ahead_fresh > 0)
         def _start_ahead_block():
-            self.blocks.start(ahead_desc, ahead_slot)
+            start_kv_block(traits, kv_refs, *ahead_desc, ahead_slot)
 
         return (
             next_slot,
@@ -1349,8 +1533,7 @@ class DenseMxuLoop:
             ahead_desc,
         )
 
-    def run_body(
-        self,
+    def _run_body(
         ops: DenseFragmentOps,
         assumed: Tail,
         staged: StagedBlocks,
@@ -1360,38 +1543,34 @@ class DenseMxuLoop:
         """One loop body: body_tiles tiles from tile body * body_tiles of
         staged's block. It stages the next body's first K tile, the next
         block's after the block's last body, which waits for that block."""
-        pipeline = self.pipeline
-        first_tile = body * self.body_tiles
-        is_block_end = body == self.bodies_per_block - 1
-        self.wait_next_block(staged, is_block_end)
+        first_tile = body * body_tiles
+        is_block_end = body == bodies_per_block - 1
+        wait_next_block(staged, is_block_end)
         next_ops = ops.with_tiles(
             jnp.where(is_block_end, staged.next_slot, staged.slot),
             jnp.where(is_block_end, staged.next_key, staged.key),
-            jnp.where(is_block_end, 0, first_tile + self.body_tiles),
+            jnp.where(is_block_end, 0, first_tile + body_tiles),
         )
         body_state = pipeline.advance(
             PipelineState(probs=probs, tail=assumed),
-            self.loop_items,
+            loop_items,
             ops.with_tiles(staged.slot, staged.key, first_tile),
             next_k_tile=lambda: next_ops.k_tile(0),
         )
         pipeline.check_loop_tail(body_state.tail, assumed)
         return body_state.probs
 
-    def loop_tail(
-        self, ops: DenseFragmentOps, state_before: PipelineState
-    ) -> Tail:
+    def _loop_tail(ops: DenseFragmentOps, state_before: PipelineState) -> Tail:
         """The tail a loop body assumes after the segment before it."""
-        pipeline = self.pipeline
         return pipeline.tail_of(
-            self.loop_items,
+            loop_items,
             ops,
             slot_base=state_before.tail.end_slot(pipeline.num_slots),
             has_staged_next_k=True,
         )
 
-    def visit_bodies(
-        self, row: DenseRow, entry: LoopEntry, visit: jax.Array
+    def _visit_bodies(
+        row: DenseRow, entry: LoopEntry, visit: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
         """(first, end) of visit visit's loop bodies; the row's last visit
         leaves its last body to the row's end."""
@@ -1399,13 +1578,12 @@ class DenseMxuLoop:
             jnp.where(visit == entry.first_visit, entry.first_body, 0),
             jnp.where(
                 visit == row.visits.num_visits - 1,
-                self.last_visit_bodies(row) - 1,
-                self.bodies_per_block,
+                _last_visit_bodies(row) - 1,
+                bodies_per_block,
             ),
         )
 
-    def run_interior(
-        self,
+    def _run_interior(
         row: DenseRow,
         ahead: tuple[BlockDesc, BlockDesc],
         entry: LoopEntry,
@@ -1413,13 +1591,13 @@ class DenseMxuLoop:
     ) -> tuple[tuple, tuple[jax.Array, ...], StagedBlocks]:
         """Row's rolled interior visits from entry's to row.interior_end; staged
         holds the block its first segments ran."""
-        loop_ops = row.ops.masked() if self.has_masked_interior else row.ops
-        assumed = self.loop_tail(loop_ops, entry.state)
-        self.pipeline.check_loop_tail(entry.state.tail, assumed)
-        if self.has_checked_units:
-            run_visit = self.run_checked_visit
+        loop_ops = row.ops.masked() if has_masked_interior else row.ops
+        assumed = _loop_tail(loop_ops, entry.state)
+        pipeline.check_loop_tail(entry.state.tail, assumed)
+        if has_checked_units:
+            run_visit = _run_checked_visit
         else:
-            run_visit = self.run_visit
+            run_visit = _run_visit
         kv_carry, probs, staged = lax.fori_loop(
             entry.first_visit,
             row.interior_end,
@@ -1428,8 +1606,7 @@ class DenseMxuLoop:
         )
         return kv_carry, probs, staged
 
-    def run_visit(
-        self,
+    def _run_visit(
         row: DenseRow,
         ahead: tuple[BlockDesc, BlockDesc],
         entry: LoopEntry,
@@ -1440,18 +1617,17 @@ class DenseMxuLoop:
         """A visit of a build without checked units: the block step, then its
         bodies. carry is (kv carry, probs, blocks of the visit before)."""
         kv_carry, probs, _ = carry
-        kv_carry, staged = self.step_block(
+        kv_carry, staged = _step_block(
             visit, row.visits, ahead, row.base_head, kv_carry
         )
         probs = lax.fori_loop(
-            *self.visit_bodies(row, entry, visit),
-            partial(self.run_body, assumed.ops, assumed, staged),
+            *_visit_bodies(row, entry, visit),
+            partial(_run_body, assumed.ops, assumed, staged),
             probs,
         )
         return kv_carry, probs, staged
 
-    def body_tail(
-        self,
+    def _body_tail(
         assumed: Tail,
         blocks: tuple[StagedBlocks, StagedBlocks],
         body: jax.Array | int,
@@ -1466,14 +1642,13 @@ class DenseMxuLoop:
             jnp.where(is_first, prev.key, staged.key),
             jnp.where(
                 is_first,
-                self.traits.num_k_compute_tiles - self.body_tiles,
-                (body - 1) * self.body_tiles,
+                traits.num_k_compute_tiles - body_tiles,
+                (body - 1) * body_tiles,
             ),
         )
         return assumed.with_ops(ops)
 
-    def run_masked_visits(
-        self,
+    def _run_masked_visits(
         row: DenseRow,
         ahead: tuple[BlockDesc, BlockDesc],
         entry: LoopEntry,
@@ -1482,20 +1657,20 @@ class DenseMxuLoop:
         """Row's masked visits, from row.interior_end on, as masked loop bodies;
         each finishes the body before with masks at that body's tiles."""
         masked_ops = row.ops.masked()
-        assumed = self.loop_tail(masked_ops, entry.state)
+        assumed = _loop_tail(masked_ops, entry.state)
 
         def _visit(visit, carry):
             kv_carry, probs, prev = carry
-            kv_carry, staged = self.step_block(
+            kv_carry, staged = _step_block(
                 visit, row.visits, ahead, row.base_head, kv_carry
             )
 
             def _body(body, probs):
-                tail = self.body_tail(assumed, (prev, staged), body)
-                return self.run_body(masked_ops, tail, staged, body, probs)
+                tail = _body_tail(assumed, (prev, staged), body)
+                return _run_body(masked_ops, tail, staged, body, probs)
 
             probs = lax.fori_loop(
-                *self.visit_bodies(row, entry, visit), _body, probs
+                *_visit_bodies(row, entry, visit), _body, probs
             )
             return kv_carry, probs, staged
 
@@ -1503,8 +1678,7 @@ class DenseMxuLoop:
             row.interior_end, row.visits.num_visits, _visit, carry
         )
 
-    def run_checked_visit(
-        self,
+    def _run_checked_visit(
         row: DenseRow,
         ahead: tuple[BlockDesc, BlockDesc],
         entry: LoopEntry,
@@ -1516,18 +1690,17 @@ class DenseMxuLoop:
         checks the unit before; the block two visits ahead starts after it, once
         that unit's block can no longer replay from its slot."""
         kv_carry, probs, prev = carry
-        staged = self.staged_blocks(row.visits, visit, kv_carry)
+        staged = _staged_blocks(row.visits, visit, kv_carry)
         blocks = (prev, staged)
-        probs = self.run_first_body(row, entry, assumed, visit, blocks, probs)
-        kv_carry = self.start_ahead_block(
+        probs = _run_first_body(row, entry, assumed, visit, blocks, probs)
+        kv_carry = start_ahead_block(
             kv_carry,
-            self.ahead_block(visit, row.visits, ahead, row.base_head, kv_carry),
+            _ahead_block(visit, row.visits, ahead, row.base_head, kv_carry),
         )
-        probs = self.run_later_bodies(row, entry, assumed, visit, blocks, probs)
+        probs = _run_later_bodies(row, entry, assumed, visit, blocks, probs)
         return kv_carry, probs, staged
 
-    def run_first_body(
-        self,
+    def _run_first_body(
         row: DenseRow,
         entry: LoopEntry,
         assumed: Tail,
@@ -1538,20 +1711,20 @@ class DenseMxuLoop:
         """A checked visit's first body (checked_body), unless the row's first
         segments ran it. It finishes the last tile of the unit before, which
         writes the visit's checkpoint."""
-        unit_end_tail = self.loop_body_tail(assumed, blocks, 0)
+        unit_end_tail = _loop_body_tail(assumed, blocks, 0)
         unit_end_tail = unit_end_tail.with_ops(
-            self.unit_end_ops(unit_end_tail.ops, visit, self.body_tiles - 1)
+            _unit_end_ops(unit_end_tail.ops, visit, body_tiles - 1)
         )
 
         def _checked(probs):
-            state = self.checked_body(
+            state = _checked_body(
                 row,
                 visit,
                 blocks,
                 PipelineState(probs=probs, tail=unit_end_tail),
                 assumed.ops,
             )
-            self.pipeline.check_loop_tail(state.tail, assumed)
+            pipeline.check_loop_tail(state.tail, assumed)
             return state.probs
 
         if entry.first_body == 0:
@@ -1560,8 +1733,7 @@ class DenseMxuLoop:
             visit == entry.first_visit, lambda probs: probs, _checked, probs
         )
 
-    def run_later_bodies(
-        self,
+    def _run_later_bodies(
         row: DenseRow,
         entry: LoopEntry,
         assumed: Tail,
@@ -1578,23 +1750,23 @@ class DenseMxuLoop:
         is_last_visit = visit == row.visits.num_visits - 1
         # The last visit writes over the checkpoint of its own unit, which the
         # row's final unit does not read.
-        writing_ops = self.unit_end_ops(
+        writing_ops = _unit_end_ops(
             loop_ops,
             visit + jnp.logical_not(is_last_visit).astype(jnp.int32),
-            self.body_tiles - 1,
+            body_tiles - 1,
         )
-        second_body = partial(self.run_second_body, assumed, staged)
+        second_body = partial(_run_second_body, assumed, staged)
 
         def _body(body, probs):
-            tail = self.loop_body_tail(assumed, blocks, body)
-            return self.run_body(writing_ops, tail, staged, body, probs)
+            tail = _loop_body_tail(assumed, blocks, body)
+            return _run_body(writing_ops, tail, staged, body, probs)
 
-        _, body_end = self.visit_bodies(row, entry, visit)
+        _, body_end = _visit_bodies(row, entry, visit)
         # Note (david): the second body is its own segment, not a loop body,
         # so the ahead block's DMA start joins its basic block.
-        is_block_end = self.bodies_per_block == SECOND_BODY + 1
+        is_block_end = bodies_per_block == SECOND_BODY + 1
         second_ops = writing_ops if is_block_end else loop_ops
-        if is_block_end or self.last_block_bodies == SECOND_BODY + 1:
+        if is_block_end or last_block_bodies == SECOND_BODY + 1:
             # The row's end runs the second body of a last visit of two bodies.
             probs = lax.cond(
                 body_end > SECOND_BODY,
@@ -1608,8 +1780,7 @@ class DenseMxuLoop:
             return probs
         return lax.fori_loop(SECOND_BODY + 1, body_end, _body, probs)
 
-    def loop_body_tail(
-        self,
+    def _loop_body_tail(
         assumed: Tail,
         blocks: tuple[StagedBlocks, StagedBlocks],
         body: jax.Array | int,
@@ -1618,10 +1789,9 @@ class DenseMxuLoop:
         loop's items are masked."""
         if not assumed.ops.masks_all:
             return assumed
-        return self.body_tail(assumed, blocks, body)
+        return _body_tail(assumed, blocks, body)
 
-    def run_second_body(
-        self,
+    def _run_second_body(
         assumed: Tail,
         staged: StagedBlocks,
         body_ops: DenseFragmentOps,
@@ -1631,10 +1801,10 @@ class DenseMxuLoop:
         first body's items with FlaggedTailOps: they add nothing once a replay
         redid them."""
         first_body_ops = assumed.ops
-        if self.geometry.has_deferred_anchors:
+        if geometry.has_deferred_anchors:
             # The first body may be a masked row-start segment whose tiles
             # hold anchors.
-            first_body_ops = self.body_tail(
+            first_body_ops = _body_tail(
                 assumed.with_ops(assumed.ops.masked()),
                 (staged, staged),
                 SECOND_BODY,
@@ -1642,27 +1812,26 @@ class DenseMxuLoop:
         tail = assumed.with_ops(
             FlaggedTailOps(
                 first_body_ops,
-                self.check_refs.unit_guard_smem_ref[0] > 0,
+                check_refs.unit_guard_smem_ref[0] > 0,
                 is_row_bound=is_row_bound,
             )
         )
-        return self.run_body(body_ops, tail, staged, SECOND_BODY, probs)
+        return _run_body(body_ops, tail, staged, SECOND_BODY, probs)
 
-    def unit_end_ops(
-        self, ops: DenseFragmentOps, unit: jax.Array | int, tile: int
+    def _unit_end_ops(
+        ops: DenseFragmentOps, unit: jax.Array | int, tile: int
     ) -> DenseFragmentOps:
         """ops whose items of tile key tile, check unit unit - 1's last tile,
         also write the row state they leave into unit's checkpoint."""
         index = lax.rem(unit, NUM_CHECKPOINTS)
         unit_end = UnitCheckpoint(
             tile=tile,
-            row_sum_vmem_ref=self.check_refs.checkpoint_sum_vmem_ref.at[index],
-            o_vmem_ref=self.check_refs.checkpoint_o_vmem_ref.at[index],
+            row_sum_vmem_ref=check_refs.checkpoint_sum_vmem_ref.at[index],
+            o_vmem_ref=check_refs.checkpoint_o_vmem_ref.at[index],
         )
         return dataclasses.replace(ops, unit_end=unit_end)
 
-    def checked_body(
-        self,
+    def _checked_body(
         row: DenseRow,
         visit: jax.Array | int,
         blocks: tuple[StagedBlocks, StagedBlocks],
@@ -1675,18 +1844,17 @@ class DenseMxuLoop:
         _, staged = blocks
         largest = LargestSums()
         ops = loop_ops.with_tiles(staged.slot, staged.key, 0)
-        next_ops = loop_ops.with_tiles(staged.slot, staged.key, self.body_tiles)
-        state = self.pipeline.advance(
+        next_ops = loop_ops.with_tiles(staged.slot, staged.key, body_tiles)
+        state = pipeline.advance(
             state_before,
-            self.loop_items,
+            loop_items,
             dataclasses.replace(ops, largest=largest),
             next_k_tile=lambda: next_ops.k_tile(0),
         )
-        self.check_unit(row, visit, blocks, largest, state)
+        _check_unit(row, visit, blocks, largest, state)
         return state
 
-    def run_segments(
-        self,
+    def _run_segments(
         row: DenseRow,
         ahead: tuple[BlockDesc, BlockDesc],
         segments: Sequence[BlockSegment],
@@ -1705,41 +1873,41 @@ class DenseMxuLoop:
         prev = None
         for index, segment in enumerate(segments):
             visit = first_visit + index
-            is_checked = self.has_checked_units and segment.first_body > 0
-            ahead_block = self.ahead_block(
+            is_checked = has_checked_units and segment.first_body > 0
+            ahead_block = _ahead_block(
                 visit, row.visits, ahead, row.base_head, kv_carry
             )
-            staged = self.staged_blocks(row.visits, visit, kv_carry)
+            staged = _staged_blocks(row.visits, visit, kv_carry)
             ops = row.ops.with_tiles(
                 staged.slot, staged.key, 0, row_end=row.row_end
             )
             if is_checked:
                 # The block before stays in its slot until its unit is
                 # checked, so the block two visits ahead starts after.
-                state = self.run_checked_segment(
+                state = _run_checked_segment(
                     row, visit, (prev, staged), ops, segment, state
                 )
                 segment = segment._replace(
                     items=segment.items[segment.first_body :]
                 )
-            kv_carry = self.start_ahead_block(kv_carry, ahead_block)
+            kv_carry = start_ahead_block(kv_carry, ahead_block)
             has_next_segment = index + 1 < len(segments)
             ends_row = not (has_next_segment or stages_next)
-            if self.has_checked_units and writes_checkpoints and not ends_row:
+            if has_checked_units and writes_checkpoints and not ends_row:
                 # A left block's last tile writes the next unit's checkpoint;
                 # the row's last block ends the row there instead.
-                ops = self.unit_end_ops(
-                    ops, visit + 1, self.traits.num_k_compute_tiles - 1
+                ops = _unit_end_ops(
+                    ops, visit + 1, traits.num_k_compute_tiles - 1
                 )
             prev = staged
             if ends_row:
-                state = self.pipeline.advance(state, segment.items, ops)
+                state = pipeline.advance(state, segment.items, ops)
                 continue
             next_ops = row.ops.with_tiles(staged.next_slot, staged.next_key, 0)
             next_tile = 0
             if has_next_segment:
                 next_tile = segments[index + 1].items[0].tile
-            state = self.run_staging_segment(
+            state = _run_staging_segment(
                 state,
                 segment.items,
                 ops,
@@ -1748,8 +1916,7 @@ class DenseMxuLoop:
             )
         return kv_carry, state, staged
 
-    def run_staging_segment(
-        self,
+    def _run_staging_segment(
         state: PipelineState,
         items: tuple[WorkItem, ...],
         ops: DenseFragmentOps,
@@ -1764,19 +1931,18 @@ class DenseMxuLoop:
             if is_start
         )
         if last_tile > 0:
-            state = self.pipeline.advance(
+            state = pipeline.advance(
                 state,
                 items[:last_tile],
                 ops,
                 next_k_tile=partial(ops.k_tile, items[last_tile].tile),
             )
-        self.wait_next_block(staged)
-        return self.pipeline.advance(
+        wait_next_block(staged)
+        return pipeline.advance(
             state, items[last_tile:], ops, next_k_tile=next_k_tile
         )
 
-    def run_checked_segment(
-        self,
+    def _run_checked_segment(
         row: DenseRow,
         visit: jax.Array | int,
         blocks: tuple[StagedBlocks, StagedBlocks],
@@ -1790,22 +1956,21 @@ class DenseMxuLoop:
         first_body = segment.items[: segment.first_body]
         next_tile = segment.items[segment.first_body].tile
         largest = LargestSums()
-        state = self.pipeline.advance(
+        state = pipeline.advance(
             state,
             first_body,
             dataclasses.replace(ops, largest=largest),
             next_k_tile=partial(ops.k_tile, next_tile),
         )
-        self.check_unit(row, visit, blocks, largest, state)
+        _check_unit(row, visit, blocks, largest, state)
         tail_ops = FlaggedTailOps(
             state.tail.ops,
-            self.check_refs.unit_guard_smem_ref[0] > 0,
+            check_refs.unit_guard_smem_ref[0] > 0,
             is_row_bound=is_row_bound,
         )
         return state._replace(tail=state.tail.with_ops(tail_ops))
 
-    def check_unit(
-        self,
+    def _check_unit(
         row: DenseRow,
         visit: jax.Array | int,
         blocks: tuple[StagedBlocks, StagedBlocks],
@@ -1815,24 +1980,22 @@ class DenseMxuLoop:
         """Flag check unit visit - 1 when largest's row sums could pass the
         guard and it is not in the row's final unit, and replay it at once;
         state is what visit visit's first body left."""
-        check_refs = self.check_refs
         check_refs.unit_guard_smem_ref[0] = jnp.where(
-            visit - 1 < self.final_unit(row),
-            guard_flag(self.traits, largest.value),
+            visit - 1 < _final_unit(row),
+            guard_flag(traits, largest.value),
             0,
         )
 
         @pl.when(check_refs.unit_guard_smem_ref[0] > 0)
         def _replay():
-            self.replay_unit(
+            _replay_unit(
                 row.ops,
                 visit,
                 blocks,
-                self.pipeline.free_slots(state.tail, REPLAY_RESULT_SLOTS),
+                pipeline.free_slots(state.tail, REPLAY_RESULT_SLOTS),
             )
 
-    def run_row_start(
-        self,
+    def _run_row_start(
         row: DenseRow,
         *,
         is_masked: bool,
@@ -1843,36 +2006,35 @@ class DenseMxuLoop:
         after left segments, whose last block prev holds, it checks their last
         unit."""
         visit = row.interior_start
-        staged = self.staged_blocks(row.visits, visit, row.kv_carry)
+        staged = _staged_blocks(row.visits, visit, row.kv_carry)
         slot = staged.slot
         ops = row.ops.with_tiles(slot, staged.key, 0)
         if is_masked:
             ops = ops.masked()
         if isinstance(visit, int) and visit == 0:
             assert row.start_state.tail is None, row.start_state.tail
-            items = row_start_items(self.traits)
+            items = row_start_items(traits)
         else:
-            items = self.loop_items
-        is_checked = self.has_checked_units and prev is not None
+            items = loop_items
+        is_checked = has_checked_units and prev is not None
         largest = LargestSums()
         if is_checked:
             ops = dataclasses.replace(ops, largest=largest)
-        next_ops = row.ops.with_tiles(slot, staged.key, self.body_tiles)
-        start_state = self.pipeline.advance(
+        next_ops = row.ops.with_tiles(slot, staged.key, body_tiles)
+        start_state = pipeline.advance(
             row.start_state,
             items,
             ops,
             next_k_tile=lambda: next_ops.k_tile(0),
         )
         if is_checked:
-            self.check_unit(row, visit, (prev, staged), largest, start_state)
-        elif self.has_checked_units:
+            _check_unit(row, visit, (prev, staged), largest, start_state)
+        elif has_checked_units:
             # A row-start segment at the row's first visit checks nothing.
-            self.check_refs.unit_guard_smem_ref[0] = jnp.int32(0)
+            check_refs.unit_guard_smem_ref[0] = jnp.int32(0)
         return LoopEntry(start_state, visit, 1), staged
 
-    def run_row_end(
-        self,
+    def _run_row_end(
         row: DenseRow,
         probs: tuple[jax.Array, ...],
         assumed: Tail,
@@ -1882,165 +2044,41 @@ class DenseMxuLoop:
         is the last visit's block, assumed the loop body's tail. Masked under
         the runtime layout; under the static one only the tiles that hold a
         padded key."""
-        last_body = self.last_visit_bodies(row) - 1
-        first_tile = last_body * self.body_tiles
+        last_body = _last_visit_bodies(row) - 1
+        first_tile = last_body * body_tiles
         end_ops = row.ops.with_tiles(
             staged.slot, staged.key, first_tile, row.row_end
         )
         masked_tiles = frozenset()
-        if self.layout.plan is None:
+        if layout.plan is None:
             end_ops = end_ops.masked()
         else:
-            masked_tiles = self.padded_tiles(first_tile, self.body_tiles)
-        last_state = self.pipeline.advance(
+            masked_tiles = _padded_tiles(first_tile, body_tiles)
+        last_state = pipeline.advance(
             PipelineState(
                 probs=probs,
-                tail=self.body_tail(assumed, (staged, staged), last_body),
+                tail=_body_tail(assumed, (staged, staged), last_body),
             ),
-            body_items(self.traits, ROW_END, masked_tiles),
+            body_items(traits, ROW_END, masked_tiles),
             end_ops,
         )
-        self.drain_row(row, last_state)
+        _drain_row(row, last_state)
 
-    def drain_row(self, row: DenseRow, state: PipelineState) -> None:
+    def _drain_row(row: DenseRow, state: PipelineState) -> None:
         """Drain a row's pipeline, then store its largest finished row sum."""
-        self.pipeline.drain(state)
+        pipeline.drain(state)
         row.row_end.store_largest_sum()
 
-    def run_single_block_row(
-        self, row: DenseRow, ahead: tuple[BlockDesc, BlockDesc]
-    ) -> tuple[tuple, StagedBlocks]:
-        """A row over a kv axis of one block: one segment, then the drain."""
-        kv_carry, staged = self.step_block(
-            0, row.visits, ahead, row.base_head, row.kv_carry
-        )
-        state = self.pipeline.advance(
-            row.start_state,
-            self.single_block_row_items,
-            row.ops.with_tiles(staged.slot, staged.key, 0, row.row_end),
-        )
-        self.drain_row(row, state)
-        return kv_carry, staged
-
-    def run_runtime_row(
-        self, row: DenseRow, ahead: tuple[BlockDesc, BlockDesc]
-    ) -> tuple[tuple, StagedBlocks]:
-        """A row under the runtime layout: masked row-start segment, interior
-        visits, masked visits, masked last body."""
-        entry, staged = self.run_row_start(row, is_masked=True)
-        kv_carry, probs, staged = self.run_interior(row, ahead, entry, staged)
-        kv_carry, probs, staged = self.run_masked_visits(
-            row, ahead, entry, (kv_carry, probs, staged)
-        )
-        assumed = self.loop_tail(row.ops.masked(), entry.state)
-        self.run_row_end(row, probs, assumed, staged)
-        return kv_carry, staged
-
-    def run_full_row(
-        self, row: DenseRow, ahead: tuple[BlockDesc, BlockDesc]
-    ) -> tuple[tuple, StagedBlocks]:
-        """A row without a mask: row-start segment, visits, last body."""
-        entry, staged = self.run_row_start(row, is_masked=False)
-        kv_carry, probs, staged = self.run_interior(row, ahead, entry, staged)
-        self.run_row_end(
-            row, probs, self.loop_tail(row.ops, entry.state), staged
-        )
-        return kv_carry, staged
-
-    def run_static_row(
-        self, row: DenseRow, ahead: tuple[BlockDesc, BlockDesc]
-    ) -> tuple[tuple, StagedBlocks]:
-        """A row under the static plan: left segments, then interior visits and
-        right segments up to the drain."""
-        plan = self.layout.plan
-        if not (plan.left or plan.right):
-            return self.run_full_row(row, ahead)
-        kv_carry, state = row.kv_carry, row.start_state
-        staged = None
-        if plan.left:
-            kv_carry, state, staged = self.run_segments(
-                row,
-                ahead,
-                plan.left,
-                0,
-                (kv_carry, state),
-                stages_next=bool(plan.right),
-                writes_checkpoints=True,
-            )
-        if not plan.right:
-            self.drain_row(row, state)
-            return kv_carry, staged
-        return self.run_interior_and_right(
-            row._replace(kv_carry=kv_carry, start_state=state),
-            ahead,
-            staged,
-        )
-
-    def run_interior_and_right(
-        self,
-        row: DenseRow,
-        ahead: tuple[BlockDesc, BlockDesc],
-        left_blocks: StagedBlocks | None,
-    ) -> tuple[tuple, StagedBlocks]:
-        """A static row after its left segments, which left row.start_state and
-        the blocks left_blocks (None without them): interior visits, right
-        segments, drain. A row that visits no interior block starts on the right
-        segments; both copies run to the drain, so each leaves the MXUs' staging
-        registers empty."""
-        plan = self.layout.plan
-
-        def _right(kv_carry, state, first_segment):
-            kv_carry, state, staged = self.run_segments(
-                row,
-                ahead,
-                (first_segment, *plan.right[1:]),
-                row.interior_end,
-                (kv_carry, state),
-                stages_next=False,
-            )
-            self.drain_row(row, state)
-            return kv_carry, staged
-
-        def _with_interior(kv_carry):
-            interior_row = row._replace(kv_carry=kv_carry)
-            entry, staged = self.run_row_start(
-                interior_row, is_masked=bool(plan.left), prev=left_blocks
-            )
-            kv_carry, probs, _ = self.run_interior(
-                interior_row, ahead, entry, staged
-            )
-            state = PipelineState(
-                probs=probs, tail=self.loop_tail(row.ops, entry.state)
-            )
-            return _right(kv_carry, state, plan.right[0])
-
-        def _without_interior(kv_carry):
-            segment = plan.right_row_start or plan.right[0]
-            return _right(kv_carry, row.start_state, segment)
-
-        if self.always_visits_interior:
-            return _with_interior(row.kv_carry)
-        if self.layout.never_visits_interior:
-            return _without_interior(row.kv_carry)
-        return lax.cond(
-            row.interior_end > row.interior_start,
-            _with_interior,
-            _without_interior,
-            row.kv_carry,
-        )
-
-    @property
-    def always_visits_interior(self) -> bool:
+    def _always_visits_interior() -> bool:
         """Whether every row of a static plan without a left edge visits an
         interior block before its right edge."""
-        plan, schedule = self.layout.plan, self.schedule
+        plan = layout.plan
         if plan.left:
             return False
-        frame = schedule.first_row * self.layout.blocks_per_row
+        frame = schedule.first_row * layout.blocks_per_row
         return frame + plan.right[0].block > 0
 
-    def replay_unit(
-        self,
+    def _replay_unit(
         ops: DenseFragmentOps,
         visit: jax.Array | int,
         blocks: tuple[StagedBlocks, StagedBlocks],
@@ -2052,28 +2090,27 @@ class DenseMxuLoop:
         rebased to the anchor the first body raised."""
         unit = visit - 1
         prev, staged = blocks
-        checkpoints = self.row_checkpoints
+        checkpoints = _row_checkpoints()
 
         @pl.when(unit > 0)
         def _restore():
             checkpoints.copy_checkpoint(unit, is_restore=True)
 
-        self.replay_block(
+        _replay_block(
             ops,
             (prev.slot, prev.key),
-            self.traits.num_k_compute_tiles,
+            traits.num_k_compute_tiles,
             unit == 0,
             result_slots,
         )
         checkpoints.copy_checkpoint(visit, is_restore=False)
         checkpoints.save_anchor(unit)
-        self.replay_block(
-            ops, (staged.slot, staged.key), self.body_tiles, False, result_slots
+        _replay_block(
+            ops, (staged.slot, staged.key), body_tiles, False, result_slots
         )
         checkpoints.rebase_checkpoint(visit, unit)
 
-    def replay_block(
-        self,
+    def _replay_block(
         ops: DenseFragmentOps,
         block: tuple[jax.Array, jax.Array],
         num_tiles: jax.Array | int,
@@ -2089,21 +2126,20 @@ class DenseMxuLoop:
             tile_ops = ops.with_tiles(kv_slot, block_key, tile)
             is_row_start = jnp.logical_and(starts_row, tile == 0)
             bounds = tile_bounds(
-                self.geometry, block_key + tile * MXU_COLUMNS
+                geometry, block_key + tile * MXU_COLUMNS
             ).from_row(ops.q_first)
 
             def _replay_fragment(fragment, fragment_carry):
-                self.replay_fragment(
+                replay_fragment(
                     tile_ops, fragment, is_row_start, bounds, result_slots
                 )
                 return fragment_carry
 
-            return lax.fori_loop(0, self.num_fragments, _replay_fragment, carry)
+            return lax.fori_loop(0, num_fragments, _replay_fragment, carry)
 
         lax.fori_loop(0, num_tiles, _replay_tile, None)
 
     def replay_fragment(
-        self,
         ops: DenseFragmentOps,
         fragment: jax.Array,
         is_row_start: jax.Array,
@@ -2113,7 +2149,7 @@ class DenseMxuLoop:
         """Fold fragment fragment against tile key 0 of ops into the row state
         with the exact rebasing softmax, both matmuls on QK_MXU through
         result_slots; bounds are the tile's."""
-        state = self.state
+        state = row_state
         score_slot, value_slot = result_slots
         item = WorkItem(fragment=fragment, tile=0)
         first_row = fragment * FRAGMENT_ROWS
@@ -2125,61 +2161,59 @@ class DenseMxuLoop:
             state.row_max_vmem_ref.at[rows],
             state.row_sum_vmem_ref.at[MXU_ROW_PARITY, rows],
             state.o_vmem_ref.at[MXU_ROW_PARITY, rows],
-            masked_logits(self.variant, scores, bounds, first_row),
+            masked_logits(variant, scores, bounds, first_row),
             is_row_start,
             value_slot,
             partial(ops.v_tile, 0),
             takes_anchor=(
                 bounds.takes_anchor(first_row)
-                if self.geometry.has_deferred_anchors
+                if geometry.has_deferred_anchors
                 else None
             ),
         )
 
-    @property
-    def row_checkpoints(self) -> RowCheckpoints:
+    def _row_checkpoints() -> RowCheckpoints:
         """The checkpoints of a row's check units."""
         return RowCheckpoints(
-            checkpoint_sum_vmem_ref=self.check_refs.checkpoint_sum_vmem_ref,
-            checkpoint_o_vmem_ref=self.check_refs.checkpoint_o_vmem_ref,
-            row_sum_vmem_ref=self.state.row_sum_vmem_ref,
-            o_vmem_ref=self.state.o_vmem_ref,
+            checkpoint_sum_vmem_ref=check_refs.checkpoint_sum_vmem_ref,
+            checkpoint_o_vmem_ref=check_refs.checkpoint_o_vmem_ref,
+            row_sum_vmem_ref=row_state.row_sum_vmem_ref,
+            o_vmem_ref=row_state.o_vmem_ref,
             parity=MXU_ROW_PARITY,
-            row_anchor=lambda rows: self.state.row_max_vmem_ref[rows, :],
+            row_anchor=lambda rows: row_state.row_max_vmem_ref[rows, :],
         )
 
-    def replay_row_end(
-        self, row: DenseRow, finish: RowFinish, slot: jax.Array
+    def _replay_row_end(
+        row: DenseRow, finish: RowFinish, slot: jax.Array
     ) -> None:
         """Recompute row's final unit after its drain, from its checkpoint or
         the row start. Each block is staged again into slot, the row's last
         block's, which the last visit leaves as it found it."""
-        final_visit = self.final_unit(row)
+        final_visit = _final_unit(row)
         visits = row.visits
         # A drained pipeline holds no result.
-        result_slots = self.pipeline.qk_slot_refs[:REPLAY_RESULT_SLOTS]
-        if self.has_checked_units:
+        result_slots = pipeline.qk_slot_refs[:REPLAY_RESULT_SLOTS]
+        if has_checked_units:
 
             @pl.when(final_visit > 0)
             def _restore():
-                self.row_checkpoints.copy_checkpoint(
-                    final_visit, is_restore=True
-                )
+                _row_checkpoints().copy_checkpoint(final_visit, is_restore=True)
 
         def _replay_visit(visit, carry):
             block = visits.block_of(visit)
-            self.blocks.start(self.blocks.desc(finish.base_head, block), slot)
-            wait_rotated_kv_block(self.traits, self.kv_refs, slot)
-            num_tiles = self.traits.num_k_compute_tiles
-            if self.last_block_keys is not None:
+            desc = dense_desc(traits, schedule, finish.base_head, block)
+            start_kv_block(traits, kv_refs, *desc, slot)
+            wait_rotated_kv_block(traits, kv_refs, slot)
+            num_tiles = traits.num_k_compute_tiles
+            if last_block_keys is not None:
                 num_tiles = jnp.where(
-                    block == self.schedule.num_kv_blocks - 1,
-                    self.last_block_tiles,
+                    block == schedule.num_kv_blocks - 1,
+                    last_block_tiles,
                     num_tiles,
                 )
-            self.replay_block(
+            _replay_block(
                 row.ops,
-                (slot, block * self.traits.bkv),
+                (slot, block * traits.bkv),
                 num_tiles,
                 visit == 0,
                 result_slots,
@@ -2188,13 +2222,13 @@ class DenseMxuLoop:
 
         lax.fori_loop(final_visit, visits.num_visits, _replay_visit, None)
 
-    def normalize_row_out(self, out_slot: jax.Array) -> None:
+    def _normalize_row_out(out_slot: jax.Array) -> None:
         """Normalize a replayed row's output into its stage slot, which the row
         already waited for."""
-        traits, variant, state = self.traits, self.variant, self.state
+        state = row_state
         bq_compute, o_stage_vmem_ref = (
             traits.bq_compute,
-            self.out_refs.o_stage_vmem_ref,
+            out_refs.o_stage_vmem_ref,
         )
 
         def _normalize_tile(q_tile, carry):
@@ -2202,9 +2236,9 @@ class DenseMxuLoop:
                 pl.multiple_of(q_tile * bq_compute, bq_compute), bq_compute
             )
             scale = jnp.tile(
-                variant.output_scale(
+                output_scale(
                     state.row_sum_vmem_ref[MXU_ROW_PARITY, rows, :],
-                    self.operands,
+                    operands.v_scale,
                 ),
                 (1, traits.head_dim_v_repeats),
             )
@@ -2215,8 +2249,7 @@ class DenseMxuLoop:
 
         lax.fori_loop(0, traits.num_q_compute_tiles, _normalize_tile, None)
 
-    def advance_q_row(
-        self,
+    def _advance_q_row(
         row: tuple[jax.Array, jax.Array],
         next_row: tuple[jax.Array, jax.Array],
         q_carry: tuple[jax.Array, jax.Array, jax.Array],
@@ -2224,202 +2257,24 @@ class DenseMxuLoop:
         """advance_dense_q_row on the loop's Q ring. The staged Q stays
         unscaled: the scores take the Q scale."""
         return advance_dense_q_row(
-            self.traits,
-            self.schedule,
-            self.q_refs,
-            partial(wait_rotated_q_row, self.traits, self.q_refs),
+            traits,
+            schedule,
+            q_refs,
+            partial(wait_rotated_q_row, traits, q_refs),
             row,
             next_row,
             q_carry,
         )
 
-    def run_row(self, g: jax.Array, si: jax.Array, carry: tuple) -> tuple:
-        """A row: one pipeline from its first tile to its drain, then the guard
-        replay, the lse and the output copy. carry is dense_fwd_body's row
-        carry."""
-        traits, blocks = self.traits, self.blocks
-        q_loaded, q_inflight, q_slot, kv_carry, num_out_copies = carry
-        next_g, next_si = blocks.row_after(g, si)
-        first_next_desc, second_next_desc, _ = blocks.first_two_blocks(
-            next_g, next_si
-        )
-        (base_head, q_tok), (q_loaded, q_inflight, q_slot) = self.advance_q_row(
-            (g, si), (next_g, next_si), (q_loaded, q_inflight, q_slot)
-        )
-        finish = RowFinish(
-            is_live=jnp.int32(1),
-            si=si,
-            q_tok=q_tok,
-            base_head=base_head,
-            num_blend_rows=jnp.int32(0),
-            prev_out_tok=jnp.int32(0),
-            out_count=num_out_copies,
-            parity=MXU_ROW_PARITY,
-        )
-        out_slot = row_out_slot(traits, finish)
-        # The row's last items write its stage slot.
-        wait_row_out_slot(traits, self.out_refs, finish, out_slot)
-        sink = self.row_sink(base_head)
-        if zeroes_row_start(self.num_fragments):
-            o_ref = self.state.o_vmem_ref.at[MXU_ROW_PARITY]
-            o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
-        row = self.dense_row(si, base_head, q_slot, kv_carry, out_slot, sink)
-        if self.is_single_block_row:
-            run = self.run_single_block_row
-        elif self.layout.plan is None:
-            run = self.run_runtime_row
-        else:
-            run = self.run_static_row
-        kv_carry, last = run(row, (first_next_desc, second_next_desc))
-        self.finish_row(g, row, finish, sink, last.slot)
-        self.wait_row_block(kv_carry)
-        return q_loaded, q_inflight, q_slot, kv_carry, num_out_copies + 1
-
-    def dense_row(
-        self,
-        si: jax.Array,
-        base_head: jax.Array,
-        q_slot: jax.Array,
-        kv_carry: tuple,
-        out_slot: jax.Array,
-        sink: jax.Array | None,
-    ) -> DenseRow:
-        """Row si of the head at base_head as it starts, its Q at q_slot."""
-        visits = self.layout.visits(si)
-        interior_start, interior_end, num_masked = self.layout.interior_visits(
-            si, visits, has_masked_interior=self.has_masked_interior
-        )
-        return DenseRow(
-            visits=visits,
-            base_head=base_head,
-            ops=self.row_ops(q_slot, self.layout.q_first(si)),
-            kv_carry=kv_carry,
-            interior_start=interior_start,
-            interior_end=interior_end,
-            num_masked=num_masked,
-            row_end=RowEnd(out_slot, sink, self.row_end_sum_vmem_ref),
-            start_state=self.pipeline.idle_state(),
-        )
-
-    def row_sink(self, base_head: jax.Array) -> jax.Array | None:
+    def _row_sink(base_head: jax.Array) -> jax.Array | None:
         """The sink logit of the head at base_head; None without sinks."""
-        if not self.variant.has_sinks:
+        if not variant.has_sinks:
             return None
         return head_sinks(
-            self.traits,
-            self.operands.sinks_smem_ref,
-            self.schedule.heads_outer_batch,
+            traits,
+            operands.sinks_smem_ref,
+            schedule.heads_outer_batch,
             base_head,
         )[0]
 
-    def row_ops(
-        self, q_slot: jax.Array, q_first: jax.Array
-    ) -> DenseFragmentOps:
-        """The ops of the row whose Q, from row q_first, is staged at q_slot."""
-        return DenseFragmentOps(
-            self.traits,
-            self.variant,
-            self.operands,
-            self.q_refs,
-            self.kv_refs,
-            self.state,
-            self.out_refs.o_stage_vmem_ref,
-            q_slot,
-            self.geometry,
-            q_first,
-        )
-
-    def finish_row(
-        self,
-        g: jax.Array,
-        row: DenseRow,
-        finish: RowFinish,
-        sink: jax.Array | None,
-        last_slot: jax.Array,
-    ) -> None:
-        """A row's lse, the replay of its final unit when its finished row sums
-        flag the guard, and its output copy. last_slot holds its last block."""
-        traits, variant = self.traits, self.variant
-        out_slot = row_out_slot(traits, finish)
-        row_guard = guard_flag(traits, self.row_end_sum_vmem_ref[...])
-        if variant.return_lse:
-            finish_row_lse(
-                traits,
-                variant,
-                self.state,
-                self.out_refs,
-                g,
-                finish,
-                None if sink is None else [sink],
-                None,
-            )
-
-        @pl.when(row_guard > 0)
-        def _replay():
-            self.replay_row_end(row, finish, last_slot)
-            finish_row_sums(traits, self.state, MXU_ROW_PARITY)
-            finish_row_lse_and_sinks(
-                traits,
-                variant,
-                self.operands,
-                self.schedule,
-                self.state,
-                self.out_refs,
-                g,
-                finish,
-            )
-            self.normalize_row_out(out_slot)
-
-        o_copy(
-            traits, self.out_refs, finish.base_head, finish.q_tok, out_slot
-        ).start()
-
-
-def make_dense_mxu_loop(
-    *,
-    traits: FwdTraits,
-    variant: Variant,
-    operands: VariantOperands,
-    schedule: FwdSchedule,
-    kv_refs: KVRefs,
-    loop_refs: tuple,
-    num_valid_keys: int | None = None,
-) -> tuple[DenseMxuLoop, DenseBlockStream]:
-    """The explicit loop of a dense build and its kv block stream. loop_refs is
-    (q_refs, out_refs, state, row_end_sum_vmem_ref, check_refs)."""
-    q_refs, out_refs, state, row_end_sum_vmem_ref, check_refs = loop_refs
-    pipeline = MxuPipeline.allocate(
-        head_dim_v=traits.head_dim_v,
-        has_mode_free_accumulate=zeroes_row_start(traits.bq // FRAGMENT_ROWS),
-    )
-    layout = dense_row_layout(
-        traits,
-        variant,
-        schedule,
-        variant.mask_offset(operands),
-        pipeline.delays,
-        num_valid_keys,
-    )
-    blocks = DenseBlockStream(
-        traits=traits,
-        schedule=schedule,
-        kv_refs=kv_refs,
-        row_visits=layout.visits,
-    )
-    loop = DenseMxuLoop(
-        traits=traits,
-        variant=variant,
-        operands=operands,
-        schedule=schedule,
-        pipeline=pipeline,
-        blocks=blocks,
-        layout=layout,
-        q_refs=q_refs,
-        kv_refs=kv_refs,
-        out_refs=out_refs,
-        state=state,
-        row_end_sum_vmem_ref=row_end_sum_vmem_ref,
-        check_refs=check_refs,
-        num_valid_keys=num_valid_keys,
-    )
-    return loop, blocks
+    return _run_row, layout.visits

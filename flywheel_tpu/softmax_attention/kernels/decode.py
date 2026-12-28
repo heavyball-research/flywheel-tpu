@@ -56,6 +56,7 @@ from flywheel_tpu.softmax_attention.kv_layout import (
     resolve_packed_kv_heads,
     staged_words,
 )
+from flywheel_tpu.softmax_attention.softmax import apply_softcap, fold_sink, sink_logits
 from flywheel_tpu.softmax_attention.traits import DecodeTraits
 from flywheel_tpu.softmax_attention.variant import Variant
 
@@ -1092,7 +1093,7 @@ def kvcache_kernel(
         # Note (david): Q carries softmax_scale / softcap, so log2(e) rides
         # in the tanh output scale. The cap runs before the mask, since tanh
         # would lift a masked -inf to -softcap.
-        capped_scores = variant.transform_logits(scores)
+        capped_scores = apply_softcap(scores, variant.log2_softcap)
         return jnp.where(is_valid, capped_scores, -jnp.inf), values
 
     def _softmax(
@@ -1215,9 +1216,7 @@ def kvcache_kernel(
         else:
             # Note (deepolar): fold_sink is the prefill and extend kernels'
             # fold; a row with nothing to attend returns out = 0 and lse = sink.
-            row_max, row_sum, out_scale = variant.fold_sink(
-                row_max, row_sum, row_sinks
-            )
+            row_max, row_sum, out_scale = fold_sink(row_max, row_sum, row_sinks)
             inverse_row_sum = out_scale * v_scale_ref[0]
         out = (
             accumulator * lane_broadcast(inverse_row_sum, accumulator.shape[-1])
@@ -2478,7 +2477,7 @@ def flash_attn_kvcache_pallas(
     else:
         sink_shape = (num_query_heads, NUM_LANES)
         sink_inputs = (
-            jnp.broadcast_to(variant.sink_logits(sinks)[:, None], sink_shape),
+            jnp.broadcast_to(sink_logits(sinks)[:, None], sink_shape),
         )
         sink_specs = (pl.BlockSpec(sink_shape, lambda *_: (0, 0)),)
     call = pl.pallas_call(

@@ -22,8 +22,19 @@
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
+from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.softmax_attention.config import QKVLayout, from_head_minor
+from flywheel_tpu.softmax_attention.fwd_blocks import (
+    NUM_O_SLOTS,
+    NUM_PENDING_FIELDS,
+)
+from flywheel_tpu.softmax_attention.fwd_io import NUM_KV_STAGES, NUM_SEMS
+from flywheel_tpu.softmax_attention.mxu.config import dense_has_checked_units
+from flywheel_tpu.softmax_attention.mxu.pipeline import FRAGMENT_ROWS
+from flywheel_tpu.softmax_attention.mxu.row_state import NUM_CHECKPOINTS
 from flywheel_tpu.softmax_attention.traits import FwdTraits
 
 ROTARY_SHAPE_ERROR = "rotary coefficients must be (batch, tokens, head_dim)."
@@ -212,3 +223,102 @@ def staged_shape(
             group_heads,
             *from_head_minor((rows, head_dim), layout),
         )
+
+
+def qkv_scratch_shapes(
+    traits: FwdTraits,
+    *,
+    q_dtype: jnp.dtype,
+    k_dtype: jnp.dtype,
+    v_dtype: jnp.dtype,
+    rotary_dtype: jnp.dtype | None,
+    return_lse: bool,
+    num_kv_blocks: int | None = None,
+) -> list[pl.MemoryRef]:
+    """Scratch for contiguous dense and dot_general varlen (split_fwd_refs)."""
+    assert not traits.is_paged
+    assert not (traits.is_per_seq and traits.uses_mxu_pipeline)
+    bq, bkv = traits.bq, traits.bkv
+    bq_compute, bkv_compute = traits.bq_compute, traits.bkv_compute
+    num_stages = traits.num_stages
+    qkv_layout, o_layout = traits.qkv_layout, traits.o_layout
+    head_dim_qk, head_dim_v = traits.head_dim_qk, traits.head_dim_v
+    head_fold = traits.head_fold
+    rotary_dim, rotary_k = traits.rotary_dim, traits.rotary_k
+    num_rotary_streams = (1 + int(rotary_k)) if rotary_dim else 0
+    folded_bq = traits.group_heads * bq
+    vmem = pltpu.VMEM
+
+    scratch_shapes = [
+        vmem(
+            staged_shape(traits, bq, head_dim_qk, qkv_layout, num_stages),
+            q_dtype,
+        ),
+        vmem(
+            staged_shape(traits, bkv, head_dim_qk, qkv_layout, NUM_KV_STAGES),
+            k_dtype,
+        ),
+        vmem(
+            staged_shape(traits, bkv, head_dim_v, qkv_layout, NUM_KV_STAGES),
+            v_dtype,
+        ),
+    ]
+    if traits.is_per_seq:
+        # One shared bounds tile per KV compute step: Q lower bound and span.
+        scratch_shapes.append(
+            vmem((traits.num_k_compute_tiles, 2, bkv_compute), jnp.int32)
+        )
+    if rotary_dim:
+        scratch_shapes += [
+            vmem(
+                (
+                    stages,
+                    traits.rotary_groups,
+                    *from_head_minor((block, rotary_dim), qkv_layout),
+                ),
+                rotary_dtype,
+            )
+            for block, stages in (
+                ((bq, num_stages), (bkv, NUM_KV_STAGES))
+                if rotary_k
+                else ((bq, num_stages),)
+            )
+        ]
+    scratch_shapes += [
+        vmem(
+            staged_shape(traits, bq, head_dim_v, o_layout, num_stages), q_dtype
+        ),
+        vmem((folded_bq, NUM_LANES), jnp.float32),
+        vmem((2, folded_bq, NUM_LANES), jnp.float32),
+        vmem(
+            (NUM_O_SLOTS, *from_head_minor((folded_bq, head_dim_v), o_layout)),
+            jnp.float32,
+        ),
+        vmem((bq_compute, bkv_compute), jnp.float32),
+        vmem(from_head_minor((bkv_compute, head_dim_v), qkv_layout), v_dtype),
+        pltpu.SMEM((head_fold,), jnp.int32),
+        pltpu.SMEM((1,), jnp.int32),
+        pltpu.SMEM((NUM_PENDING_FIELDS,), jnp.int32),
+        pltpu.SemaphoreType.DMA(
+            (NUM_SEMS + num_rotary_streams, max(num_stages, NUM_KV_STAGES))
+        ),
+    ]
+    if traits.uses_mxu_pipeline:
+        assert num_kv_blocks is not None
+        scratch_shapes.append(vmem((NUM_SUBLANES, NUM_LANES), jnp.float32))
+    if traits.uses_mxu_pipeline and dense_has_checked_units(
+        num_kv_blocks, bq // FRAGMENT_ROWS
+    ):
+        scratch_shapes += [
+            vmem((NUM_CHECKPOINTS, bq, NUM_LANES), jnp.float32),
+            vmem((NUM_CHECKPOINTS, bq, head_dim_v), jnp.float32),
+            pltpu.SMEM((1,), jnp.int32),
+        ]
+    if return_lse:
+        shape = (
+            (num_stages, bq, NUM_LANES)
+            if traits.is_per_seq
+            else (head_fold, bq)
+        )
+        scratch_shapes.append(vmem(shape, jnp.float32))
+    return scratch_shapes

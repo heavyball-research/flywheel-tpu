@@ -15,7 +15,7 @@
 """Paged forward main loop on the explicit MXU pipeline."""
 
 # On a chip with MXU accumulators a paged build of head_dim 128 or 256 runs
-# paged_mxu_fwd_body in place of kernels/fwd_paged.py's paged_fwd_body.
+# paged_mxu_fwd_body in place of kernels/fwd_varlen.py's packed_fwd_body.
 #
 # The loop runs the schedule's row groups: a row alone, or rows of one live tile
 # each that share one start segment. Every segment stages the K tile of the next
@@ -57,11 +57,10 @@ from jax.experimental.pallas import tpu as pltpu
 from flywheel_tpu.core.tpu import MXU_COLUMNS, NUM_SUBLANES
 from flywheel_tpu.softmax_attention.config import DEFAULT_MASK_VALUE
 from flywheel_tpu.softmax_attention.dma import drain
-from flywheel_tpu.softmax_attention.fwd_blocks import (
+from flywheel_tpu.softmax_attention.fwd_io import (
     SEM_K,
     OutRefs,
     PagedKVRefs,
-    PagedRefs,
     QRefs,
     RowFinish,
     copy_row_lse,
@@ -90,9 +89,7 @@ from flywheel_tpu.softmax_attention.mxu.config import (
     row_tiles,
     zeroes_row_start,
 )
-from flywheel_tpu.softmax_attention.mxu.kernels.varlen import (
-    pivot_block,
-)
+from flywheel_tpu.softmax_attention.mxu.kernels.varlen import pivot_block
 from flywheel_tpu.softmax_attention.mxu.pipeline import (
     FRAGMENT_ROWS,
     MxuPipeline,
@@ -126,12 +123,9 @@ from flywheel_tpu.softmax_attention.mxu.row_state import (
     stage_row_finish,
     tile_bounds,
 )
-from flywheel_tpu.softmax_attention.schedule import (
-    FwdSchedule,
-    MxuRowTiles,
-    ScheduleRow,
-)
-from flywheel_tpu.softmax_attention.traits import PagedFwdTraits
+from flywheel_tpu.softmax_attention.schedule import FwdSchedule, ScheduleRow
+from flywheel_tpu.softmax_attention.softmax import apply_softcap
+from flywheel_tpu.softmax_attention.traits import FwdTraits
 from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
 
 # A DMA start orders the VMEM loads after it, so the item that starts a
@@ -278,7 +272,7 @@ def paged_tile_rows(
 
 
 def fragment_q_rows(
-    traits: PagedFwdTraits, fragment: jax.Array | int
+    traits: FwdTraits, fragment: jax.Array | int
 ) -> tuple[jax.Array | int, jax.Array | int]:
     """(folded head, first token) of fragment fragment; a group's rows run
     (q tile, folded head, token)."""
@@ -300,7 +294,7 @@ def paged_tile_bounds(
     return tile_bounds(geometry, key_start).from_row(q_tok)
 
 
-def chunk_major_fragments(traits: PagedFwdTraits) -> tuple[int, ...]:
+def chunk_major_fragments(traits: FwdTraits) -> tuple[int, ...]:
     """A tile's fragments in item order: per q compute tile, each token
     chunk's folded heads in a row, so they share their scores' compare."""
     num_chunks = traits.bq_compute // FRAGMENT_ROWS
@@ -344,7 +338,7 @@ class PagedFragmentOps:
     empty. unit_end names a check unit's last tile.
     """
 
-    traits: PagedFwdTraits
+    traits: FwdTraits
     variant: Variant
     kv_refs: PagedKVRefs
     operands: VariantOperands
@@ -359,6 +353,13 @@ class PagedFragmentOps:
     members: tuple[TileMember, ...] = ()
     row_starts: tuple[bool | jax.Array, ...] = ()
     masks: dict[tuple, jax.Array] = dataclasses.field(default_factory=dict)
+    # Prefetch inside a segment: issue the first few Q loads before the
+    # page DMA start, which orders all later VMEM accesses after it.
+    preload_keys: tuple[tuple[int, int], ...] = ()
+    start_dma: Callable[[], None] | None = None
+    preloaded: dict[tuple[int, int], jax.Array] = dataclasses.field(
+        default_factory=dict, init=False
+    )
 
     def member(self, tile: int) -> TileMember:
         """The row of tile key tile."""
@@ -401,6 +402,21 @@ class PagedFragmentOps:
         return paged_tile_rows(self.kv_refs, self.tiles[tile], 1)
 
     def q_fragment(self, item: WorkItem) -> jax.Array:
+        if not self.preload_keys:
+            return self._load_q(item)
+        key = item.fragment, item.tile
+        if key in self.preloaded:
+            return self.preloaded.pop(key)
+        if key != self.preload_keys[0]:
+            return self._load_q(item)
+        for fragment, tile in self.preload_keys:
+            self.preloaded[fragment, tile] = self._load_q(
+                item._replace(fragment=fragment, tile=tile)
+            )
+        self.start_dma()
+        return self.preloaded.pop(key)
+
+    def _load_q(self, item: WorkItem) -> jax.Array:
         head, token = fragment_q_rows(self.traits, item.fragment)
         q_slot = self.member(item.tile).q_slot
         if self.traits.gqa_fold > 1:
@@ -412,7 +428,7 @@ class PagedFragmentOps:
     def masked_scores(self, item: WorkItem, scores: jax.Array) -> jax.Array:
         """item's softcapped scores, masked under bounds; the folded heads of
         a static token chunk share one compare."""
-        scores = self.variant.transform_logits(scores)
+        scores = apply_softcap(scores, self.variant.log2_softcap)
         if self.bounds is None:
             return scores
         _, token = fragment_q_rows(self.traits, item.fragment)
@@ -467,56 +483,6 @@ class PagedFragmentOps:
             if self.is_unit_end(item)
             else None,
         )
-
-
-@dataclasses.dataclass(frozen=True, eq=False)
-class PrefetchingOps:
-    """ops whose item preload_keys[0] (fragment, tile) runs step as it
-    issues its QK, inside the segment's own basic block. It first loads the
-    q fragments of the items at preload_keys: the step's DMA starts order
-    the VMEM loads after them."""
-
-    ops: PagedFragmentOps
-    preload_keys: tuple[tuple[int, int], ...]
-    step: Callable[[], None]
-    preloaded: dict[tuple[int, int], jax.Array] = dataclasses.field(
-        default_factory=dict
-    )
-
-    @property
-    def v_handle_words(self) -> int:
-        return self.ops.v_handle_words
-
-    def v_handle(self, tile: int) -> tuple[jax.Array, ...]:
-        return self.ops.v_handle(tile)
-
-    def v_tile_at(self, handle: tuple[jax.Array, ...]) -> jax.Array:
-        return self.ops.v_tile_at(handle)
-
-    def k_tile(self, tile: int) -> jax.Array:
-        return self.ops.k_tile(tile)
-
-    def v_tile(self, tile: int) -> jax.Array:
-        return self.ops.v_tile(tile)
-
-    def q_fragment(self, item: WorkItem) -> jax.Array:
-        key = (item.fragment, item.tile)
-        if key in self.preloaded:
-            return self.preloaded.pop(key)
-        if key not in self.preload_keys[:1]:
-            return self.ops.q_fragment(item)
-        for fragment, tile in self.preload_keys:
-            self.preloaded[(fragment, tile)] = self.ops.q_fragment(
-                item._replace(fragment=fragment, tile=tile)
-            )
-        self.step()
-        return self.preloaded.pop(key)
-
-    def softmax(self, item: WorkItem, scores: jax.Array) -> jax.Array:
-        return self.ops.softmax(item, scores)
-
-    def accumulate(self, item: WorkItem, weighted_values: jax.Array) -> None:
-        self.ops.accumulate(item, weighted_values)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -575,7 +541,7 @@ class FinishedGroup(NamedTuple):
 
 
 class RowSpan(NamedTuple):
-    """A row's live kv tiles in run order (PagedMxuLoop.tile_place): over
+    """A row's live kv tiles in run order (_tile_place): over
     kv blocks lo..hi from tile first_tile of block lo, num_tiles of them.
     pivot_block counts from lo, and num_pivot_tiles of its tiles run first,
     from pivot_tile."""
@@ -651,185 +617,476 @@ class PagedGroupCarry(NamedTuple):
     num_out_copies: jax.Array
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class PagedMxuLoop:
-    """The steps of paged_mxu_fwd_body's group loop, over the build's refs.
+def paged_mxu_fwd_body(
+    traits: FwdTraits,
+    variant: Variant,
+    schedule: FwdSchedule,
+    q_refs: QRefs,
+    kv_refs: PagedKVRefs,
+    out_refs: OutRefs,
+    row_refs: tuple[jax.Ref, ...],
+    *,
+    operands: VariantOperands,
+) -> None:
+    """Run every paged row group on the explicit MXU pipeline, then drain."""
+    variant.check_operands(operands)
+    assert schedule.q_token is not None and schedule.kv_page is not None
+    assert not (traits.rotary_dim and traits.rotary_k), traits
+    if variant.return_lse:
+        lse_stage_vmem_ref = out_refs.lse_stage_vmem_ref
+        lse_stage_vmem_ref[...] = jnp.zeros(
+            lse_stage_vmem_ref.shape, jnp.float32
+        )
+    (
+        row_max_vmem_ref,
+        row_sum_vmem_ref,
+        o_vmem_ref,
+        checkpoint_sum_vmem_ref,
+        checkpoint_o_vmem_ref,
+        stream_state_smem_ref,
+        guard_smem_ref,
+        unit_guard_smem_ref,
+    ) = row_refs
+    num_fragments = traits.group_bq // FRAGMENT_ROWS
+    pipeline = MxuPipeline.allocate(
+        head_dim_v=traits.head_dim_v,
+        has_mode_free_accumulate=zeroes_row_start(num_fragments),
+    )
+    tiling = row_tiles(num_fragments)
+    ring = block_ring(traits.group_bq, traits.bkv)
+    num_slots = tiling.start_tiles
+    group_rows = group_capacity(num_fragments)
+    num_block_tiles = traits.num_k_compute_tiles
+    replay_q_slot = traits.num_stages
+    tile_piece_rows = math.gcd(traits.paged.page_size, MXU_COLUMNS)
+    block_piece_rows = math.gcd(traits.paged.page_size, traits.bkv)
+    is_causal = schedule.window[1] == 0
+    has_left_window = schedule.window[0] is not None
 
-    The row-state refs hold the row states of each parity's group, and the
-    checkpoint refs a check unit's entry state. stream_state_smem_ref holds
-    the kv block stream (the STREAM_* words).
-    """
+    def _run_grid():
+        last = lax.fori_loop(0, _num_grid_groups() + 1, _group_step, _fill())
+        _finish_grid(last)
 
-    traits: PagedFwdTraits
-    variant: Variant
-    operands: VariantOperands
-    schedule: FwdSchedule
-    pipeline: MxuPipeline
-    q_refs: QRefs
-    kv_refs: PagedKVRefs
-    out_refs: OutRefs
-    row_max_vmem_ref: jax.Ref  # [states, group_bq, L] f32
-    row_sum_vmem_ref: jax.Ref  # [states, group_bq, L] f32
-    o_vmem_ref: jax.Ref  # [states, group_bq, Dv] f32
-    checkpoint_sum_vmem_ref: jax.Ref  # [NUM_CHECKPOINTS, group_bq, L] f32
-    checkpoint_o_vmem_ref: jax.Ref  # [NUM_CHECKPOINTS, group_bq, Dv] f32
-    stream_state_smem_ref: jax.Ref  # [stream_state_words(ring)] i32
-    guard_smem_ref: jax.Ref  # [PAGED_HEAD_FOLD] i32, a row's overflow flag
-    unit_guard_smem_ref: jax.Ref  # [1] i32, a check unit's overflow flag
+    def _group_step(
+        index: jax.Array, carry: PagedGroupCarry
+    ) -> PagedGroupCarry:
+        """Run flat grid group index, the drain group past the grid's last:
+        its start segment, which finishes the group before, then, for a
+        group of one row, that row's other tiles."""
+        is_drain = index == _num_grid_groups()
+        next_group, next_index = _next_grid_group(
+            index, carry.group, carry.index
+        )
+        first_si, num_rows = _grid_group(carry.index, is_drain)
+        _wait_group_q(carry.q_count, num_rows)
 
-    @property
-    def is_causal(self) -> bool:
-        return self.schedule.window[1] == 0
+        @pl.when(jnp.logical_not(is_drain))
+        def _prefetch_q():
+            _start_group_q(
+                next_group,
+                carry.q_count + num_rows,
+                *_grid_group(next_index, index + 1 == _num_grid_groups()),
+            )
 
-    @property
-    def has_left_window(self) -> bool:
-        """Whether rows start in their pivot tile and mask every tile."""
-        return self.schedule.window[0] is not None
-
-    @property
-    def num_grid_groups(self) -> jax.Array:
-        return self.schedule.num_head_groups * self.schedule.num_groups
-
-    @property
-    def num_slots(self) -> int:
-        """The tiles of a start segment."""
-        return self.tiles.start_tiles
-
-    @property
-    def group_rows(self) -> int:
-        """The most rows of a group."""
-        return group_capacity(self.traits.group_bq // FRAGMENT_ROWS)
-
-    @property
-    def num_block_tiles(self) -> int:
-        return self.traits.num_k_compute_tiles
-
-    def row_state(
-        self, parity: jax.Array | int, member: jax.Array | int
-    ) -> jax.Array | int:
-        """The row-state index of row member of a group at parity."""
-        return parity * self.group_rows + member
-
-    def slot_member(self, slot: int) -> int:
-        """The row of slot slot of a group of one-tile rows; a slot past the
-        group's capacity hides every key and leaves the last row as it is."""
-        return min(slot, self.group_rows - 1)
-
-    def state_refs(
-        self, state: jax.Array | int
-    ) -> tuple[jax.Ref, jax.Ref, jax.Ref]:
-        """The anchor, lane partial sums and accumulator of row state state."""
-        return (
-            self.row_max_vmem_ref.at[state],
-            self.row_sum_vmem_ref.at[state],
-            self.o_vmem_ref.at[state],
+        first = _group_row(first_si)
+        is_short = first.span.num_tiles == 1
+        num_visits = jnp.where(
+            jnp.logical_or(is_drain, is_short), 1, _num_visits(first.span)
+        )
+        parity = NUM_ROW_PARITIES - 1 - carry.finished.parity
+        is_grid_row = jnp.logical_not(is_drain)
+        next_first_si, _ = _grid_group(
+            next_index, index + 1 >= _num_grid_groups()
+        )
+        row = _first_row(
+            carry,
+            first,
+            parity,
+            next_group,
+            is_drain,
+            _first_tile_row(
+                _group_row(next_first_si), carry.block + num_visits
+            ),
+        )
+        slots = _slot_rows(
+            first_si, num_rows, is_short, parity, carry.q_count, 0, first.span
+        )
+        probs = _start_group(carry.probs, carry.finished, slots, is_short, row)
+        _complete_group(carry.finished)
+        probs = _row_bodies(probs, row)
+        probs = _masked_tiles(probs, row)
+        is_live = is_grid_row.astype(jnp.int32)
+        num_tiles = jnp.where(
+            jnp.logical_or(is_drain, is_short),
+            num_slots,
+            _stream_tiles(first.span.num_tiles),
+        )
+        _, _, last_ctx = schedule.row_interval(first_si + num_rows - 1)
+        return PagedGroupCarry(
+            q_count=carry.q_count + num_rows,
+            block=carry.block + num_visits,
+            group=next_group,
+            index=next_index,
+            probs=probs,
+            finished=FinishedGroup(
+                is_live=is_live,
+                group=carry.group,
+                first_si=first_si,
+                num_rows=num_rows,
+                is_short=is_short.astype(jnp.int32),
+                parity=jnp.int32(parity),
+                q_count=carry.q_count,
+                out_count=carry.num_out_copies,
+                prev_out_tok=carry.prev_out_tok,
+                num_tiles=num_tiles,
+            ),
+            prev_out_tok=schedule.q_token(last_ctx),
+            num_out_copies=carry.num_out_copies + is_live * num_rows,
         )
 
-    @property
-    def tiles(self) -> MxuRowTiles:
-        """How a row groups its tiles."""
-        return row_tiles(self.traits.group_bq // FRAGMENT_ROWS)
+    def _start_group(
+        probs: tuple[jax.Array, ...],
+        finished: FinishedGroup,
+        slots: tuple[SlotRow, ...],
+        is_short: jax.Array,
+        row: PagedRow,
+    ) -> tuple[jax.Array, ...]:
+        """Run the start segment of the group whose first row is row, one
+        copy per parity and kind of group; stages finished's first row. Its
+        tiles lie in the group's first block: a row's first ones, or tile t
+        of a group of one-tile rows."""
+        tiles = []
+        for tile, slot in enumerate(slots):
+            visit, _, long_tile = _live_tile_place(row.span, tile)
+            tiles.append(
+                TileSource(
+                    row=_tile_row(
+                        row.first_block + visit,
+                        jnp.where(is_short, tile, long_tile),
+                    ),
+                    kv_head=row.kv_head,
+                    num_valid_rows=slot.valid_v_end - slot.key_start,
+                )
+            )
+        first = _first_finish(finished, finished.parity)
+        wait_row_out_slot(traits, out_refs, first, row_out_slot(traits, first))
+        wait = _block_wait(row, 0, num_slots)
+        _wait_due_block(wait)
+        segment = partial(
+            _start_segment,
+            finished=finished,
+            slots=slots,
+            tiles=tuple(tiles),
+            next_k_tile=_staged_k(_next_tile(row, num_slots)),
+            is_due=wait.is_due,
+        )
 
-    @property
-    def ring(self) -> BlockRing:
-        return block_ring(self.traits.group_bq, self.traits.bkv)
+        def _at_parity(parity, probs):
+            return lax.cond(
+                is_short,
+                partial(segment, parity=parity, is_short=True),
+                partial(segment, parity=parity, is_short=False),
+                probs,
+            )
 
-    def tile_items(self, num_tiles: int = 1) -> tuple[WorkItem, ...]:
-        return row_tile_items(chunk_major_fragments(self.traits), num_tiles)
+        return lax.cond(
+            finished.parity == ENTRY_PARITY,
+            partial(_at_parity, NUM_ROW_PARITIES - 1 - ENTRY_PARITY),
+            partial(_at_parity, ENTRY_PARITY),
+            probs,
+        )
 
-    def start_items(self) -> tuple[WorkItem, ...]:
+    def _row_bodies(
+        probs: tuple[jax.Array, ...], row: PagedRow
+    ) -> tuple[jax.Array, ...]:
+        """Run row's rolled bodies of body_tiles tiles up to body_end: its
+        check units, then plain bodies; masked under a left window bound."""
+        is_masked = has_left_window
+        first_body = tiling.start_tiles
+        body_tiles = tiling.body_tiles
+        # Every later body's wait is set at the end of the body before it.
+        wait = _block_wait(row, first_body, first_body + body_tiles)
+        if _has_checked_units():
+            final_unit = _final_unit(row)
+            num_units = jnp.where(final_unit > 0, final_unit + 1, 0)
+            unit_guard_smem_ref[0] = jnp.int32(0)
+            probs, wait = lax.fori_loop(
+                0,
+                num_units,
+                partial(
+                    _checked_unit,
+                    row=row,
+                    final_unit=final_unit,
+                    is_masked=is_masked,
+                ),
+                (probs, wait),
+            )
+            first_body = num_units * UNIT_TILES + ROW_START_TILES
+        return _plain_bodies(
+            probs, row, first_body, row.body_end, wait, is_masked=is_masked
+        )
+
+    def _plain_bodies(
+        probs: tuple[jax.Array, ...],
+        row: PagedRow,
+        first_tile: jax.Array | int,
+        end_tile: jax.Array | int,
+        wait: BlockWait,
+        *,
+        is_masked: bool,
+    ) -> tuple[jax.Array, ...]:
+        """Run row's tiles [first_tile, end_tile) in rolled bodies of
+        body_tiles tiles, masked when is_masked; wait is the first body's."""
+        body_tiles = tiling.body_tiles
+        num_bodies = jnp.maximum(end_tile - first_tile, 0) // body_tiles
+
+        def _body(index, carry):
+            probs, wait = carry
+            first = first_tile + index * body_tiles
+            ops_of, tail_ops = _body_ops(row, first, is_masked=is_masked)
+            state, wait = _run_body(
+                probs, row, first, ops_of, tail_ops, wait, is_masked=is_masked
+            )
+            return state.probs, wait
+
+        probs, _ = lax.fori_loop(0, num_bodies, _body, (probs, wait))
+        return probs
+
+    def _masked_tiles(
+        probs: tuple[jax.Array, ...], row: PagedRow
+    ) -> tuple[jax.Array, ...]:
+        """Run row's stream tiles from body_end on, masked, in rolled bodies
+        of one unit; a causal row's last tile skips the fragments of its
+        first q compute tile when they see none of its keys."""
+        unit = tiling.unit_tiles
+        items = _tile_items(unit)
+        first_tile = row.body_end
+
+        def _masked(first):
+            tile_numbers = tuple(first + tile for tile in range(unit))
+            tiles = tuple(
+                _row_tile(row, tile_number, is_masked=True)
+                for tile_number in tile_numbers
+            )
+            return _masked_ops(row, tiles, tile_numbers)
+
+        def _body(index, carry):
+            probs, wait = carry
+            first = first_tile + index * unit
+            _wait_due_block(wait)
+            assumed = pipeline.tail_of(
+                items, _masked(first - unit), has_staged_next_k=True
+            )
+            state = pipeline.advance(
+                PipelineState(probs=probs, tail=assumed),
+                items,
+                _with_prefetch(_masked(first), items, wait.is_due),
+                next_k_tile=_staged_k(_next_tile(row, first + unit)),
+            )
+            pipeline.check_loop_tail(state.tail, assumed)
+            # The next unit's wait, set inside this one.
+            return state.probs, _block_wait(row, first + unit, first + 2 * unit)
+
+        num_units = (row.stream_end - first_tile) // unit
+        carry = (probs, _block_wait(row, first_tile, first_tile + unit))
+        if not (is_causal and _half_tile_items() and unit == 1):
+            probs, _ = lax.fori_loop(0, num_units, _body, carry)
+            return probs
+        has_half_tile = _has_half_tile(row, first_tile)
+        carry = lax.fori_loop(
+            0,
+            num_units - has_half_tile.astype(jnp.int32),
+            _body,
+            carry,
+        )
+        return lax.cond(
+            has_half_tile,
+            partial(_half_tile, row=row),
+            lambda carry: carry[0],
+            carry,
+        )
+
+    def _complete_group(finished: FinishedGroup) -> None:
+        """Complete finished's rows once the next group's start segment ran:
+        its first row, staged behind that segment, then each later row."""
+        _complete_row(
+            finished,
+            _group_row(finished.first_si),
+            _first_finish(finished, finished.parity),
+        )
+
+        def _complete_member(member):
+            row = _group_row(finished.first_si + member)
+            prev_row = _group_row(finished.first_si + member - 1)
+            finish = _member_finish(
+                finished, member, row, prev_row.q_tok, finished.parity
+            )
+            out_slot = row_out_slot(traits, finish)
+            wait_row_out_slot(traits, out_refs, finish, out_slot)
+            _stage_row_finish(finish)
+            _complete_row(finished, row, finish)
+
+        for_each_later_row(finished.num_rows, _complete_member)
+
+    def _complete_row(
+        finished: FinishedGroup, row: GroupRow, finish: RowFinish
+    ) -> None:
+        """Write out finished's row row, staged as finish; a row its row
+        sums flag first replays its final unit and is staged again."""
+
+        @pl.when(finish.is_live > 0)
+        def _complete():
+            @pl.when(guard_smem_ref[0] > 0)
+            def _replay():
+                _replay_row_end(finished.group, row, finish)
+                _stage_row_finish(finish)
+
+            out_slot = row_out_slot(traits, finish)
+            if variant.return_lse:
+                copy_row_lse(
+                    traits,
+                    out_refs,
+                    finished.group,
+                    finish,
+                    out_slot,
+                    schedule.packed_q_end,
+                )
+            copy_row_out(
+                traits,
+                out_refs,
+                finish,
+                out_slot,
+                schedule.packed_q_end,
+            )
+
+    def _finish_grid(last: PagedGroupCarry) -> None:
+        """After the drain group, whose carry is last: empty the pipeline,
+        wait out the output copies and fill the packed padding rows."""
+        _empty(last.probs, last.finished)
+        drain(
+            last.num_out_copies,
+            traits.num_stages,
+            lambda slot: o_copy(traits, out_refs, 0, 0, slot).wait(),
+        )
+        fill_packed_tail(
+            traits,
+            variant,
+            out_refs,
+            schedule.packed_q_end,
+            schedule.num_head_groups,
+        )
+
+    def _num_grid_groups() -> jax.Array:
+        return schedule.num_head_groups * schedule.num_groups
+
+    def _row_state(
+        parity: jax.Array | int, member: jax.Array | int
+    ) -> jax.Array | int:
+        """The row-state index of row member of a group at parity."""
+        return parity * group_rows + member
+
+    def _slot_member(slot: int) -> int:
+        """The row of slot slot of a group of one-tile rows; a slot past the
+        group's capacity hides every key and leaves the last row as it is."""
+        return min(slot, group_rows - 1)
+
+    def _state_refs(state: jax.Array | int) -> tuple[jax.Ref, jax.Ref, jax.Ref]:
+        """The anchor, lane partial sums and accumulator of row state state."""
+        return (
+            row_max_vmem_ref.at[state],
+            row_sum_vmem_ref.at[state],
+            o_vmem_ref.at[state],
+        )
+
+    def _tile_items(num_tiles: int = 1) -> tuple[WorkItem, ...]:
+        return row_tile_items(chunk_major_fragments(traits), num_tiles)
+
+    def _start_items() -> tuple[WorkItem, ...]:
         """A group's start segment: one tile a slot."""
-        return self.tile_items(self.num_slots)
+        return _tile_items(num_slots)
 
-    def next_grid_group(
-        self, flat_group: jax.Array, group: jax.Array, index: jax.Array
+    def _next_grid_group(
+        flat_group: jax.Array, group: jax.Array, index: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
         """(head group, group index) of the flat grid group after flat_group,
         clamped into the grid, from flat_group's, without a division."""
-        is_group_end = index + 1 >= self.schedule.num_groups
-        is_last = flat_group + 1 >= self.num_grid_groups
+        is_group_end = index + 1 >= schedule.num_groups
+        is_last = flat_group + 1 >= _num_grid_groups()
         return (
             jnp.where(jnp.logical_or(is_last, ~is_group_end), group, group + 1),
             jnp.where(is_last, index, jnp.where(is_group_end, 0, index + 1)),
         )
 
-    def grid_group(
-        self, index: jax.Array, is_drain: jax.Array
+    def _grid_group(
+        index: jax.Array, is_drain: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
         """(first schedule row, rows) of group index, or of the drain group,
         the grid's last row alone."""
-        first, num_rows = self.schedule.row_group(index)
-        last = jnp.maximum(self.schedule.num_rows - 1, 0)
+        first, num_rows = schedule.row_group(index)
+        last = jnp.maximum(schedule.num_rows - 1, 0)
         return (
             jnp.where(is_drain, last, first),
             jnp.where(is_drain, 1, num_rows),
         )
 
-    def group_row(self, si: jax.Array) -> GroupRow:
-        lo, hi, ctx = self.schedule.row_interval(si)
+    def _group_row(si: jax.Array) -> GroupRow:
+        lo, hi, ctx = schedule.row_interval(si)
         return GroupRow(
             si=si,
             ctx=ctx,
-            q_tok=self.schedule.q_token(ctx),
-            span=self.row_span(lo, hi, ctx),
+            q_tok=schedule.q_token(ctx),
+            span=_row_span(lo, hi, ctx),
         )
 
-    def q_slot(self, q_count: jax.Array) -> jax.Array:
+    def _q_slot(q_count: jax.Array) -> jax.Array:
         """The Q ring slot of the row at Q ring position q_count."""
-        return lax.rem(q_count, self.traits.num_stages)
+        return lax.rem(q_count, traits.num_stages)
 
-    @property
-    def replay_q_slot(self) -> int:
-        """The Q slot a replay stages its row in, past the ring."""
-        return self.traits.num_stages
-
-    def kv_head(self, group: jax.Array) -> jax.Array:
+    def _kv_head(group: jax.Array) -> jax.Array:
         return floor_divide(
-            group * self.traits.group_heads, self.schedule.q_heads_per_kv_head
+            group * traits.group_heads, schedule.q_heads_per_kv_head
         )
 
-    def first_live_tile(
-        self, lo: jax.Array, hi: jax.Array, ctx: ScheduleRow
+    def _first_live_tile(
+        lo: jax.Array, hi: jax.Array, ctx: ScheduleRow
     ) -> jax.Array:
         """The first tile of block lo the row runs. A row that spans blocks
         starts at a whole loop body that leaves a start segment in the
         block."""
-        if not self.has_left_window:
+        if not has_left_window:
             # Without a left window bound every row starts at key 0.
             return jnp.int32(0)
-        tiles = self.tiles
+        tiles = tiling
         first_tile = ctx.first_live_tile_lo
         aligned_tile = jnp.minimum(
             first_tile - floor_remainder(first_tile, tiles.body_tiles),
-            self.num_block_tiles - tiles.start_tiles,
+            num_block_tiles - tiles.start_tiles,
         )
         return jnp.where(lo < hi, aligned_tile, first_tile)
 
-    def row_span(
-        self, lo: jax.Array, hi: jax.Array, ctx: ScheduleRow
-    ) -> RowSpan:
+    def _row_span(lo: jax.Array, hi: jax.Array, ctx: ScheduleRow) -> RowSpan:
         """The live tiles of the row of ctx over kv blocks lo..hi. A pivot
         block that other blocks follow is padded to whole loop bodies, at
         least a start segment."""
-        tiles, tiles_a_block = self.tiles, self.num_block_tiles
-        first_tile = self.first_live_tile(lo, hi, ctx)
+        tiles, tiles_a_block = tiling, num_block_tiles
+        first_tile = _first_live_tile(lo, hi, ctx)
         num_tiles = (
             (hi - lo) * tiles_a_block
-            + self.schedule.num_live_tiles(hi, ctx)
+            + schedule.num_live_tiles(hi, ctx)
             - first_tile
         )
-        if not self.has_left_window:
+        if not has_left_window:
             zero = jnp.int32(0)
             return RowSpan(
                 lo, hi, first_tile, num_tiles, zero, first_tile, num_tiles
             )
-        pivot_kv = pivot_block(self.traits, lo, hi, ctx)
+        pivot_kv = pivot_block(traits, lo, hi, ctx)
         block_first = jnp.where(pivot_kv == lo, first_tile, 0)
         block_end = jnp.where(
-            pivot_kv == hi, self.schedule.num_live_tiles(hi, ctx), tiles_a_block
+            pivot_kv == hi, schedule.num_live_tiles(hi, ctx), tiles_a_block
         )
         key_tile = (
-            ctx.last_anchor_key - self.schedule.kv_token(pivot_kv, ctx)
+            ctx.last_anchor_key - schedule.kv_token(pivot_kv, ctx)
         ) // MXU_COLUMNS
         num_pivot_live = block_end - block_first
         body = tiles.body_tiles
@@ -852,14 +1109,14 @@ class PagedMxuLoop:
             num_pivot_live + num_padding,
         )
 
-    def tile_place(
-        self, span: RowSpan, index: jax.Array | int
+    def _tile_place(
+        span: RowSpan, index: jax.Array | int
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """(visit, kv block, tile in it) of tile index of the row of span in
         run order: the pivot block's tiles (mxu.row_state.pivot_order), the
         blocks below it down to lo, then those above it."""
-        tiles_a_block = self.num_block_tiles
-        if not self.has_left_window:
+        tiles_a_block = num_block_tiles
+        if not has_left_window:
             position = span.first_tile + index
             visit = floor_divide(position, tiles_a_block)
             return (
@@ -872,7 +1129,7 @@ class PagedMxuLoop:
         pivot_tile = pivot_first + pivot_order(
             span.pivot_tile - pivot_first, index
         )
-        if self.is_start_tile(index):
+        if _is_start_tile(index):
             return jnp.int32(0), span.lo + pivot, pivot_tile
         past = index - span.num_pivot_tiles
         num_lower_tiles = jnp.maximum(
@@ -905,31 +1162,31 @@ class PagedMxuLoop:
         )
         return visit, span.lo + block, tile
 
-    def is_start_tile(self, index: jax.Array | int) -> bool:
+    def _is_start_tile(index: jax.Array | int) -> bool:
         """Whether index is statically a start segment's tile, which lies in
         the row's pivot block: a pivot block other blocks follow holds a
         start segment."""
-        return isinstance(index, int) and index < self.tiles.start_tiles
+        return isinstance(index, int) and index < tiling.start_tiles
 
-    def live_tile_place(
-        self, span: RowSpan, index: jax.Array | int
+    def _live_tile_place(
+        span: RowSpan, index: jax.Array | int
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """tile_place of tile index, clamped to the row's last tile: a tile
         past it reads that one, under its own mask. A start segment's tile
         past a one-tile row reads another tile of its block, under that
         tile's own mask."""
-        if self.has_left_window and self.is_start_tile(index):
-            return self.tile_place(span, index)
-        return self.tile_place(span, jnp.minimum(index, span.num_tiles - 1))
+        if has_left_window and _is_start_tile(index):
+            return _tile_place(span, index)
+        return _tile_place(span, jnp.minimum(index, span.num_tiles - 1))
 
-    def tile_visit(self, span: RowSpan, index: jax.Array | int) -> jax.Array:
+    def _tile_visit(span: RowSpan, index: jax.Array | int) -> jax.Array:
         """The visit of tile index of the row of span in run order, clamped
         to the row's last tile: tile_place's visit, without its tile."""
-        if self.is_start_tile(index):
+        if _is_start_tile(index):
             return jnp.int32(0)
         index = jnp.minimum(index, span.num_tiles - 1)
-        tiles_a_block = self.num_block_tiles
-        if not self.has_left_window:
+        tiles_a_block = num_block_tiles
+        if not has_left_window:
             return floor_divide(span.first_tile + index, tiles_a_block)
         pivot = span.pivot_block
         past = index - span.num_pivot_tiles
@@ -946,37 +1203,36 @@ class PagedMxuLoop:
             ),
         )
 
-    def visit_block(self, span: RowSpan, visit: jax.Array) -> jax.Array:
+    def _visit_block(span: RowSpan, visit: jax.Array) -> jax.Array:
         """The kv block the row of span visits at visit visit."""
-        if not self.has_left_window:
+        if not has_left_window:
             return span.lo + visit
         return span.lo + pivot_order(span.pivot_block, visit)
 
-    @staticmethod
-    def num_visits(span: RowSpan) -> jax.Array:
+    def _num_visits(span: RowSpan) -> jax.Array:
         return span.hi - span.lo + 1
 
-    def key_start(self, span: RowSpan, index: jax.Array | int) -> jax.Array:
+    def _key_start(span: RowSpan, index: jax.Array | int) -> jax.Array:
         """The first key of the tile the row of span runs as its tile index."""
-        _, kv, tile = self.tile_place(span, index)
-        return kv * self.traits.bkv + tile * MXU_COLUMNS
+        _, kv, tile = _tile_place(span, index)
+        return kv * traits.bkv + tile * MXU_COLUMNS
 
-    def one_tile_key(self, lo: jax.Array, ctx: ScheduleRow) -> jax.Array:
+    def _one_tile_key(lo: jax.Array, ctx: ScheduleRow) -> jax.Array:
         """The first key of the live tile of the one-tile row of ctx, whose
         kv blocks are lo..lo."""
-        return lo * self.traits.bkv + ctx.first_live_tile_lo * MXU_COLUMNS
+        return lo * traits.bkv + ctx.first_live_tile_lo * MXU_COLUMNS
 
-    def body_end(self, span: RowSpan, ctx: ScheduleRow) -> jax.Array:
+    def _body_end(span: RowSpan, ctx: ScheduleRow) -> jax.Array:
         """The end of the row's rolled bodies of body_tiles tiles, whole
         ones from its start segment on: over all of its tiles under a left
         window bound, else over those before its first masked block."""
-        tiles = self.tiles
-        if self.has_left_window:
+        tiles = tiling
+        if has_left_window:
             end = span.num_tiles
         else:
             end = jnp.clip(
                 jnp.clip(ctx.mask_from - span.lo, 0, span.hi - span.lo + 1)
-                * self.num_block_tiles
+                * num_block_tiles
                 - span.first_tile,
                 0,
                 span.num_tiles,
@@ -984,53 +1240,46 @@ class PagedMxuLoop:
         num_bodies = jnp.maximum(end - tiles.start_tiles, 0) // tiles.body_tiles
         return tiles.start_tiles + num_bodies * tiles.body_tiles
 
-    def final_unit(self, row: PagedRow) -> jax.Array | int:
+    def _final_unit(row: PagedRow) -> jax.Array | int:
         """The first check unit of row's final unit; 0 when none is checked."""
-        if not self.has_checked_units:
+        if not _has_checked_units():
             return 0
         return first_final_unit(row.body_end // UNIT_TILES)
 
-    @property
-    def has_checked_units(self) -> bool:
+    def _has_checked_units() -> bool:
         """Whether a row of the build's capacity can hold a checked unit:
         none does unless bodies are LOOP_BODY_TILES tiles, start segments
         ROW_START_TILES tiles and rows do not start at zero."""
-        tiles = self.tiles
+        tiles = tiling
         if (
             tiles.body_tiles != LOOP_BODY_TILES
             or tiles.start_tiles != ROW_START_TILES
-            or zeroes_row_start(self.traits.group_bq // FRAGMENT_ROWS)
+            or zeroes_row_start(traits.group_bq // FRAGMENT_ROWS)
         ):
             return False
-        paged = self.traits.paged
+        paged = traits.paged
         max_row_tiles = paged.pages_per_seq * paged.page_size // MXU_COLUMNS
         return first_final_unit(max_row_tiles // UNIT_TILES) > 0
 
-    def stream_tiles(self, num_tiles: jax.Array) -> jax.Array:
+    def _stream_tiles(num_tiles: jax.Array) -> jax.Array:
         """The tiles a row of num_tiles live tiles runs: at least its start
         segment, in whole units."""
-        tiles = self.tiles
+        tiles = tiling
         num_tiles = jnp.maximum(num_tiles, tiles.start_tiles)
         unit = tiles.unit_tiles
         return floor_divide(num_tiles + unit - 1, unit) * unit
 
-    def block_slot(self, position: jax.Array) -> jax.Array:
+    def _block_slot(position: jax.Array) -> jax.Array:
         """The ring slot of the block at stream position position."""
-        return jnp.bitwise_and(position, self.ring.num_slots - 1)
+        return jnp.bitwise_and(position, ring.num_slots - 1)
 
-    def tile_row(self, position: jax.Array, tile: jax.Array | int) -> jax.Array:
+    def _tile_row(position: jax.Array, tile: jax.Array | int) -> jax.Array:
         """The staging row of tile tile of the block at stream position
         position."""
-        return self.block_slot(position) * self.traits.bkv + tile * MXU_COLUMNS
+        return _block_slot(position) * traits.bkv + tile * MXU_COLUMNS
 
-    @property
-    def tile_piece_rows(self) -> int:
-        """The rows of one of a kv tile's DMAs, which lie in one page: the
-        largest that divides both the tile and the page."""
-        return math.gcd(self.traits.paged.page_size, MXU_COLUMNS)
-
-    def tile_pieces(
-        self, page_base: jax.Array, key_start: jax.Array
+    def _tile_pieces(
+        page_base: jax.Array, key_start: jax.Array
     ) -> tuple[tuple[jax.Array, jax.Array], ...]:
         """The (page, first row in it) of each DMA of the tile from key
         key_start of the sequence whose block table row starts at page_base,
@@ -1038,22 +1287,19 @@ class PagedMxuLoop:
         # Note (david): a page past the row's pages reads through the clamped
         # table entry; its keys are past seqused_k, so they are masked and
         # their V rows zeroed.
-        page_size = self.traits.paged.page_size
+        page_size = traits.paged.page_size
         pieces = []
-        for piece_key in range(0, MXU_COLUMNS, self.tile_piece_rows):
+        for piece_key in range(0, MXU_COLUMNS, tile_piece_rows):
             key = key_start + piece_key
             page = jnp.clip(
-                self.schedule.kv_page(
-                    page_base, 0, floor_divide(key, page_size)
-                ),
+                schedule.kv_page(page_base, 0, floor_divide(key, page_size)),
                 0,
-                self.kv_refs.num_cache_pages - 1,
+                kv_refs.num_cache_pages - 1,
             )
             pieces.append((page, floor_remainder(key, page_size)))
         return tuple(pieces)
 
-    def start_pieces(
-        self,
+    def _start_pieces(
         kv_head: jax.Array,
         pieces: tuple[tuple[jax.Array, jax.Array], ...],
         slot: jax.Array | int,
@@ -1064,7 +1310,7 @@ class PagedMxuLoop:
         on."""
         # Note (david): every DMA moves tile_piece_rows rows, so its size is
         # static.
-        kv_refs, piece_rows = self.kv_refs, self.tile_piece_rows
+        piece_rows = tile_piece_rows
         for index, (page, page_row) in enumerate(pieces):
             pltpu.make_async_copy(
                 paged_kv_source(
@@ -1083,20 +1329,20 @@ class PagedMxuLoop:
                 kv_refs.dma_sems.at[SEM_K, slot],
             ).start()
 
-    def wait_rows(self, slot: jax.Array | int, num_rows: jax.Array) -> None:
+    def _wait_rows(slot: jax.Array | int, num_rows: jax.Array) -> None:
         """Wait for the DMAs into staging slot slot, num_rows rows in all."""
         # Note (david): every DMA into a slot signals its semaphore by its
         # size, and a wait only needs a destination of the awaited size, so
         # one wait covers a block's DMAs.
         window = paged_buffer_tile(
-            self.kv_refs, slot, 0, pl.multiple_of(num_rows, NUM_SUBLANES)
+            kv_refs, slot, 0, pl.multiple_of(num_rows, NUM_SUBLANES)
         )
         pltpu.make_async_copy(
-            window, window, self.kv_refs.dma_sems.at[SEM_K, slot]
+            window, window, kv_refs.dma_sems.at[SEM_K, slot]
         ).wait()
 
-    def slot_members(
-        self, first_si: jax.Array, num_rows: jax.Array, is_short: jax.Array
+    def _slot_members(
+        first_si: jax.Array, num_rows: jax.Array, is_short: jax.Array
     ) -> tuple[tuple[jax.Array, jax.Array, ScheduleRow], ...]:
         """Per row slot of the group of num_rows rows from schedule row
         first_si, (member, first kv block, schedule row) of its row: of a
@@ -1104,33 +1350,24 @@ class PagedMxuLoop:
         past its rows; else the group's one row. Tile slot t takes row slot
         min(t, group_rows - 1)."""
         members = []
-        for slot in range(self.group_rows):
+        for slot in range(group_rows):
             member = jnp.where(is_short, jnp.minimum(slot, num_rows - 1), 0)
-            lo, _, ctx = self.schedule.row_interval(first_si + member)
+            lo, _, ctx = schedule.row_interval(first_si + member)
             members.append((member, lo, ctx))
         return tuple(members)
 
-    def short_tile_key(
-        self,
+    def _short_tile_key(
         members: tuple[tuple[jax.Array, jax.Array, ScheduleRow], ...],
         slot: int,
     ) -> tuple[jax.Array, ScheduleRow, jax.Array]:
         """(member, schedule row, first key) of tile slot slot of a group of
         one-tile rows with slot_members members: its row's tile, or past its
         rows a tile past its last row's, which hides every key."""
-        member, lo, ctx = members[min(slot, self.group_rows - 1)]
-        key = self.one_tile_key(lo, ctx) + (slot - member) * MXU_COLUMNS
+        member, lo, ctx = members[min(slot, group_rows - 1)]
+        key = _one_tile_key(lo, ctx) + (slot - member) * MXU_COLUMNS
         return member, ctx, key
 
-    @property
-    def block_piece_rows(self) -> int:
-        """The rows of one of a kv block's page DMAs: the largest that
-        divides both the block and the page, so a page the block holds whole
-        is one DMA."""
-        return math.gcd(self.traits.paged.page_size, self.traits.bkv)
-
-    def page_piece(
-        self,
+    def _page_piece(
         page_base: jax.Array,
         load_end: jax.Array,
         key: jax.Array,
@@ -1144,11 +1381,11 @@ class PagedMxuLoop:
         # Note (david): a page past the row's pages reads through the clamped
         # table entry; its keys are past seqused_k, so they are masked and
         # their V rows zeroed.
-        page_size = self.traits.paged.page_size
+        page_size = traits.paged.page_size
         page = jnp.clip(
-            self.schedule.kv_page(page_base, 0, floor_divide(key, page_size)),
+            schedule.kv_page(page_base, 0, floor_divide(key, page_size)),
             0,
-            self.kv_refs.num_cache_pages - 1,
+            kv_refs.num_cache_pages - 1,
         )
         return PagePiece(
             page=page,
@@ -1160,8 +1397,7 @@ class PagedMxuLoop:
             slot_row=slot_row,
         )
 
-    def page_pieces(
-        self,
+    def _page_pieces(
         ctx: ScheduleRow,
         key_start: jax.Array,
         num_keys: int,
@@ -1172,7 +1408,7 @@ class PagedMxuLoop:
         sequence of ctx into a slot from row slot_row on, one a piece of
         piece_rows rows."""
         return tuple(
-            self.page_piece(
+            _page_piece(
                 ctx.page_base,
                 ctx.kv_load_end,
                 key_start + offset,
@@ -1182,8 +1418,7 @@ class PagedMxuLoop:
             for offset in range(0, num_keys, piece_rows)
         )
 
-    def unified_pieces(
-        self,
+    def _unified_pieces(
         row_ctx: ScheduleRow,
         block_key: jax.Array,
         members: tuple[tuple[jax.Array, jax.Array, ScheduleRow], ...],
@@ -1194,14 +1429,12 @@ class PagedMxuLoop:
         one-tile rows (is_short) with slot_members members: piece rows r of
         the slot are row r's of the row's block, or of tile r // MXU_COLUMNS
         of the group's."""
-        piece_rows = self.block_piece_rows
+        piece_rows = block_piece_rows
         pieces = []
-        for offset in range(0, self.traits.bkv, piece_rows):
-            _, ctx, short_key = self.short_tile_key(
-                members, offset // MXU_COLUMNS
-            )
+        for offset in range(0, traits.bkv, piece_rows):
+            _, ctx, short_key = _short_tile_key(members, offset // MXU_COLUMNS)
             pieces.append(
-                self.page_piece(
+                _page_piece(
                     jnp.where(is_short, ctx.page_base, row_ctx.page_base),
                     jnp.where(is_short, ctx.kv_load_end, row_ctx.kv_load_end),
                     jnp.where(
@@ -1215,8 +1448,7 @@ class PagedMxuLoop:
             )
         return tuple(pieces)
 
-    def start_page_dmas(
-        self,
+    def _start_page_dmas(
         kv_head: jax.Array,
         pieces: tuple[PagePiece, ...],
         slot: jax.Array,
@@ -1228,7 +1460,6 @@ class PagedMxuLoop:
         # Note (david): a DMA of a runtime size starts only when the size is
         # not zero, inside the segment's basic block; a predicated region
         # around the starts keeps the segment's vector work off their bundles.
-        kv_refs = self.kv_refs
         for piece in pieces:
             num_rows = pl.multiple_of(
                 jnp.where(is_started, piece.num_rows, 0), NUM_SUBLANES
@@ -1245,30 +1476,26 @@ class PagedMxuLoop:
                 kv_refs.dma_sems.at[SEM_K, slot],
             ).start()
 
-    def load_cursor(self) -> BlockCursor:
+    def _load_cursor() -> BlockCursor:
         return BlockCursor(*(
-            self.stream_state_smem_ref[STREAM_CURSOR + index]
+            stream_state_smem_ref[STREAM_CURSOR + index]
             for index in range(len(BlockCursor._fields))
         ))
 
-    def store_cursor(self, cursor: BlockCursor) -> None:
+    def _store_cursor(cursor: BlockCursor) -> None:
         for index, value in enumerate(cursor):
-            self.stream_state_smem_ref[STREAM_CURSOR + index] = jnp.int32(value)
+            stream_state_smem_ref[STREAM_CURSOR + index] = jnp.int32(value)
 
-    def step_cursor(
-        self, cursor: BlockCursor, num_visits: jax.Array
-    ) -> BlockCursor:
+    def _step_cursor(cursor: BlockCursor, num_visits: jax.Array) -> BlockCursor:
         """cursor one block on, from a group of num_visits blocks: its next
         visit, or the next grid group's first block."""
-        group, index = self.next_grid_group(
-            cursor.flat, cursor.group, cursor.index
-        )
+        group, index = _next_grid_group(cursor.flat, cursor.group, cursor.index)
         next_group = BlockCursor(
             flat=cursor.flat + 1,
             group=group,
             index=index,
             is_past=jnp.logical_or(
-                cursor.is_past > 0, cursor.flat + 1 >= self.num_grid_groups
+                cursor.is_past > 0, cursor.flat + 1 >= _num_grid_groups()
             ).astype(jnp.int32),
             visit=jnp.int32(0),
         )
@@ -1278,40 +1505,38 @@ class PagedMxuLoop:
             cursor._replace(visit=cursor.visit + 1),
         )
 
-    def cursor_block(self) -> tuple[BlockDescriptor, BlockCursor]:
+    def _cursor_block() -> tuple[BlockDescriptor, BlockCursor]:
         """The page DMAs of the cursor's block, and the cursor one block on.
         The block is a visit of a row alone, its keys where its kv block
         holds them, or the block of a group of one-tile rows whose tile t is
         its row t's tile; the drain group's is its row's first visit."""
-        cursor = self.load_cursor()
+        cursor = _load_cursor()
         is_past = cursor.is_past > 0
-        first_si, num_rows = self.grid_group(cursor.index, is_past)
-        first = self.group_row(first_si)
+        first_si, num_rows = _grid_group(cursor.index, is_past)
+        first = _group_row(first_si)
         is_short = first.span.num_tiles == 1
-        kv_head = self.kv_head(
-            jnp.where(is_past, self.schedule.num_head_groups - 1, cursor.group)
+        kv_head = _kv_head(
+            jnp.where(is_past, schedule.num_head_groups - 1, cursor.group)
         )
-        bkv, block_rows = self.traits.bkv, self.block_piece_rows
-        block_key = self.visit_block(first.span, cursor.visit) * bkv
-        members = self.slot_members(first_si, num_rows, is_short)
-        if block_rows == self.tile_piece_rows:
+        bkv, block_rows = traits.bkv, block_piece_rows
+        block_key = _visit_block(first.span, cursor.visit) * bkv
+        members = _slot_members(first_si, num_rows, is_short)
+        if block_rows == tile_piece_rows:
             # One set of DMAs serves both kinds of block: a DMA start orders
             # the segment's VMEM loads around it, so each costs the segment.
-            pieces = self.unified_pieces(
-                first.ctx, block_key, members, is_short
-            )
+            pieces = _unified_pieces(first.ctx, block_key, members, is_short)
             short_pieces = ()
             num_moved_rows = sum(piece.num_rows for piece in pieces)
         else:
-            pieces = self.page_pieces(first.ctx, block_key, bkv, block_rows, 0)
+            pieces = _page_pieces(first.ctx, block_key, bkv, block_rows, 0)
             short_pieces = ()
-            for tile in range(self.num_slots):
-                _, ctx, key = self.short_tile_key(members, tile)
-                short_pieces += self.page_pieces(
+            for tile in range(num_slots):
+                _, ctx, key = _short_tile_key(members, tile)
+                short_pieces += _page_pieces(
                     ctx,
                     key,
                     MXU_COLUMNS,
-                    self.tile_piece_rows,
+                    tile_piece_rows,
                     tile * MXU_COLUMNS,
                 )
             num_moved_rows = jnp.where(
@@ -1327,49 +1552,49 @@ class PagedMxuLoop:
             short_pieces=short_pieces,
             # The drain group waits for the block after its own, the last
             # one any segment reads.
-            is_read=cursor.flat <= self.num_grid_groups + 1,
+            is_read=cursor.flat <= _num_grid_groups() + 1,
         )
-        next_cursor = self.step_cursor(
+        next_cursor = _step_cursor(
             cursor,
             jnp.where(
                 jnp.logical_or(is_short, is_past),
                 1,
-                self.num_visits(first.span),
+                _num_visits(first.span),
             ),
         )
         return descriptor, next_cursor
 
-    def start_block(self, is_due: jax.Array | bool) -> None:
+    def _start_block(is_due: jax.Array | bool) -> None:
         """Where is_due and a segment reads it, start every page DMA of the
         cursor's block, the one at the stream's issue position, record the
         rows they move for its wait and step the cursor one block on."""
-        state = self.stream_state_smem_ref
+        state = stream_state_smem_ref
         position = state[STREAM_ISSUE_POSITION]
-        slot = self.block_slot(position)
-        descriptor, next_cursor = self.cursor_block()
+        slot = _block_slot(position)
+        descriptor, next_cursor = _cursor_block()
         is_due = jnp.logical_and(is_due, descriptor.is_read)
         if descriptor.short_pieces:
             is_short = descriptor.is_short > 0
-            self.start_page_dmas(
+            _start_page_dmas(
                 descriptor.kv_head,
                 descriptor.pieces,
                 slot,
-                self.block_piece_rows,
+                block_piece_rows,
                 jnp.logical_and(is_due, jnp.logical_not(is_short)),
             )
-            self.start_page_dmas(
+            _start_page_dmas(
                 descriptor.kv_head,
                 descriptor.short_pieces,
                 slot,
-                self.tile_piece_rows,
+                tile_piece_rows,
                 jnp.logical_and(is_due, is_short),
             )
         else:
-            self.start_page_dmas(
+            _start_page_dmas(
                 descriptor.kv_head,
                 descriptor.pieces,
                 slot,
-                self.block_piece_rows,
+                block_piece_rows,
                 is_due,
             )
 
@@ -1377,17 +1602,14 @@ class PagedMxuLoop:
         def _advance():
             state[STREAM_WAIT_ROWS + slot] = descriptor.num_rows
             state[STREAM_ISSUE_POSITION] = position + 1
-            self.store_cursor(next_cursor)
+            _store_cursor(next_cursor)
 
-    def wait_block(self, position: jax.Array | int) -> None:
+    def _wait_block(position: jax.Array | int) -> None:
         """Wait for the page DMAs of the block at stream position position."""
-        slot = self.block_slot(position)
-        self.wait_rows(
-            slot, self.stream_state_smem_ref[STREAM_WAIT_ROWS + slot]
-        )
+        slot = _block_slot(position)
+        _wait_rows(slot, stream_state_smem_ref[STREAM_WAIT_ROWS + slot])
 
-    def block_wait(
-        self,
+    def _block_wait(
         row: PagedRow,
         tile_number: jax.Array | int,
         next_tile_number: jax.Array | int,
@@ -1397,39 +1619,38 @@ class PagedMxuLoop:
         the tiles row runs: due where that tile opens a block, for the block
         after the segment's."""
         span = row.span
-        visit = self.tile_visit(span, tile_number)
-        if self.has_left_window:
-            opens_block = self.tile_visit(span, next_tile_number) != visit
+        visit = _tile_visit(span, tile_number)
+        if has_left_window:
+            opens_block = _tile_visit(span, next_tile_number) != visit
         else:
             # Without a left window bound a row's live tiles run in key order,
             # so the next tile opens a block where it is one's first.
             opens_block = jnp.logical_and(
                 next_tile_number < span.num_tiles,
-                floor_remainder(next_tile_number, self.num_block_tiles) == 0,
+                floor_remainder(next_tile_number, num_block_tiles) == 0,
             )
-        slot = self.block_slot(row.first_block + visit + 1)
+        slot = _block_slot(row.first_block + visit + 1)
         return BlockWait(
             is_due=jnp.logical_or(
                 next_tile_number >= row.stream_end, opens_block
             ),
             slot=slot,
-            num_rows=self.stream_state_smem_ref[STREAM_WAIT_ROWS + slot],
+            num_rows=stream_state_smem_ref[STREAM_WAIT_ROWS + slot],
         )
 
-    def wait_due_block(self, wait: BlockWait) -> None:
+    def _wait_due_block(wait: BlockWait) -> None:
         """Run wait's wait where it is due."""
 
         @pl.when(wait.is_due)
         def _wait():
-            self.wait_rows(wait.slot, wait.num_rows)
+            _wait_rows(wait.slot, wait.num_rows)
 
-    def with_prefetch(
-        self,
+    def _with_prefetch(
         ops: PagedFragmentOps,
         items: tuple[WorkItem, ...],
         is_due: jax.Array | bool,
         prefetch_item: int | None = None,
-    ) -> PrefetchingOps:
+    ) -> PagedFragmentOps:
         """ops whose segment of items, where is_due, starts the next block's
         DMAs at its first tile's item prefetch_item (its middle one when
         None), inside the segment: a DMA start orders the segment's memory
@@ -1440,70 +1661,64 @@ class PagedMxuLoop:
         else:
             first = prefetch_item
         preloaded = first_tile[first : first + MXU_PRELOADED_FRAGMENTS]
-        return PrefetchingOps(
-            ops=ops,
+        return dataclasses.replace(
+            ops,
             preload_keys=tuple(
                 (item.fragment, item.tile) for item in preloaded
             ),
-            step=partial(self.start_block, is_due),
+            start_dma=partial(_start_block, is_due),
         )
 
-    def first_tile_row(self, row: GroupRow, position: jax.Array) -> jax.Array:
+    def _first_tile_row(row: GroupRow, position: jax.Array) -> jax.Array:
         """The staging row of the first tile of the group whose first row is
         row, from its block at stream position position."""
-        if not self.has_left_window:
+        if not has_left_window:
             # Without a left window bound every row starts at tile 0 of its
             # first block.
-            return self.tile_row(position, 0)
-        _, _, tile = self.tile_place(row.span, 0)
-        return self.tile_row(
-            position, jnp.where(row.span.num_tiles == 1, 0, tile)
-        )
+            return _tile_row(position, 0)
+        _, _, tile = _tile_place(row.span, 0)
+        return _tile_row(position, jnp.where(row.span.num_tiles == 1, 0, tile))
 
-    def row_tile(
-        self, row: PagedRow, tile_number: jax.Array | int, *, is_masked: bool
+    def _row_tile(
+        row: PagedRow, tile_number: jax.Array | int, *, is_masked: bool
     ) -> TileSource:
         """The source of the tile row runs as its tile tile_number;
         is_masked zeroes its V rows past the row's valid keys."""
         if is_masked:
-            num_valid_rows = valid_v_end(row.ctx) - self.key_start(
+            num_valid_rows = valid_v_end(row.ctx) - _key_start(
                 row.span, tile_number
             )
         else:
             num_valid_rows = None
-        visit, _, tile = self.live_tile_place(row.span, tile_number)
+        visit, _, tile = _live_tile_place(row.span, tile_number)
         return TileSource(
-            row=self.tile_row(row.first_block + visit, tile),
+            row=_tile_row(row.first_block + visit, tile),
             kv_head=row.kv_head,
             num_valid_rows=num_valid_rows,
         )
 
-    def next_tile(
-        self, row: PagedRow, tile_number: jax.Array | int
-    ) -> TileSource:
+    def _next_tile(row: PagedRow, tile_number: jax.Array | int) -> TileSource:
         """The source of row's tile tile_number, or of the next group's first
         tile past the tiles row runs."""
         is_row_end = tile_number >= row.stream_end
-        visit, _, tile = self.live_tile_place(row.span, tile_number)
+        visit, _, tile = _live_tile_place(row.span, tile_number)
         return TileSource(
             row=jnp.where(
                 is_row_end,
                 row.next_tile_row,
-                self.tile_row(row.first_block + visit, tile),
+                _tile_row(row.first_block + visit, tile),
             ),
             kv_head=jnp.where(is_row_end, row.next_kv_head, row.kv_head),
         )
 
-    def staged_k(self, source: TileSource) -> Callable[[], jax.Array]:
+    def _staged_k(source: TileSource) -> Callable[[], jax.Array]:
         """next_k_tile for the tile at source."""
-        return lambda: paged_tile_rows(
-            self.kv_refs, source, 0, self.operands.q_scale
-        )
+        return lambda: paged_tile_rows(kv_refs, source, 0, operands.q_scale)
 
-    def geometry(self, row: ScheduleRow | SlotRow) -> MaskGeometry:
+    def _geometry(row: ScheduleRow | SlotRow) -> MaskGeometry:
         """The mask of a row from its schedule row, or from the SlotRow of
         one of its tile slots; a paged sequence's keys start at 0."""
-        left, right = self.schedule.window
+        left, right = schedule.window
         geometry = MaskGeometry(
             shift=row.bottom_right_offset,
             left=left,
@@ -1512,20 +1727,19 @@ class PagedMxuLoop:
         )
         return kept_rows_geometry(geometry, row.kept_start, row.kept_end)
 
-    def ops(
-        self,
+    def _ops(
         q_slot: jax.Array | int,
         state: jax.Array | int,
         tiles: tuple[TileSource, ...] = (),
         bounds: tuple[TileBounds, ...] | None = None,
     ) -> PagedFragmentOps:
-        row_max, row_sum, o = self.state_refs(state)
+        row_max, row_sum, o = _state_refs(state)
         return PagedFragmentOps(
-            traits=self.traits,
-            variant=self.variant,
-            kv_refs=self.kv_refs,
-            operands=self.operands,
-            q_vmem_ref=self.q_refs.vmem_ref,
+            traits=traits,
+            variant=variant,
+            kv_refs=kv_refs,
+            operands=operands,
+            q_vmem_ref=q_refs.vmem_ref,
             q_slot=q_slot,
             row_max_vmem_ref=row_max,
             row_sum_vmem_ref=row_sum,
@@ -1534,45 +1748,43 @@ class PagedMxuLoop:
             bounds=bounds,
         )
 
-    def row_ops(
-        self, row: PagedRow, tiles: tuple[TileSource, ...] = ()
+    def _row_ops(
+        row: PagedRow, tiles: tuple[TileSource, ...] = ()
     ) -> PagedFragmentOps:
         """The unmasked ops of row's items of tiles."""
-        return self.ops(row.q_slot, row.state, tiles)
+        return _ops(row.q_slot, row.state, tiles)
 
-    def unit_end_ops(
-        self, ops: PagedFragmentOps, slot: jax.Array, largest: LargestSums
+    def _unit_end_ops(
+        ops: PagedFragmentOps, slot: jax.Array, largest: LargestSums
     ) -> PagedFragmentOps:
         """ops whose items of a body's last tile key, a check unit's last
         tile, also write the row state they leave into checkpoint slot slot
         and fold their row sums into largest."""
         unit_end = UnitCheckpoint(
             tile=LOOP_BODY_TILES - 1,
-            row_sum_vmem_ref=self.checkpoint_sum_vmem_ref.at[slot],
-            o_vmem_ref=self.checkpoint_o_vmem_ref.at[slot],
+            row_sum_vmem_ref=checkpoint_sum_vmem_ref.at[slot],
+            o_vmem_ref=checkpoint_o_vmem_ref.at[slot],
             largest=largest,
         )
         return dataclasses.replace(ops, unit_end=unit_end)
 
-    def masked_ops(
-        self,
+    def _masked_ops(
         row: PagedRow,
         tiles: tuple[TileSource, ...],
         tile_numbers: tuple[jax.Array | int, ...],
     ) -> PagedFragmentOps:
         """The ops of row's tiles tile_numbers (one per tile key), every score
         masked; tiles is empty for a tail's ops."""
-        geometry = self.geometry(row.ctx)
+        geometry = _geometry(row.ctx)
         bounds = tuple(
             paged_tile_bounds(
-                geometry, row.q_tok, self.key_start(row.span, tile_number)
+                geometry, row.q_tok, _key_start(row.span, tile_number)
             )
             for tile_number in tile_numbers
         )
-        return self.ops(row.q_slot, row.state, tiles, bounds)
+        return _ops(row.q_slot, row.state, tiles, bounds)
 
-    def slot_rows(
-        self,
+    def _slot_rows(
         first_si: jax.Array,
         num_rows: jax.Array,
         is_short: jax.Array,
@@ -1587,17 +1799,17 @@ class PagedMxuLoop:
         its last row's, which hides every key. Every slot of a group of one
         row is the tile that row runs as its tile first_long_tile + t; span
         is the group's first row's live tiles."""
-        members = self.slot_members(first_si, num_rows, is_short)
+        members = _slot_members(first_si, num_rows, is_short)
         slots = []
-        for slot in range(self.num_slots):
-            member, ctx, short_key = self.short_tile_key(members, slot)
+        for slot in range(num_slots):
+            member, ctx, short_key = _short_tile_key(members, slot)
             slots.append(
                 SlotRow(
-                    state=self.row_state(
-                        parity, jnp.where(is_short, self.slot_member(slot), 0)
+                    state=_row_state(
+                        parity, jnp.where(is_short, _slot_member(slot), 0)
                     ),
-                    q_slot=self.q_slot(q_count + member),
-                    q_tok=self.schedule.q_token(ctx),
+                    q_slot=_q_slot(q_count + member),
+                    q_tok=schedule.q_token(ctx),
                     kv_frontier=ctx.kv_frontier,
                     bottom_right_offset=ctx.bottom_right_offset,
                     kept_start=ctx.kept_start,
@@ -1605,15 +1817,14 @@ class PagedMxuLoop:
                     key_start=jnp.where(
                         is_short,
                         short_key,
-                        self.key_start(span, first_long_tile + slot),
+                        _key_start(span, first_long_tile + slot),
                     ),
                     valid_v_end=valid_v_end(ctx),
                 )
             )
         return tuple(slots)
 
-    def slot_ops(
-        self,
+    def _slot_ops(
         slots: tuple[SlotRow, ...],
         tiles: tuple[TileSource, ...],
         *,
@@ -1624,52 +1835,47 @@ class PagedMxuLoop:
         t under its own row's mask on row state states[t], a row start where
         row_starts[t]; tiles is empty for a tail's ops."""
         first = slots[0]
-        ops = self.ops(
+        ops = _ops(
             first.q_slot,
             states[0],
             tiles,
             tuple(
-                paged_tile_bounds(
-                    self.geometry(slot), slot.q_tok, slot.key_start
-                )
+                paged_tile_bounds(_geometry(slot), slot.q_tok, slot.key_start)
                 for slot in slots
             ),
         )
         members = tuple(
-            TileMember(slot.q_slot, *self.state_refs(state))
+            TileMember(slot.q_slot, *_state_refs(state))
             for slot, state in zip(slots, states)
         )
         return dataclasses.replace(ops, members=members, row_starts=row_starts)
 
-    def finished_tail(
-        self, finished: FinishedGroup, parity: jax.Array | int
+    def _finished_tail(
+        finished: FinishedGroup, parity: jax.Array | int
     ) -> Tail:
         """The tail finished's last start segment's worth of tiles leaves
         for the next group's first segment, its row states at parity."""
-        slots = self.slot_rows(
+        slots = _slot_rows(
             finished.first_si,
             finished.num_rows,
             finished.is_short > 0,
             parity,
             finished.q_count,
-            finished.num_tiles - self.num_slots,
-            self.group_row(finished.first_si).span,
+            finished.num_tiles - num_slots,
+            _group_row(finished.first_si).span,
         )
-        ops = self.slot_ops(
+        ops = _slot_ops(
             slots,
             (),
             states=tuple(slot.state for slot in slots),
             row_starts=tuple(
-                jnp.logical_and(finished.is_short > 0, slot < self.group_rows)
-                for slot in range(self.num_slots)
+                jnp.logical_and(finished.is_short > 0, slot < group_rows)
+                for slot in range(num_slots)
             ),
         )
-        return self.pipeline.tail_of(
-            self.start_items(), ops, has_staged_next_k=True
-        )
+        return pipeline.tail_of(_start_items(), ops, has_staged_next_k=True)
 
-    def member_finish(
-        self,
+    def _member_finish(
         finished: FinishedGroup,
         member: jax.Array | int,
         row: GroupRow,
@@ -1682,46 +1888,45 @@ class PagedMxuLoop:
             is_live=finished.is_live,
             si=row.si,
             q_tok=row.q_tok,
-            base_head=finished.group * self.traits.group_heads,
-            num_blend_rows=self.schedule.blend_start(row.ctx) - row.q_tok,
+            base_head=finished.group * traits.group_heads,
+            num_blend_rows=schedule.blend_start(row.ctx) - row.q_tok,
             prev_out_tok=prev_out_tok,
             out_count=finished.out_count + member,
-            parity=self.row_state(parity, member),
+            parity=_row_state(parity, member),
         )
 
-    def first_finish(
-        self, finished: FinishedGroup, parity: jax.Array | int
+    def _first_finish(
+        finished: FinishedGroup, parity: jax.Array | int
     ) -> RowFinish:
         """The finish of finished's first row, whose row state is at parity."""
-        return self.member_finish(
+        return _member_finish(
             finished,
             0,
-            self.group_row(finished.first_si),
+            _group_row(finished.first_si),
             finished.prev_out_tok,
             parity,
         )
 
-    def stage_row_finish(self, finish: RowFinish) -> None:
+    def _stage_row_finish(finish: RowFinish) -> None:
         """Reduce the lane partial sums of finish's row, which sets its guard
         flag, then stage its lse and output; its output stage slot is free."""
         stage_row_finish(
-            self.traits,
-            self.variant,
-            self.operands,
+            traits,
+            variant,
+            operands,
             row_finish_state(
-                self.row_max_vmem_ref,
-                self.row_sum_vmem_ref,
-                self.o_vmem_ref,
-                self.guard_smem_ref,
+                row_max_vmem_ref,
+                row_sum_vmem_ref,
+                o_vmem_ref,
+                guard_smem_ref,
                 finish.parity,
             ),
-            self.out_refs,
+            out_refs,
             finish,
             reduces_sums=True,
         )
 
-    def start_segment(
-        self,
+    def _start_segment(
         probs: tuple[jax.Array, ...],
         finished: FinishedGroup,
         slots: tuple[SlotRow, ...],
@@ -1737,32 +1942,27 @@ class PagedMxuLoop:
         (is_short) starts a row on its own row state, else only the first.
         The finish of finished's first row is staged behind it: static
         parities keep the two groups' state provably apart."""
-        num_slots = self.num_slots
         prev_parity = NUM_ROW_PARITIES - 1 - parity
         if is_short:
             states = tuple(
-                self.row_state(parity, self.slot_member(slot))
+                _row_state(parity, _slot_member(slot))
                 for slot in range(num_slots)
             )
-            row_starts = tuple(
-                slot < self.group_rows for slot in range(num_slots)
-            )
+            row_starts = tuple(slot < group_rows for slot in range(num_slots))
         else:
-            states = (self.row_state(parity, 0),) * num_slots
+            states = (_row_state(parity, 0),) * num_slots
             row_starts = (True,) + (False,) * (num_slots - 1)
-            if zeroes_row_start(self.traits.group_bq // FRAGMENT_ROWS):
-                self.o_vmem_ref[states[0]] = jnp.zeros(
-                    self.o_vmem_ref.shape[1:], self.o_vmem_ref.dtype
+            if zeroes_row_start(traits.group_bq // FRAGMENT_ROWS):
+                o_vmem_ref[states[0]] = jnp.zeros(
+                    o_vmem_ref.shape[1:], o_vmem_ref.dtype
                 )
-        items = self.start_items()
-        tail = self.finished_tail(finished, prev_parity)
-        state = self.pipeline.advance(
+        items = _start_items()
+        tail = _finished_tail(finished, prev_parity)
+        state = pipeline.advance(
             PipelineState(probs=probs, tail=tail),
             items,
-            self.with_prefetch(
-                self.slot_ops(
-                    slots, tiles, states=states, row_starts=row_starts
-                ),
+            _with_prefetch(
+                _slot_ops(slots, tiles, states=states, row_starts=row_starts),
                 items,
                 is_due,
                 prefetch_item=MXU_START_PREFETCH_ITEM,
@@ -1770,177 +1970,64 @@ class PagedMxuLoop:
             next_k_tile=next_k_tile,
         )
         # The next segment is a loop body or the next group's start segment.
-        for next_items in (items, self.tile_items(self.tiles.body_tiles)):
-            self.pipeline.check_loop_tail(
+        for next_items in (items, _tile_items(tiling.body_tiles)):
+            pipeline.check_loop_tail(
                 state.tail,
-                self.pipeline.tail_of(
+                pipeline.tail_of(
                     next_items, state.tail.ops, has_staged_next_k=True
                 ),
             )
-        self.stage_row_finish(self.first_finish(finished, prev_parity))
+        _stage_row_finish(_first_finish(finished, prev_parity))
         return state.probs
 
-    def start_group(
-        self,
-        probs: tuple[jax.Array, ...],
-        finished: FinishedGroup,
-        slots: tuple[SlotRow, ...],
-        is_short: jax.Array,
-        row: PagedRow,
-    ) -> tuple[jax.Array, ...]:
-        """Run the start segment of the group whose first row is row, one
-        copy per parity and kind of group; stages finished's first row. Its
-        tiles lie in the group's first block: a row's first ones, or tile t
-        of a group of one-tile rows."""
-        tiles = []
-        for tile, slot in enumerate(slots):
-            visit, _, long_tile = self.live_tile_place(row.span, tile)
-            tiles.append(
-                TileSource(
-                    row=self.tile_row(
-                        row.first_block + visit,
-                        jnp.where(is_short, tile, long_tile),
-                    ),
-                    kv_head=row.kv_head,
-                    num_valid_rows=slot.valid_v_end - slot.key_start,
-                )
-            )
-        first = self.first_finish(finished, finished.parity)
-        wait_row_out_slot(
-            self.traits, self.out_refs, first, row_out_slot(self.traits, first)
-        )
-        wait = self.block_wait(row, 0, self.num_slots)
-        self.wait_due_block(wait)
-        segment = partial(
-            self.start_segment,
-            finished=finished,
-            slots=slots,
-            tiles=tuple(tiles),
-            next_k_tile=self.staged_k(self.next_tile(row, self.num_slots)),
-            is_due=wait.is_due,
-        )
-
-        def _at_parity(parity, probs):
-            return lax.cond(
-                is_short,
-                partial(segment, parity=parity, is_short=True),
-                partial(segment, parity=parity, is_short=False),
-                probs,
-            )
-
-        return lax.cond(
-            finished.parity == ENTRY_PARITY,
-            partial(_at_parity, NUM_ROW_PARITIES - 1 - ENTRY_PARITY),
-            partial(_at_parity, ENTRY_PARITY),
-            probs,
-        )
-
-    def complete_group(self, finished: FinishedGroup) -> None:
-        """Complete finished's rows once the next group's start segment ran:
-        its first row, staged behind that segment, then each later row."""
-        traits = self.traits
-        self.complete_row(
-            finished,
-            self.group_row(finished.first_si),
-            self.first_finish(finished, finished.parity),
-        )
-
-        def _complete_member(member):
-            row = self.group_row(finished.first_si + member)
-            prev_row = self.group_row(finished.first_si + member - 1)
-            finish = self.member_finish(
-                finished, member, row, prev_row.q_tok, finished.parity
-            )
-            out_slot = row_out_slot(traits, finish)
-            wait_row_out_slot(traits, self.out_refs, finish, out_slot)
-            self.stage_row_finish(finish)
-            self.complete_row(finished, row, finish)
-
-        for_each_later_row(finished.num_rows, _complete_member)
-
-    def complete_row(
-        self, finished: FinishedGroup, row: GroupRow, finish: RowFinish
-    ) -> None:
-        """Write out finished's row row, staged as finish; a row its row
-        sums flag first replays its final unit and is staged again."""
-        traits = self.traits
-
-        @pl.when(finish.is_live > 0)
-        def _complete():
-            @pl.when(self.guard_smem_ref[0] > 0)
-            def _replay():
-                self.replay_row_end(finished.group, row, finish)
-                self.stage_row_finish(finish)
-
-            out_slot = row_out_slot(traits, finish)
-            if self.variant.return_lse:
-                copy_row_lse(
-                    traits,
-                    self.out_refs,
-                    finished.group,
-                    finish,
-                    out_slot,
-                    self.schedule.packed_q_end,
-                )
-            copy_row_out(
-                traits,
-                self.out_refs,
-                finish,
-                out_slot,
-                self.schedule.packed_q_end,
-            )
-
-    def replay_row_end(
-        self, group: jax.Array, row: GroupRow, finish: RowFinish
+    def _replay_row_end(
+        group: jax.Array, row: GroupRow, finish: RowFinish
     ) -> None:
         """Replay row's final unit into its row state, between the next
         group's start segment and its next segment, which writes no
         checkpoint; the row's Q is staged again into the replay's Q slot."""
-        traits, q_slot = self.traits, self.replay_q_slot
-        start_q_row(traits, self.q_refs, finish.base_head, finish.q_tok, q_slot)
-        wait_rotated_q_row(traits, self.q_refs, q_slot)
+        q_slot = replay_q_slot
+        start_q_row(traits, q_refs, finish.base_head, finish.q_tok, q_slot)
+        wait_rotated_q_row(traits, q_refs, q_slot)
         replayed = PagedRow(
             ctx=row.ctx,
             q_slot=jnp.int32(q_slot),
             q_tok=row.q_tok,
             state=finish.parity,
             span=row.span,
-            body_end=self.body_end(row.span, row.ctx),
-            stream_end=self.stream_tiles(row.span.num_tiles),
+            body_end=_body_end(row.span, row.ctx),
+            stream_end=_stream_tiles(row.span.num_tiles),
             first_block=jnp.int32(0),
-            kv_head=self.kv_head(group),
-            next_kv_head=self.kv_head(group),
+            kv_head=_kv_head(group),
+            next_kv_head=_kv_head(group),
             next_tile_row=jnp.int32(0),
         )
-        start_tail = self.pipeline.tail_of(
-            self.start_items(),
+        start_tail = pipeline.tail_of(
+            _start_items(),
             DiscardedFragmentOps(traits.head_dim_qk),
             has_staged_next_k=True,
         )
-        self.replay_tiles(
+        _replay_tiles(
             replayed,
-            self.final_unit(replayed),
+            _final_unit(replayed),
             jnp.maximum(row.span.num_tiles, ROW_START_TILES),
-            self.pipeline.free_slots(start_tail, REPLAY_RESULT_SLOTS),
+            pipeline.free_slots(start_tail, REPLAY_RESULT_SLOTS),
         )
 
-    def stage_replay_tile(
-        self, row: PagedRow, tile_number: jax.Array
-    ) -> TileSource:
+    def _stage_replay_tile(row: PagedRow, tile_number: jax.Array) -> TileSource:
         """The source of a replayed row's tile tile_number, staged
         synchronously into the ring's replay slot."""
-        replay_slot = self.ring.replay_slot
-        pieces = self.tile_pieces(
-            row.ctx.page_base, self.key_start(row.span, tile_number)
+        replay_slot = ring.replay_slot
+        pieces = _tile_pieces(
+            row.ctx.page_base, _key_start(row.span, tile_number)
         )
-        self.start_pieces(row.kv_head, pieces, replay_slot, 0)
-        self.wait_rows(replay_slot, jnp.int32(MXU_COLUMNS))
-        return self.row_tile(row, tile_number, is_masked=True)._replace(
-            row=jnp.int32(replay_slot * self.traits.bkv)
+        _start_pieces(row.kv_head, pieces, replay_slot, 0)
+        _wait_rows(replay_slot, jnp.int32(MXU_COLUMNS))
+        return _row_tile(row, tile_number, is_masked=True)._replace(
+            row=jnp.int32(replay_slot * traits.bkv)
         )
 
-    def replay_tiles(
-        self,
+    def _replay_tiles(
         row: PagedRow,
         first_unit: jax.Array | int,
         end_tile: jax.Array,
@@ -1952,8 +2039,7 @@ class PagedMxuLoop:
         two segments: from the row start at unit 0, else from the unit's
         checkpoint. checkpoint_unit's checkpoint is written again as its
         first tile starts and rebased at the end to the row's anchor."""
-        num_fragments = self.traits.group_bq // FRAGMENT_ROWS
-        checkpoints = self.row_checkpoints(row.state)
+        checkpoints = _row_checkpoints(row.state)
 
         @pl.when(first_unit > 0)
         def _restore():
@@ -1969,12 +2055,12 @@ class PagedMxuLoop:
                     )
                     checkpoints.save_anchor(first_unit)
 
-            ops = self.masked_ops(
-                row, (self.stage_replay_tile(row, tile_number),), (tile_number,)
+            ops = _masked_ops(
+                row, (_stage_replay_tile(row, tile_number),), (tile_number,)
             )
 
             def _replay_fragment(fragment, fragment_carry):
-                self.replay_fragment(ops, fragment, tile_number == 0, slots)
+                replay_fragment(ops, fragment, tile_number == 0, slots)
                 return fragment_carry
 
             return lax.fori_loop(0, num_fragments, _replay_fragment, carry)
@@ -1983,19 +2069,18 @@ class PagedMxuLoop:
         if checkpoint_unit is not None:
             checkpoints.rebase_checkpoint(checkpoint_unit, first_unit)
 
-    def row_checkpoints(self, state: jax.Array | int) -> RowCheckpoints:
+    def _row_checkpoints(state: jax.Array | int) -> RowCheckpoints:
         """The checkpoints of the row at row state state."""
         return RowCheckpoints(
-            checkpoint_sum_vmem_ref=self.checkpoint_sum_vmem_ref,
-            checkpoint_o_vmem_ref=self.checkpoint_o_vmem_ref,
-            row_sum_vmem_ref=self.row_sum_vmem_ref,
-            o_vmem_ref=self.o_vmem_ref,
+            checkpoint_sum_vmem_ref=checkpoint_sum_vmem_ref,
+            checkpoint_o_vmem_ref=checkpoint_o_vmem_ref,
+            row_sum_vmem_ref=row_sum_vmem_ref,
+            o_vmem_ref=o_vmem_ref,
             parity=state,
-            row_anchor=lambda rows: self.row_max_vmem_ref[state, rows, :],
+            row_anchor=lambda rows: row_max_vmem_ref[state, rows, :],
         )
 
     def replay_fragment(
-        self,
         ops: PagedFragmentOps,
         fragment: jax.Array,
         is_row_start: jax.Array,
@@ -2020,82 +2105,24 @@ class PagedMxuLoop:
             partial(ops.v_tile, 0),
         )
 
-    def row_bodies(
-        self, probs: tuple[jax.Array, ...], row: PagedRow
-    ) -> tuple[jax.Array, ...]:
-        """Run row's rolled bodies of body_tiles tiles up to body_end: its
-        check units, then plain bodies; masked under a left window bound."""
-        is_masked = self.has_left_window
-        first_body = self.tiles.start_tiles
-        body_tiles = self.tiles.body_tiles
-        # Every later body's wait is set at the end of the body before it.
-        wait = self.block_wait(row, first_body, first_body + body_tiles)
-        if self.has_checked_units:
-            final_unit = self.final_unit(row)
-            num_units = jnp.where(final_unit > 0, final_unit + 1, 0)
-            self.unit_guard_smem_ref[0] = jnp.int32(0)
-            probs, wait = lax.fori_loop(
-                0,
-                num_units,
-                partial(
-                    self.checked_unit,
-                    row=row,
-                    final_unit=final_unit,
-                    is_masked=is_masked,
-                ),
-                (probs, wait),
-            )
-            first_body = num_units * UNIT_TILES + ROW_START_TILES
-        return self.plain_bodies(
-            probs, row, first_body, row.body_end, wait, is_masked=is_masked
-        )
-
-    def plain_bodies(
-        self,
-        probs: tuple[jax.Array, ...],
-        row: PagedRow,
-        first_tile: jax.Array | int,
-        end_tile: jax.Array | int,
-        wait: BlockWait,
-        *,
-        is_masked: bool,
-    ) -> tuple[jax.Array, ...]:
-        """Run row's tiles [first_tile, end_tile) in rolled bodies of
-        body_tiles tiles, masked when is_masked; wait is the first body's."""
-        body_tiles = self.tiles.body_tiles
-        num_bodies = jnp.maximum(end_tile - first_tile, 0) // body_tiles
-
-        def _body(index, carry):
-            probs, wait = carry
-            first = first_tile + index * body_tiles
-            ops_of, tail_ops = self.body_ops(row, first, is_masked=is_masked)
-            state, wait = self.body(
-                probs, row, first, ops_of, tail_ops, wait, is_masked=is_masked
-            )
-            return state.probs, wait
-
-        probs, _ = lax.fori_loop(0, num_bodies, _body, (probs, wait))
-        return probs
-
-    def body_ops(
-        self, row: PagedRow, first: jax.Array | int, *, is_masked: bool
+    def _body_ops(
+        row: PagedRow, first: jax.Array | int, *, is_masked: bool
     ) -> tuple[Callable[..., PagedFragmentOps], PagedFragmentOps]:
         """body's (ops_of, tail_ops) for row's body from tile first: when
         is_masked, masked at the body's tiles and at the body before."""
         if not is_masked:
-            return self.row_ops, self.row_ops(row)
-        body_tiles = self.tiles.body_tiles
+            return _row_ops, _row_ops(row)
+        body_tiles = tiling.body_tiles
 
         def _numbers(start):
             return tuple(start + tile for tile in range(body_tiles))
 
         return (
-            lambda row, tiles: self.masked_ops(row, tiles, _numbers(first)),
-            self.masked_ops(row, (), _numbers(first - body_tiles)),
+            lambda row, tiles: _masked_ops(row, tiles, _numbers(first)),
+            _masked_ops(row, (), _numbers(first - body_tiles)),
         )
 
-    def body(
-        self,
+    def _run_body(
         probs: tuple[jax.Array, ...],
         row: PagedRow,
         first: jax.Array | int,
@@ -2109,27 +2136,26 @@ class PagedMxuLoop:
         the next tile's K, with ops_of(row, tiles)'s ops, after wait; tail_ops
         finishes the segment before. Returns the state and the next body's
         wait."""
-        body_tiles = self.tiles.body_tiles
-        items = self.tile_items(body_tiles)
+        body_tiles = tiling.body_tiles
+        items = _tile_items(body_tiles)
         tiles = tuple(
-            self.row_tile(row, first + tile, is_masked=is_masked)
+            _row_tile(row, first + tile, is_masked=is_masked)
             for tile in range(body_tiles)
         )
-        self.wait_due_block(wait)
-        ops = self.with_prefetch(ops_of(row, tiles), items, wait.is_due)
-        assumed = self.pipeline.tail_of(items, tail_ops, has_staged_next_k=True)
-        state = self.pipeline.advance(
+        _wait_due_block(wait)
+        ops = _with_prefetch(ops_of(row, tiles), items, wait.is_due)
+        assumed = pipeline.tail_of(items, tail_ops, has_staged_next_k=True)
+        state = pipeline.advance(
             PipelineState(probs=probs, tail=assumed),
             items,
             ops,
-            next_k_tile=self.staged_k(self.next_tile(row, first + body_tiles)),
+            next_k_tile=_staged_k(_next_tile(row, first + body_tiles)),
         )
-        self.pipeline.check_loop_tail(state.tail, assumed)
+        pipeline.check_loop_tail(state.tail, assumed)
         next_first = first + body_tiles
-        return state, self.block_wait(row, next_first, next_first + body_tiles)
+        return state, _block_wait(row, next_first, next_first + body_tiles)
 
-    def checked_unit(
-        self,
+    def _checked_unit(
         unit: jax.Array,
         carry: tuple[tuple[jax.Array, ...], BlockWait],
         *,
@@ -2147,20 +2173,20 @@ class PagedMxuLoop:
         next_unit = unit + 1
         largest = LargestSums()
         unit_end_ops = partial(
-            self.unit_end_ops,
+            _unit_end_ops,
             slot=lax.rem(next_unit, NUM_CHECKPOINTS),
             largest=largest,
         )
         last_body = unit * UNIT_TILES + LOOP_BODY_TILES
-        ops_of, tail_ops = self.body_ops(row, last_body, is_masked=is_masked)
+        ops_of, tail_ops = _body_ops(row, last_body, is_masked=is_masked)
         # A work item carries no mode: its ops know which tile starts a row,
         # and no tile of a loop body does.
         flagged_tail = FlaggedTailOps(
             ops=tail_ops,
-            is_flagged=self.unit_guard_smem_ref[0] > 0,
+            is_flagged=unit_guard_smem_ref[0] > 0,
             is_row_bound=lambda mode: mode is not None,
         )
-        state, wait = self.body(
+        state, wait = _run_body(
             probs,
             row,
             last_body,
@@ -2170,8 +2196,8 @@ class PagedMxuLoop:
             is_masked=is_masked,
         )
         first_body = next_unit * UNIT_TILES
-        ops_of, tail_ops = self.body_ops(row, first_body, is_masked=is_masked)
-        state, wait = self.body(
+        ops_of, tail_ops = _body_ops(row, first_body, is_masked=is_masked)
+        state, wait = _run_body(
             state.probs,
             row,
             first_body,
@@ -2180,30 +2206,27 @@ class PagedMxuLoop:
             wait,
             is_masked=is_masked,
         )
-        self.unit_guard_smem_ref[0] = jnp.where(
-            unit < final_unit, guard_flag(self.traits, largest.value), 0
+        unit_guard_smem_ref[0] = jnp.where(
+            unit < final_unit, guard_flag(traits, largest.value), 0
         )
 
-        @pl.when(self.unit_guard_smem_ref[0] > 0)
+        @pl.when(unit_guard_smem_ref[0] > 0)
         def _replay():
-            self.replay_tiles(
+            _replay_tiles(
                 row,
                 unit,
                 next_unit * UNIT_TILES + LOOP_BODY_TILES,
-                self.pipeline.free_slots(state.tail, REPLAY_RESULT_SLOTS),
+                pipeline.free_slots(state.tail, REPLAY_RESULT_SLOTS),
                 checkpoint_unit=next_unit,
             )
 
         return state.probs, wait
 
-    @property
-    def half_tile_items(self) -> tuple[WorkItem, ...]:
+    def _half_tile_items() -> tuple[WorkItem, ...]:
         """The items of a tile without its first q compute tile's fragments,
         if they keep the result slot ring's phase; else none."""
-        num_fragments = self.traits.group_bq // FRAGMENT_ROWS
-        first_fragment = self.traits.frag_rows // FRAGMENT_ROWS
-        items = self.tile_items()[first_fragment:]
-        pipeline = self.pipeline
+        first_fragment = traits.frag_rows // FRAGMENT_ROWS
+        items = _tile_items()[first_fragment:]
         if (
             len(items) % pipeline.num_slots
             or len(items) < pipeline.delays.pv_pop
@@ -2212,20 +2235,19 @@ class PagedMxuLoop:
             return ()
         return items
 
-    def has_half_tile(self, row: PagedRow, first_tile: jax.Array) -> jax.Array:
+    def _has_half_tile(row: PagedRow, first_tile: jax.Array) -> jax.Array:
         """Whether the last tile row runs is a masked one (from first_tile
         on) whose first q compute tile's rows see none of its keys."""
         last_tile = row.span.num_tiles - 1
-        key_start = self.key_start(row.span, last_tile)
+        key_start = _key_start(row.span, last_tile)
         sees_none = jnp.logical_or(
             key_start >= row.ctx.kv_frontier,
-            row.q_tok + self.traits.bq_compute
+            row.q_tok + traits.bq_compute
             <= key_start - row.ctx.bottom_right_offset,
         )
         return jnp.logical_and(last_tile >= first_tile, sees_none)
 
-    def half_tile(
-        self,
+    def _half_tile(
         carry: tuple[tuple[jax.Array, ...], BlockWait],
         row: PagedRow,
     ) -> tuple[jax.Array, ...]:
@@ -2233,105 +2255,48 @@ class PagedMxuLoop:
         its wait."""
         probs, wait = carry
         tile_number = row.span.num_tiles - 1
-        items = self.half_tile_items
-        tile = self.row_tile(row, tile_number, is_masked=True)
-        self.wait_due_block(wait)
-        assumed = self.pipeline.tail_of(
-            self.tile_items(),
-            self.masked_ops(row, (), (tile_number - 1,)),
+        items = _half_tile_items()
+        tile = _row_tile(row, tile_number, is_masked=True)
+        _wait_due_block(wait)
+        assumed = pipeline.tail_of(
+            _tile_items(),
+            _masked_ops(row, (), (tile_number - 1,)),
             has_staged_next_k=True,
         )
-        state = self.pipeline.advance(
+        state = pipeline.advance(
             PipelineState(probs=probs, tail=assumed),
             items,
-            self.with_prefetch(
-                self.masked_ops(row, (tile,), (tile_number,)),
+            _with_prefetch(
+                _masked_ops(row, (tile,), (tile_number,)),
                 items,
                 wait.is_due,
             ),
-            next_k_tile=self.staged_k(self.next_tile(row, tile_number + 1)),
+            next_k_tile=_staged_k(_next_tile(row, tile_number + 1)),
         )
         return state.probs
 
-    def masked_tiles(
-        self, probs: tuple[jax.Array, ...], row: PagedRow
-    ) -> tuple[jax.Array, ...]:
-        """Run row's stream tiles from body_end on, masked, in rolled bodies
-        of one unit; a causal row's last tile skips the fragments of its
-        first q compute tile when they see none of its keys."""
-        unit = self.tiles.unit_tiles
-        items = self.tile_items(unit)
-        first_tile = row.body_end
-
-        def _masked(first):
-            tile_numbers = tuple(first + tile for tile in range(unit))
-            tiles = tuple(
-                self.row_tile(row, tile_number, is_masked=True)
-                for tile_number in tile_numbers
-            )
-            return self.masked_ops(row, tiles, tile_numbers)
-
-        def _body(index, carry):
-            probs, wait = carry
-            first = first_tile + index * unit
-            self.wait_due_block(wait)
-            assumed = self.pipeline.tail_of(
-                items, _masked(first - unit), has_staged_next_k=True
-            )
-            state = self.pipeline.advance(
-                PipelineState(probs=probs, tail=assumed),
-                items,
-                self.with_prefetch(_masked(first), items, wait.is_due),
-                next_k_tile=self.staged_k(self.next_tile(row, first + unit)),
-            )
-            self.pipeline.check_loop_tail(state.tail, assumed)
-            # The next unit's wait, set inside this one.
-            return state.probs, self.block_wait(
-                row, first + unit, first + 2 * unit
-            )
-
-        num_units = (row.stream_end - first_tile) // unit
-        carry = (probs, self.block_wait(row, first_tile, first_tile + unit))
-        if not (self.is_causal and self.half_tile_items and unit == 1):
-            probs, _ = lax.fori_loop(0, num_units, _body, carry)
-            return probs
-        has_half_tile = self.has_half_tile(row, first_tile)
-        carry = lax.fori_loop(
-            0,
-            num_units - has_half_tile.astype(jnp.int32),
-            _body,
-            carry,
-        )
-        return lax.cond(
-            has_half_tile,
-            partial(self.half_tile, row=row),
-            lambda carry: carry[0],
-            carry,
-        )
-
-    def start_stream(self) -> None:
+    def _start_stream() -> None:
         """Point the stream's cursor at the grid's first block and start the
         DMAs of its first lead_blocks + 1 blocks."""
         zero = jnp.int32(0)
-        self.stream_state_smem_ref[STREAM_ISSUE_POSITION] = zero
-        self.store_cursor(
+        stream_state_smem_ref[STREAM_ISSUE_POSITION] = zero
+        _store_cursor(
             BlockCursor(
                 flat=zero,
                 group=zero,
                 index=zero,
-                is_past=(self.num_grid_groups == 0).astype(jnp.int32),
+                is_past=(_num_grid_groups() == 0).astype(jnp.int32),
                 visit=zero,
             )
         )
 
         def _start(_, carry):
-            self.start_block(True)
+            _start_block(True)
             return carry
 
-        lax.fori_loop(0, self.ring.lead_blocks + 1, _start, None)
+        lax.fori_loop(0, ring.lead_blocks + 1, _start, None)
 
-    def start_group_q(
-        self,
+    def _start_group_q(
         group: jax.Array,
         q_count: jax.Array,
         first_si: jax.Array,
@@ -2339,68 +2304,60 @@ class PagedMxuLoop:
     ) -> None:
         """Start the Q of the num_rows rows of head group group from schedule
         row first_si on, into the Q ring from position q_count on."""
-        traits, schedule = self.traits, self.schedule
 
         def _start(member):
             _, _, ctx = schedule.row_interval(first_si + member)
             start_q_row(
                 traits,
-                self.q_refs,
+                q_refs,
                 group * traits.group_heads,
                 schedule.q_token(ctx),
-                self.q_slot(q_count + member),
+                _q_slot(q_count + member),
             )
 
         _start(0)
         for_each_later_row(num_rows, _start)
 
-    def wait_group_q(self, q_count: jax.Array, num_rows: jax.Array) -> None:
+    def _wait_group_q(q_count: jax.Array, num_rows: jax.Array) -> None:
         """Wait for the Q of num_rows rows from Q ring position q_count on;
         the K tiles take the Q scale, so the staged Q is only rotated."""
 
         def _wait(member):
-            wait_rotated_q_row(
-                self.traits, self.q_refs, self.q_slot(q_count + member)
-            )
+            wait_rotated_q_row(traits, q_refs, _q_slot(q_count + member))
 
         _wait(0)
         for_each_later_row(num_rows, _wait)
 
-    @property
-    def fill_items(self) -> tuple[WorkItem, ...]:
+    def _fill_items() -> tuple[WorkItem, ...]:
         """The last items of a start segment, the fewest whole slot ring
         laps that hold pv_pop items: they leave a whole start segment's tail."""
-        pipeline = self.pipeline
         laps = -(-pipeline.delays.pv_pop // pipeline.num_slots)
-        return self.start_items()[-laps * pipeline.num_slots :]
+        return _start_items()[-laps * pipeline.num_slots :]
 
-    def fill(self) -> PagedGroupCarry:
+    def _fill() -> PagedGroupCarry:
         """Start the stream and the first group's Q and fill the pipeline;
         returns the group loop's initial carry. The fill's items read zeros
         at the parity the first group does not take, so that group's start
         segment finishes it as any group's last tiles."""
         zero = jnp.int32(0)
-        self.start_stream()
-        first_si, num_rows = self.grid_group(zero, self.num_grid_groups == 0)
-        self.start_group_q(zero, zero, first_si, num_rows)
-        self.wait_block(zero)
-        pipeline = self.pipeline
-        discarded = DiscardedFragmentOps(self.traits.head_dim_qk)
+        _start_stream()
+        first_si, num_rows = _grid_group(zero, _num_grid_groups() == 0)
+        _start_group_q(zero, zero, first_si, num_rows)
+        _wait_block(zero)
+        discarded = DiscardedFragmentOps(traits.head_dim_qk)
         first_tile = TileSource(
-            row=self.first_tile_row(self.group_row(first_si), zero),
-            kv_head=self.kv_head(zero),
+            row=_first_tile_row(_group_row(first_si), zero),
+            kv_head=_kv_head(zero),
         )
         fill = pipeline.advance(
             pipeline.idle_state(),
-            self.fill_items,
+            _fill_items(),
             discarded,
-            next_k_tile=self.staged_k(first_tile),
+            next_k_tile=_staged_k(first_tile),
         )
         pipeline.check_loop_tail(
             fill.tail,
-            pipeline.tail_of(
-                self.start_items(), discarded, has_staged_next_k=True
-            ),
+            pipeline.tail_of(_start_items(), discarded, has_staged_next_k=True),
         )
         finished = FinishedGroup(
             is_live=zero,
@@ -2412,7 +2369,7 @@ class PagedMxuLoop:
             q_count=zero,
             out_count=zero,
             prev_out_tok=zero,
-            num_tiles=jnp.int32(self.num_slots),
+            num_tiles=jnp.int32(num_slots),
         )
         return PagedGroupCarry(
             q_count=zero,
@@ -2425,8 +2382,7 @@ class PagedMxuLoop:
             num_out_copies=zero,
         )
 
-    def first_row(
-        self,
+    def _first_row(
         carry: PagedGroupCarry,
         first: GroupRow,
         parity: jax.Array,
@@ -2442,186 +2398,32 @@ class PagedMxuLoop:
         )
         return PagedRow(
             ctx=first.ctx,
-            q_slot=self.q_slot(carry.q_count),
+            q_slot=_q_slot(carry.q_count),
             q_tok=first.q_tok,
-            state=self.row_state(parity, 0),
+            state=_row_state(parity, 0),
             span=span,
             body_end=jnp.where(
                 is_drain,
-                self.tiles.start_tiles,
-                self.body_end(first.span, first.ctx),
+                tiling.start_tiles,
+                _body_end(first.span, first.ctx),
             ),
-            stream_end=self.stream_tiles(span.num_tiles),
+            stream_end=_stream_tiles(span.num_tiles),
             first_block=carry.block,
-            kv_head=self.kv_head(carry.group),
-            next_kv_head=self.kv_head(next_group),
+            kv_head=_kv_head(carry.group),
+            next_kv_head=_kv_head(next_group),
             next_tile_row=next_tile_row,
         )
 
-    def group_step(
-        self, index: jax.Array, carry: PagedGroupCarry
-    ) -> PagedGroupCarry:
-        """Run flat grid group index, the drain group past the grid's last:
-        its start segment, which finishes the group before, then, for a
-        group of one row, that row's other tiles."""
-        is_drain = index == self.num_grid_groups
-        next_group, next_index = self.next_grid_group(
-            index, carry.group, carry.index
-        )
-        first_si, num_rows = self.grid_group(carry.index, is_drain)
-        self.wait_group_q(carry.q_count, num_rows)
-
-        @pl.when(jnp.logical_not(is_drain))
-        def _prefetch_q():
-            self.start_group_q(
-                next_group,
-                carry.q_count + num_rows,
-                *self.grid_group(next_index, index + 1 == self.num_grid_groups),
-            )
-
-        first = self.group_row(first_si)
-        is_short = first.span.num_tiles == 1
-        num_visits = jnp.where(
-            jnp.logical_or(is_drain, is_short), 1, self.num_visits(first.span)
-        )
-        parity = NUM_ROW_PARITIES - 1 - carry.finished.parity
-        is_grid_row = jnp.logical_not(is_drain)
-        next_first_si, _ = self.grid_group(
-            next_index, index + 1 >= self.num_grid_groups
-        )
-        row = self.first_row(
-            carry,
-            first,
-            parity,
-            next_group,
-            is_drain,
-            self.first_tile_row(
-                self.group_row(next_first_si), carry.block + num_visits
-            ),
-        )
-        slots = self.slot_rows(
-            first_si, num_rows, is_short, parity, carry.q_count, 0, first.span
-        )
-        probs = self.start_group(
-            carry.probs, carry.finished, slots, is_short, row
-        )
-        self.complete_group(carry.finished)
-        probs = self.row_bodies(probs, row)
-        probs = self.masked_tiles(probs, row)
-        is_live = is_grid_row.astype(jnp.int32)
-        num_tiles = jnp.where(
-            jnp.logical_or(is_drain, is_short),
-            self.num_slots,
-            self.stream_tiles(first.span.num_tiles),
-        )
-        _, _, last_ctx = self.schedule.row_interval(first_si + num_rows - 1)
-        return PagedGroupCarry(
-            q_count=carry.q_count + num_rows,
-            block=carry.block + num_visits,
-            group=next_group,
-            index=next_index,
-            probs=probs,
-            finished=FinishedGroup(
-                is_live=is_live,
-                group=carry.group,
-                first_si=first_si,
-                num_rows=num_rows,
-                is_short=is_short.astype(jnp.int32),
-                parity=jnp.int32(parity),
-                q_count=carry.q_count,
-                out_count=carry.num_out_copies,
-                prev_out_tok=carry.prev_out_tok,
-                num_tiles=num_tiles,
-            ),
-            prev_out_tok=self.schedule.q_token(last_ctx),
-            num_out_copies=carry.num_out_copies + is_live * num_rows,
-        )
-
-    def empty(
-        self, probs: tuple[jax.Array, ...], finished: FinishedGroup
-    ) -> None:
+    def _empty(probs: tuple[jax.Array, ...], finished: FinishedGroup) -> None:
         """Empty the pipeline after the drain group, whose start segment
         waited for the last block the stream started."""
-        state = self.pipeline.advance(
+        state = pipeline.advance(
             PipelineState(
-                probs=probs, tail=self.finished_tail(finished, finished.parity)
+                probs=probs, tail=_finished_tail(finished, finished.parity)
             ),
-            self.tile_items()[: self.pipeline.delays.pv_pop],
-            DiscardedFragmentOps(self.traits.head_dim_qk),
+            _tile_items()[: pipeline.delays.pv_pop],
+            DiscardedFragmentOps(traits.head_dim_qk),
         )
-        self.pipeline.drain(state)
+        pipeline.drain(state)
 
-    def finish_grid(self, last: PagedGroupCarry) -> None:
-        """After the drain group, whose carry is last: empty the pipeline,
-        wait out the output copies and fill the packed padding rows."""
-        traits, schedule = self.traits, self.schedule
-        self.empty(last.probs, last.finished)
-        drain(
-            last.num_out_copies,
-            traits.num_stages,
-            lambda slot: o_copy(traits, self.out_refs, 0, 0, slot).wait(),
-        )
-        fill_packed_tail(
-            traits,
-            self.variant,
-            self.out_refs,
-            schedule.packed_q_end,
-            schedule.num_head_groups,
-        )
-
-
-def paged_mxu_fwd_body(
-    traits: PagedFwdTraits,
-    variant: Variant,
-    schedule: FwdSchedule,
-    paged_refs: PagedRefs,
-    *,
-    operands: VariantOperands,
-) -> None:
-    """paged_fwd_body on the explicit MXU pipeline: every row group of the
-    grid, then a drain group. The arguments are paged_fwd_body's."""
-    variant.check_operands(operands)
-    assert schedule.q_token is not None and schedule.kv_page is not None
-    assert not (traits.rotary_dim and traits.rotary_k), traits
-    if variant.return_lse:
-        lse_stage_vmem_ref = paged_refs.out_refs.lse_stage_vmem_ref
-        lse_stage_vmem_ref[...] = jnp.zeros(
-            lse_stage_vmem_ref.shape, jnp.float32
-        )
-    (
-        row_max_vmem_ref,
-        row_sum_vmem_ref,
-        o_vmem_ref,
-        checkpoint_sum_vmem_ref,
-        checkpoint_o_vmem_ref,
-        stream_state_smem_ref,
-        guard_smem_ref,
-        unit_guard_smem_ref,
-    ) = paged_refs.row_refs
-    loop = PagedMxuLoop(
-        traits=traits,
-        variant=variant,
-        operands=operands,
-        schedule=schedule,
-        pipeline=MxuPipeline.allocate(
-            head_dim_v=traits.head_dim_v,
-            has_mode_free_accumulate=zeroes_row_start(
-                traits.group_bq // FRAGMENT_ROWS
-            ),
-        ),
-        q_refs=paged_refs.q_refs,
-        kv_refs=paged_refs.kv_refs,
-        out_refs=paged_refs.out_refs,
-        row_max_vmem_ref=row_max_vmem_ref,
-        row_sum_vmem_ref=row_sum_vmem_ref,
-        o_vmem_ref=o_vmem_ref,
-        checkpoint_sum_vmem_ref=checkpoint_sum_vmem_ref,
-        checkpoint_o_vmem_ref=checkpoint_o_vmem_ref,
-        stream_state_smem_ref=stream_state_smem_ref,
-        guard_smem_ref=guard_smem_ref,
-        unit_guard_smem_ref=unit_guard_smem_ref,
-    )
-    last = lax.fori_loop(
-        0, loop.num_grid_groups + 1, loop.group_step, loop.fill()
-    )
-    loop.finish_grid(last)
+    _run_grid()
