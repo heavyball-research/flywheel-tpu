@@ -16,7 +16,7 @@
 
 import dataclasses
 from collections.abc import Callable
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -140,6 +140,20 @@ class MetadataRef(Protocol):
         ...
 
 
+class SnapshotPlan(NamedTuple):
+    """Destination slots and exclusive packed ends for radix checkpoints."""
+
+    indices: jax.Array
+    end: jax.Array
+
+    def num_checkpoints(
+        self, record: "PackedPIdRecord | DecodeRecord"
+    ) -> jax.Array:
+        """Padded decode records reuse sequence zero but never write."""
+        at_end = record.r_base + record.r_size == self.end[record.s_idx]
+        return ((record.r_size > 0) & at_end).astype(jnp.int32)
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class DecodeSeqRefs:
@@ -157,6 +171,7 @@ class DecodeSeqRefs:
     read_indices: jax.Array
     distribution: jax.Array
     replay_lens: jax.Array | None = None
+    snapshots: SnapshotPlan | None = None
 
 
 @jax.tree_util.register_dataclass
@@ -174,6 +189,7 @@ class PerSeqRefs:
     state_indices: jax.Array
     read_indices: jax.Array
     distribution: jax.Array
+    snapshots: SnapshotPlan | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -365,10 +381,26 @@ def build_per_seq_metadata(
             n_tiles = jnp.where(
                 qlen > 0, (qlen + delta + chunk - 1) // chunk, 0
             )
+            if refs.snapshots is not None:
+                end = refs.snapshots.end[s]
+                offset = end - seq_base
+                split = (
+                    (seq_start < end) & (end < seq_end) & (offset % chunk != 0)
+                )
+                split_tile = jnp.where(split, offset // chunk, n_tiles)
+                n_tiles += split.astype(jnp.int32)
 
             def _tile_body(t, p):
-                r_base = jnp.maximum(seq_base + t * chunk, seq_start)
-                r_end = jnp.minimum(seq_base + (t + 1) * chunk, seq_end)
+                # Both pieces of a cut tile use its original aligned DMA
+                # window. Only the sequence boundaries reset or commit state.
+                grid = t
+                if refs.snapshots is not None:
+                    grid = t - (t > split_tile).astype(jnp.int32)
+                r_base = jnp.maximum(seq_base + grid * chunk, seq_start)
+                r_end = jnp.minimum(seq_base + (grid + 1) * chunk, seq_end)
+                if refs.snapshots is not None:
+                    r_base = jnp.where(t == split_tile + 1, end, r_base)
+                    r_end = jnp.where(t == split_tile, end, r_end)
                 r_size = jnp.maximum(r_end - r_base, 0)
                 is_first = (t == 0).astype(jnp.int32)
                 is_last = (t == n_tiles - 1).astype(jnp.int32)
@@ -659,6 +691,16 @@ def wait_state_in(
     wait_row_dma(buf_ref, num_states, sem)
 
 
+def _state_writes(slot, count, record, snapshots):
+    """An end at the final token writes both slots from the same buffer."""
+    writes = [(slot, count)]
+    if snapshots is not None:
+        writes.append(
+            (snapshots.indices[record.s_idx], snapshots.num_checkpoints(record))
+        )
+    return writes
+
+
 def start_state_out_seq(
     hbm_ref: jax.Ref,
     buf_ref: jax.Ref,
@@ -676,11 +718,14 @@ def start_state_out_seq(
     # keep only the final state.
     num_ckpts = jnp.minimum(record.r_size, cfg.window_size)
     num_states = jnp.where(record.is_last_tile, num_ckpts, 0)
-    pltpu.make_async_copy(
-        buf_ref.at[idx, pl.ds(0, num_states)],
-        hbm_ref.at[pl.ds(write_slot, num_states)],
-        sem,
-    ).start()
+    for slot, count in _state_writes(
+        write_slot, num_states, record, metadata_ref.refs.snapshots
+    ):
+        pltpu.make_async_copy(
+            buf_ref.at[idx, pl.ds(0, count)],
+            hbm_ref.at[pl.ds(slot, count)],
+            sem,
+        ).start()
 
 
 def start_state_out(
@@ -691,8 +736,7 @@ def start_state_out(
     metadata_ref: MetadataRef,
     cfg: config.KDAConfig,
 ) -> None:
-    """On a sequence's last tile, write one checkpoint per valid window
-    position from its base slot state_indices[s] on."""
+    """Write active states and any radix snapshot ending on this tile."""
     for idx in range(cfg.seq_tile_size):
         start_state_out_seq(hbm_ref, buf_ref, sem, p_id, idx, metadata_ref, cfg)
 
@@ -709,6 +753,8 @@ def wait_state_out(
         record = metadata_ref.get_record(p_id, idx)
         num_ckpts = jnp.minimum(record.r_size, cfg.window_size)
         num_states += jnp.where(record.is_last_tile, num_ckpts, 0)
+        if metadata_ref.refs.snapshots is not None:
+            num_states += metadata_ref.refs.snapshots.num_checkpoints(record)
     wait_row_dma(buf_ref, num_states, sem)
 
 
@@ -797,8 +843,7 @@ def conv_out_copies(
     metadata_ref: MetadataRef,
     cfg: config.KDAConfig,
 ):
-    """(is_written, DMA) per sequence and window position: position t of a
-    sequence's last tile goes to state_indices[s] + t, as start_state_out."""
+    """Conv checkpoints for the same destinations as start_state_out."""
     copies = []
     for idx in range(cfg.seq_tile_size):
         record = metadata_ref.get_record(p_id, idx)
@@ -806,13 +851,16 @@ def conv_out_copies(
         num_ckpts = jnp.where(
             record.is_last_tile, jnp.minimum(record.r_size, cfg.window_size), 0
         )
-        for pos in range(cfg.window_size):
-            for dst, src in _conv_rows(
-                hbm_ref, write_slot + pos, buf_ref.at[idx, pos], cfg
-            ):
-                copies.append(
-                    (pos < num_ckpts, pltpu.make_async_copy(src, dst, sem))
-                )
+        for slot, count in _state_writes(
+            write_slot, num_ckpts, record, metadata_ref.refs.snapshots
+        ):
+            for pos in range(cfg.window_size):
+                for dst, src in _conv_rows(
+                    hbm_ref, slot + pos, buf_ref.at[idx, pos], cfg
+                ):
+                    copies.append(
+                        (pos < count, pltpu.make_async_copy(src, dst, sem))
+                    )
     return copies
 
 
