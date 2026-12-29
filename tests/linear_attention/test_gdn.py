@@ -875,3 +875,151 @@ def test_slot_major_conv_pool_shape_is_checked() -> None:
             d_v=d,
             kernel_size=4,
         )
+
+
+def _radix_inputs(tokens, slot_major):
+    """Three active slots, three snapshot slots and two untouched slots."""
+    rng = np.random.default_rng(12)
+    n_kq, n_v, d, kernel_size = 2, 4, 128, 4
+    dim = (2 * n_kq + n_v) * d
+    slots = 8
+    qkv = randn(rng, (tokens, dim)).astype(jnp.bfloat16)
+    b = randn(rng, (tokens, n_v)).astype(jnp.bfloat16)
+    a = randn(rng, (tokens, n_v)).astype(jnp.bfloat16)
+    weight = uniform(rng, (dim, 1, kernel_size), -0.5, 0.5)
+    conv = randn(rng, (slots, kernel_size - 1, dim))
+    return dict(
+        qkv=qkv,
+        b=b,
+        a=a,
+        conv_state=conv[:, :, None] if slot_major else conv,
+        recurrent_state=randn(rng, (slots, n_v, d, d)) * 0.1,
+        conv_weight=weight,
+        conv_bias=None,
+        a_log=jnp.zeros(n_v),
+        dt_bias=jnp.zeros(n_v),
+        state_indices=jnp.asarray([1, 2, 3], jnp.int32),
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d,
+        d_v=d,
+        kernel_size=kernel_size,
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_decode", "starts", "ends", "slot_major"),
+    [
+        (0, (0, 193, 322, 322), (128, 321, -1), True),
+        (1, (0, 1, 194, 322), (1, 129, 322), False),
+    ],
+    ids=["ragged_branch", "mixed_final"],
+)
+def test_radix_snapshots(num_decode, starts, ends, slot_major):
+    """Snapshots equal independently stopped prefixes, including a cut one
+    token past a tile boundary. Resume a branch without changing its prefix.
+    """
+    inputs = _radix_inputs(tokens=336, slot_major=slot_major)
+    initial = (inputs["conv_state"], inputs["recurrent_state"])
+    active = inputs["state_indices"]
+    tracked = jnp.asarray([5, 6, 7], jnp.int32)
+
+    def run(boundaries, *, cuts=None, resume=None):
+        lengths = np.diff(boundaries)
+        live = np.count_nonzero(lengths)
+        step = inputs.copy()
+        pools, reads, decodes = initial, active, num_decode
+        if resume is not None:
+            pools, source, offset = resume
+            decodes = 0
+            reads = active.at[0].set(source)
+            for name in ("qkv", "a", "b"):
+                step[name] = jnp.roll(inputs[name], -offset, axis=0)
+        step["conv_state"], step["recurrent_state"] = map(jnp.array, pools)
+        if cuts is not None:
+            step.update(
+                track_indices=tracked, track_end=jnp.asarray(cuts, jnp.int32)
+            )
+        return gdn_wrapper.fused_conv1d_gdn(
+            query_start_loc=jnp.asarray(boundaries, jnp.int32),
+            distribution=jnp.asarray([decodes, decodes, live], jnp.int32),
+            seq_lens=jnp.asarray(lengths + 64, jnp.int32),
+            read_state_indices=reads,
+            **step,
+        )
+
+    baseline, output = run(starts)
+    disabled, unchanged = run(starts, cuts=(-1, -1, -1))
+    _assert_bitwise("disabled", (*baseline, output), (*disabled, unchanged))
+    result, actual = run(starts, cuts=ends)
+    assert_close("output", output, actual, 0.005)
+    assert_close("active", baseline[1][active], result[1][active], 0.005)
+    np.testing.assert_array_equal(baseline[0][active], result[0][active])
+    for seq, end in enumerate(ends):
+        if end == -1:
+            for state, original in zip(result, initial):
+                np.testing.assert_array_equal(
+                    state[tracked[seq]], original[tracked[seq]]
+                )
+            continue
+        prefix, _ = run(np.minimum(starts, end))
+        for state, expected in zip(result, prefix):
+            np.testing.assert_array_equal(
+                state[tracked[seq]], expected[active[seq]]
+            )
+
+    # Resume the first prefill from the snapshot, not its active slot.
+    seq = num_decode
+    offset = ends[seq]
+    remaining = starts[seq + 1] - offset
+    resumed, branch = run(
+        (0, remaining, remaining, remaining),
+        resume=(result, tracked[seq], offset),
+    )
+    assert_close(
+        "branch", output[offset : offset + remaining], branch[:remaining], 0.005
+    )
+    for state, original in zip(resumed, result):
+        np.testing.assert_array_equal(state[tracked], original[tracked])
+
+
+def _radix_decode_inputs():
+    inputs = _radix_inputs(tokens=3, slot_major=True)
+    inputs.update(
+        query_start_loc=jnp.arange(4, dtype=jnp.int32),
+        distribution=jnp.asarray([3, 3, 3], jnp.int32),
+        seq_lens=jnp.full(3, 129, jnp.int32),
+        read_state_indices=inputs["state_indices"],
+        batched_only=True,
+        decode_tile_size=2,
+        track_indices=jnp.asarray([5, 6, 7], jnp.int32),
+        track_end=jnp.asarray([1, -1, 3], jnp.int32),
+    )
+    return inputs
+
+
+def test_radix_decode():
+    """A partial decode tile writes active slots and only enabled snapshots."""
+    inputs = _radix_decode_inputs()
+    original = (inputs["conv_state"], inputs["recurrent_state"])
+    inputs["conv_state"], inputs["recurrent_state"] = map(jnp.array, original)
+    updated, _ = gdn_wrapper.fused_conv1d_gdn(**inputs)
+    for before, after in zip(original, updated):
+        np.testing.assert_array_equal(after[5], after[1])
+        np.testing.assert_array_equal(after[6], before[6])
+        np.testing.assert_array_equal(after[7], after[3])
+        np.testing.assert_array_equal(after[0], before[0])
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "message"),
+    [
+        ({"track_indices": None}, ValueError, "supplied together"),
+        ({"track_end": np.zeros(2, np.int32)}, ValueError, "one entry"),
+        ({"track_indices": np.zeros(3, np.float32)}, TypeError, "int32"),
+        ({"num_spec_tokens": 1}, ValueError, "verify windows"),
+    ],
+)
+def test_radix_snapshot_contract(overrides, error, message):
+    with pytest.raises(error, match=message):
+        gdn_wrapper.fused_conv1d_gdn(**(_radix_decode_inputs() | overrides))

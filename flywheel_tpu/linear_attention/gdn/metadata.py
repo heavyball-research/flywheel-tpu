@@ -114,6 +114,7 @@ def compute_per_seq_metadata(
     start_seq: jax.Array,
     end_seq: jax.Array,
     read_indices: jax.Array,
+    snapshots: memory_ref.SnapshotPlan | None = None,
 ) -> memory_ref.MetadataRef:
     """Metadata for tiles holding one sequence each, on its sublane grid."""
     max_seqs = seq_lens.size
@@ -122,6 +123,9 @@ def compute_per_seq_metadata(
     # at most one extra tile, and its sublane misalignment to at most one more,
     # which bounds the tile count.
     max_tiles = pl.cdiv(cfg.batch_size, cfg.chunk_size) + 2 * max_seqs
+    if snapshots is not None:
+        # Each checkpoint can split one more tile per sequence.
+        max_tiles += max_seqs
     all_seqs = jnp.arange(max_seqs)
     all_p_ids = jnp.arange(max_tiles)
 
@@ -143,6 +147,21 @@ def compute_per_seq_metadata(
     seq_base = seq_start - seq_delta
 
     s_idx_to_num_tiles = pl.cdiv(query_lens + seq_delta, cfg.chunk_size)
+    if snapshots is not None:
+        snapshots = jax.tree.map(
+            lambda x: jnp.roll(x, shift=-start_seq), snapshots
+        )
+        # Split only the tile containing an interior checkpoint. Keep its
+        # two pieces on the original grid so both DMA windows still fit.
+        offset = snapshots.end - seq_base
+        split = (
+            (snapshots.end > seq_start)
+            & (snapshots.end < seq_start + query_lens)
+            & (offset % cfg.chunk_size != 0)
+        )
+        split_tile = jnp.where(split, offset // cfg.chunk_size, max_tiles)
+        s_idx_to_num_tiles += split.astype(jnp.int32)
+
     s_idx_to_start_p_id = jnp.cumulative_sum(
         s_idx_to_num_tiles, include_initial=True
     )
@@ -153,20 +172,27 @@ def compute_per_seq_metadata(
         all_seqs, s_idx_to_num_tiles, total_repeat_length=max_tiles
     )
     p_id_to_t_id = all_p_ids - s_idx_to_start_p_id[p_id_to_s_idx]
-    # Note (david): tiles follow the sequence's sublane-aligned grid: tile 0
-    # starts at the sequence's first row, later tiles at their grid row, and
-    # each ends at the next grid boundary or the sequence's end.
+    grid_tile = p_id_to_t_id
+    if snapshots is not None:
+        split_at = split_tile[p_id_to_s_idx]
+        grid_tile = p_id_to_t_id - (p_id_to_t_id > split_at).astype(jnp.int32)
+    # Clip each grid tile to the sequence, then cut its two pieces at the
+    # same packed row. Only sequence boundaries reset or commit the carry.
     p_id_to_r_base = jnp.maximum(
-        seq_base[p_id_to_s_idx] + p_id_to_t_id * cfg.chunk_size,
+        seq_base[p_id_to_s_idx] + grid_tile * cfg.chunk_size,
         seq_start[p_id_to_s_idx],
     )
-    p_id_to_r_size = (
-        jnp.minimum(
-            query_start_loc[p_id_to_s_idx + 1],
-            seq_base[p_id_to_s_idx] + (p_id_to_t_id + 1) * cfg.chunk_size,
-        )
-        - p_id_to_r_base
+    row_end = jnp.minimum(
+        query_start_loc[p_id_to_s_idx + 1],
+        seq_base[p_id_to_s_idx] + (grid_tile + 1) * cfg.chunk_size,
     )
+    if snapshots is not None:
+        end = snapshots.end[p_id_to_s_idx]
+        p_id_to_r_base = jnp.where(
+            p_id_to_t_id == split_at + 1, end, p_id_to_r_base
+        )
+        row_end = jnp.where(p_id_to_t_id == split_at, end, row_end)
+    p_id_to_r_size = row_end - p_id_to_r_base
     p_id_is_first_tile = p_id_to_t_id == 0
     p_id_is_last_tile = p_id_to_t_id == (s_idx_to_num_tiles[p_id_to_s_idx] - 1)
 
@@ -186,4 +212,5 @@ def compute_per_seq_metadata(
         # group's base slot.
         s_idx_to_read_offset=jnp.zeros_like(state_indices),
         s_idx_to_read_indices=read_indices,
+        snapshots=snapshots,
     )
