@@ -611,6 +611,159 @@ def test_tiny_model_cached_logits(record_dtype: jnp.dtype | None) -> None:
     _assert_heads_close("final recurrent state", expected, actual, 1, 0.02)
 
 
+def _radix_inputs(tokens: int, slot_major: bool) -> dict:
+    """Active slots 1..3, snapshots 4..6, null slot 0."""
+    rng = np.random.default_rng(101)
+    n_kq, n_v, d, kernel = 2, 4, 128, 4
+    dim = (2 * n_kq + n_v) * d
+    conv = randn(rng, (7, kernel - 1, dim))
+    active = jnp.arange(1, 4, dtype=jnp.int32)
+    return dict(
+        qkv=randn(rng, (tokens, dim)).astype(BF16),
+        b=randn(rng, (tokens, n_v)),
+        g=randn(rng, (tokens, n_v * d)).astype(BF16),
+        conv_state=conv[:, :, None] if slot_major else conv,
+        recurrent_state=randn(rng, (7, n_v, d, d)) * 0.1,
+        conv_weight=uniform(rng, (dim, 1, kernel), -0.5, 0.5),
+        conv_bias=None,
+        a_log=jnp.zeros(n_v),
+        dt_bias=jnp.zeros(n_v * d),
+        state_indices=active,
+        read_state_indices=active,
+        track_indices=jnp.array([5, 4, 6], jnp.int32),
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d,
+        d_v=d,
+        kernel_size=kernel,
+    )
+
+
+@TPU_ONLY
+@pytest.mark.parametrize(
+    ("starts", "ends", "decodes", "slot_major"),
+    [
+        ((0, 193, 322, 322), (128, 321, -1), 0, True),
+        ((0, 1, 320, 450), (1, 129, 450), 1, False),
+    ],
+    ids=["unaligned-prefix", "mixed-final"],
+)
+def test_radix_snapshots(starts, ends, decodes, slot_major):
+    """Cut one row past a DMA boundary, then resume from the saved slot.
+
+    A separate call stopping at the cut must produce the exact snapshot.
+    Only the suffix may differ numerically when the cut splits a math chunk.
+    """
+    inputs = _radix_inputs(starts[-1] + 6, slot_major)
+    targets = inputs.pop("track_indices")
+    active = inputs["state_indices"]
+    initial = inputs.pop("conv_state"), inputs.pop("recurrent_state")
+
+    def run(bounds, *, cuts=None, resume=None):
+        lengths = np.diff(bounds)
+        pools = initial
+        num_decode = decodes
+        args = inputs.copy()
+        if resume is not None:
+            pools, offset, source = resume
+            num_decode = 0
+            args["read_state_indices"] = active.at[0].set(source)
+            for name in ("qkv", "b", "g"):
+                args[name] = jnp.roll(args[name], -offset, axis=0)
+        if cuts is not None:
+            args.update(
+                track_indices=targets, track_end=jnp.asarray(cuts, jnp.int32)
+            )
+        live = np.count_nonzero(lengths)
+        return wrapper.fused_conv1d_kda(
+            **args,
+            conv_state=jnp.array(pools[0]),
+            recurrent_state=jnp.array(pools[1]),
+            query_start_loc=jnp.asarray(bounds, jnp.int32),
+            distribution=jnp.array([num_decode, num_decode, live], jnp.int32),
+            seq_lens=jnp.asarray(lengths + 64, jnp.int32),
+        )
+
+    full, expected = run(starts)
+    disabled, plain = run(starts, cuts=(-1, -1, -1))
+    for before, after in zip(
+        (*full, expected), (*disabled, plain), strict=True
+    ):
+        np.testing.assert_array_equal(before, after)
+    pools, output = run(starts, cuts=ends)
+    assert_close("radix output", expected, output, 0.005)
+    np.testing.assert_array_equal(full[0][active], pools[0][active])
+    _assert_heads_close(
+        "active state", full[1][active], pools[1][active], 1, 0.005
+    )
+    for seq, end in enumerate(ends):
+        if end == -1:
+            for original, actual in zip(initial, pools, strict=True):
+                np.testing.assert_array_equal(
+                    original[targets[seq]], actual[targets[seq]]
+                )
+            continue
+        prefix, _ = run(np.minimum(starts, end))
+        for stopped, actual in zip(prefix, pools, strict=True):
+            np.testing.assert_array_equal(
+                stopped[active[seq]], actual[targets[seq]]
+            )
+
+    offset = ends[decodes]
+    tail = starts[decodes + 1] - offset
+    branch, suffix = run(
+        (0, tail, tail, tail), resume=(pools, offset, targets[decodes])
+    )
+    assert_close(
+        "resumed output", expected[offset : offset + tail], suffix[:tail], 0.005
+    )
+    for before, after in zip(pools, branch, strict=True):
+        np.testing.assert_array_equal(before[targets], after[targets])
+    np.testing.assert_array_equal(branch[0][1], full[0][active[decodes]])
+    assert_close("resumed state", full[1][active[decodes]], branch[1][1], 0.005)
+
+
+def _radix_decode_inputs() -> dict:
+    return dict(
+        **_radix_inputs(3, slot_major=True),
+        query_start_loc=jnp.arange(4, dtype=jnp.int32),
+        seq_lens=jnp.full(3, 129, jnp.int32),
+        distribution=jnp.full(3, 3, jnp.int32),
+        track_end=jnp.array([1, -1, 3], jnp.int32),
+        decode_tile_size=2,
+    )
+
+
+@TPU_ONLY
+def test_radix_decode() -> None:
+    """A partial decode tile must not write its padding or a disabled slot."""
+    inputs = _radix_decode_inputs()
+    initial = (
+        np.asarray(inputs["conv_state"]).copy(),
+        np.asarray(inputs["recurrent_state"]).copy(),
+    )
+    pools, _ = wrapper.fused_conv1d_kda(**inputs)
+    for before, after in zip(initial, pools, strict=True):
+        np.testing.assert_array_equal(after[5], after[1])
+        np.testing.assert_array_equal(after[6], after[3])
+        np.testing.assert_array_equal(after[4], before[4])
+        np.testing.assert_array_equal(after[0], before[0])
+
+
+@pytest.mark.parametrize(
+    ("override", "error", "message"),
+    [
+        ({"track_indices": None}, ValueError, "supplied together"),
+        ({"track_end": np.zeros(2, np.int32)}, ValueError, "one entry"),
+        ({"track_indices": np.zeros(3, np.float32)}, TypeError, "int32"),
+        ({"num_spec_tokens": 1}, ValueError, "verify windows"),
+    ],
+)
+def test_radix_snapshot_contract(override, error, message):
+    with pytest.raises(error, match=message):
+        wrapper.fused_conv1d_kda(**(_radix_decode_inputs() | override))
+
+
 def test_slot_major_conv_pool_shape_is_checked() -> None:
     rng = np.random.default_rng(0)
     dim, n_v, d = 1024, 4, 128

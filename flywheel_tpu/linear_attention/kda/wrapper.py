@@ -1161,6 +1161,8 @@ def fused_conv1d_kda(
     compute_chunk_size: int = 64,
     lower_bound: float | None = None,
     beta_is_activated: bool = False,
+    track_indices: jax.Array | None = None,
+    track_end: jax.Array | None = None,
 ) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
     """Conv1D + silu + KDA (Kimi Delta Attention) in one fused kernel.
 
@@ -1222,6 +1224,12 @@ def fused_conv1d_kda(
         lower_bound: Optional finite negative bound; when set, the log decay
             is lower_bound * sigmoid(exp(a_log) * (g + dt_bias)) instead.
         beta_is_activated: Whether b already holds beta, skipping the sigmoid.
+        track_indices: Optional int32 [num_seqs] snapshot slots for both
+            state caches, distinct from active slots and each other. Supply
+            with track_end on non-speculative calls.
+        track_end: Exclusive int32 [num_seqs] packed token offsets. For
+            sequence s, use an end in (query_start_loc[s], query_start_loc[s+1]]
+            or -1 to skip the snapshot. Final states still go to state_indices.
 
     Returns:
         (new_conv_state, new_recurrent_state): The updated state caches.
@@ -1260,6 +1268,8 @@ def fused_conv1d_kda(
         lower_bound=lower_bound,
         beta_is_activated=beta_is_activated,
         replay_window=0,
+        track_indices=track_indices,
+        track_end=track_end,
     )
     return (conv_state, recurrent_state), out
 
@@ -1438,6 +1448,8 @@ def launch_fused_conv1d_kda(
     lower_bound: float | None,
     beta_is_activated: bool,
     replay_window: int,
+    track_indices: jax.Array | None = None,
+    track_end: jax.Array | None = None,
 ) -> tuple[
     tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None], jax.Array
 ]:
@@ -1454,6 +1466,25 @@ def launch_fused_conv1d_kda(
         raise TypeError(f"g must be bfloat16, got {g.dtype}")
     if qkv.ndim != 2 or qkv.shape[0] == 0:
         raise ValueError("qkv must be a nonempty [tokens, dim] array")
+    snapshots = None
+    if track_indices is not None or track_end is not None:
+        if track_indices is None or track_end is None:
+            raise ValueError(
+                "track_indices and track_end must be supplied together"
+            )
+        if num_spec_tokens or replay_window:
+            raise ValueError(
+                "Radix snapshots exclude verify windows and replay"
+            )
+        for name, rows in (
+            ("track_indices", track_indices),
+            ("track_end", track_end),
+        ):
+            if rows.shape != (state_indices.size,):
+                raise ValueError(f"{name} must have one entry per sequence")
+            if rows.dtype != jnp.int32:
+                raise TypeError(f"{name} must be int32")
+        snapshots = memory_ref.SnapshotPlan(track_indices, track_end)
     # Note (david): the chunked math and the conv halo work on whole bf16
     # sublane tiles.
     sublane_rows = BF16_TILE_ROWS
@@ -1647,6 +1678,7 @@ def launch_fused_conv1d_kda(
             split_checkpoint=replay_window > 0,
             conv_slot_major=conv_slot_major,
             max_seqs=num_seqs,
+            has_snapshots=snapshots is not None,
             zero_initialize_out=zero_initialize_out,
             dim_size=dim,
             num_kq_heads=n_kq,
@@ -1792,6 +1824,7 @@ def launch_fused_conv1d_kda(
                 state_indices=state_indices,
                 read_indices=read_state_indices,
                 distribution=distribution,
+                snapshots=snapshots,
             )
         else:
             seq_metadata = memory_ref.DecodeSeqRefs(
@@ -1801,6 +1834,7 @@ def launch_fused_conv1d_kda(
                 read_offsets=read_offsets,
                 read_indices=read_state_indices,
                 distribution=distribution,
+                snapshots=snapshots,
                 replay_lens=(
                     None
                     if replay_lens is None

@@ -134,6 +134,7 @@ class KDAConfig:
     # output tail past the last real token.
     max_seqs: int = 0
     zero_initialize_out: bool = True
+    has_snapshots: bool = False
 
     def __post_init__(self) -> None:
         assert (
@@ -273,6 +274,9 @@ class KDAConfig:
             max_tiles = max(
                 1, pl.cdiv(self.batch_size, self.chunk_size) + 2 * self.max_seqs
             )
+            if self.has_snapshots:
+                # Each sequence can split one tile at its checkpoint.
+                max_tiles += self.max_seqs
             per_seq_records_buf = pltpu.SMEM((max_tiles * 2,), jnp.int32)
             per_seq_num_tiles_buf = pltpu.SMEM((1,), jnp.int32)
         else:
