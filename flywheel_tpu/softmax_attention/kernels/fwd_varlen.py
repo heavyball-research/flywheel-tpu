@@ -18,11 +18,11 @@
 # row each, and synthesizes its masks in-kernel: the sequence bounds plus the
 # causal or window edges around each sequence's own bottom-right diagonal.
 #
-# On a chip with MXU accumulators a head_dim 256 build runs its fragments on the
-# explicit MXU pipeline instead (mxu/kernels/varlen.py).
+# The packed dot_general loop also serves paged KV. Explicit MXU builds
+# run their own loops in mxu/kernels/varlen.py and mxu/kernels/paged.py.
 
 import dataclasses
-from collections.abc import Sequence
+
 from functools import partial
 
 import jax
@@ -32,58 +32,59 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.core.tpu import NUM_LANES
-from flywheel_tpu.softmax_attention.block_stream import VarlenBlockStream
+from flywheel_tpu.softmax_attention.block_stream import (
+    RowVisits,
+    advance_contiguous_kv,
+    drain_contiguous_kv,
+    rotate_and_prefetch_k,
+    row_after,
+    select_desc,
+    start_contiguous_kv,
+    varlen_ahead_desc,
+    varlen_desc,
+    varlen_first_blocks,
+)
 from flywheel_tpu.softmax_attention.config import QKVLayout, vmem_limit_bytes
 from flywheel_tpu.softmax_attention.dma import advance, drain
 from flywheel_tpu.softmax_attention.fwd_blocks import (
-    NUM_KV_STAGES,
-    NUM_O_SLOTS,
-    NUM_PENDING_FIELDS,
-    NUM_SEMS,
-    PENDING_WRITE_PARITY,
-    TRASH_PARITY,
-    Fragment,
-    KVBlock,
-    KVRefs,
-    OutRefs,
-    PendingPVRefs,
-    QRefs,
-    RowFinish,
-    RowStateRefs,
-    ScoreMask,
-    SoftmaxPass,
+    attend_block,
     cancel_pending_pv,
-    carried_finish,
-    carry_out_pv,
-    fill_packed_tail,
-    finish_row_lse,
-    finish_row_out,
-    flag_overflow_risk,
-    fold_out_sinks,
-    fragment_pv,
-    head_sinks,
-    issue_pending_pv,
-    o_copy,
-    online_softmax,
-    pending_fragment,
-    qk,
-    rotate_staged,
-    stage_bounds,
-    start_q_row,
-    wait_q_row,
+    drain_pending_pv,
 )
 from flywheel_tpu.softmax_attention.fwd_call import (
     check_qkv_operands,
     check_rotary_operands,
+    qkv_scratch_shapes,
     rotary_fields,
-    staged_shape,
 )
+from flywheel_tpu.softmax_attention.fwd_io import (
+    NUM_KV_STAGES,
+    KVRefs,
+    OutRefs,
+    PagedKVRefs,
+    QRefs,
+    RowFinish,
+    RowStateRefs,
+    carried_finish,
+    fill_packed_tail,
+    finish_row_lse_and_sinks,
+    finish_row_out,
+    o_copy,
+    split_fwd_refs,
+    stage_bounds,
+    start_paged_kv_block,
+    start_q_row,
+    unpack_paged_block,
+    wait_paged_kv_block,
+    wait_q_row,
+)
+from flywheel_tpu.softmax_attention.inputs import ROTARY_TOKEN_AXIS, pad_axis
 from flywheel_tpu.softmax_attention.mxu.config import (
     pivot_kept_rows,
+    varlen_gqa_fold,
     varlen_mxu_groups,
 )
 from flywheel_tpu.softmax_attention.mxu.kernels.varlen import (
-    run_padded_to_blocks,
     varlen_mxu_fwd_body,
     varlen_mxu_scratch_shapes,
 )
@@ -95,6 +96,7 @@ from flywheel_tpu.softmax_attention.schedule import (
     varlen_schedule_table,
 )
 from flywheel_tpu.softmax_attention.seqlen import check_cu_seqlens_pair
+from flywheel_tpu.softmax_attention.softmax import sink_logits
 from flywheel_tpu.softmax_attention.traits import FwdTraits
 from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
 
@@ -127,519 +129,141 @@ def flash_fwd_varlen_kernel(
         left=left,
         right=right,
     )
-    # The schedule masks each sequence around its own diagonal, so the loop
-    # runs without the Variant's static mask.
-    body = varlen_mxu_fwd_body if traits.uses_mxu_pipeline else varlen_fwd_body
-    body(
-        traits,
-        variant.without_mask(),
-        schedule,
-        q_hbm_ref,
-        k_hbm_ref,
-        v_hbm_ref,
-        refs,
-        operands=VariantOperands(sinks_smem_ref=sinks_smem_ref),
+    operands = VariantOperands(sinks_smem_ref=sinks_smem_ref)
+    q_refs, kv_refs, out_refs, bounds, scratch = split_fwd_refs(
+        traits, variant.return_lse, q_hbm_ref, k_hbm_ref, v_hbm_ref, refs
     )
+    # The per-sequence schedule applies each sequence's own diagonal.
+    variant = variant.without_mask()
+    if traits.uses_mxu_pipeline:
+        varlen_mxu_fwd_body(
+            traits,
+            variant,
+            schedule,
+            q_refs,
+            kv_refs,
+            out_refs,
+            scratch,
+            operands=operands,
+        )
+    else:
+        (state,) = scratch
+        packed_fwd_body(
+            traits,
+            variant,
+            schedule,
+            q_refs,
+            kv_refs,
+            out_refs,
+            state,
+            bounds,
+            operands,
+        )
 
 
-def varlen_fwd_body(
+def packed_fwd_body(
     traits: FwdTraits,
     variant: Variant,
     schedule: FwdSchedule,
-    q_hbm_ref: jax.Ref,
-    k_hbm_ref: jax.Ref,
-    v_hbm_ref: jax.Ref,
-    refs: Sequence[jax.Ref],
-    *,
+    q_refs: QRefs,
+    kv_refs: KVRefs | PagedKVRefs,
+    out_refs: OutRefs,
+    state: RowStateRefs,
+    bounds_vmem_ref: jax.Ref,
     operands: VariantOperands,
 ) -> None:
-    """Run the varlen fragment pipeline over every block the per-seq schedule
-    yields.
+    """Stream packed Q rows against contiguous or paged KV.
 
-    traits is the build's static configuration, variant its elementwise math
-    and operands the variant's traced values, and refs are the rotary
-    operands, the outputs and the scratch, in varlen_scratch_shapes's order.
-    The logits run in log2 units: Q reaches the QK matmul pre-multiplied by
-    log2(e). K and V are separate packed operands, head-major or token-major.
-    The per-seq schedule writes the packed padding rows past
-    schedule.packed_q_end as out = 0, lse = -inf, and applies the mask
-    itself, so its variant has none.
-
-    operands.sinks_smem_ref is None or an SMEM (nheads,) float32 of
-    per-head sink logits in log2 units, one per sequence head (flat q head f
-    reads f % nheads), each added to its head's softmax denominator.
+    The KV layout is static. Both layouts use the same bounds, tile loop,
+    and delayed row finish: the next row's first block issues the last PV.
     """
-    assert traits.is_per_seq and not traits.is_paged, traits
-    assert schedule.q_token is not None and schedule.kv_page is None
-    assert schedule.num_live_tiles is not None
-    assert schedule.heads_outer_batch is None, schedule.heads_outer_batch
-    # The schedule masks each sequence around its own diagonal through the
-    # bounds rows, so no fragment applies a static mask (needs_mask False).
-    assert variant.window == (None, None), variant.window
-    # Every row finishes inside the next row's first block.
-    assert traits.defers_row_finish, traits
-    bkv = traits.bkv
+    assert traits.is_per_seq and not traits.uses_mxu_pipeline
+    assert schedule.q_token is not None and schedule.num_live_tiles is not None
+    assert schedule.heads_outer_batch is None
+    assert variant.window == (None, None)
+    variant.check_operands(operands)
+    paged = traits.is_paged
+    assert paged == (schedule.kv_page is not None)
     num_stages = traits.num_stages
     num_k_compute_tiles = traits.num_k_compute_tiles
-    num_q_compute_tiles = traits.num_q_compute_tiles
-    num_compute_tiles = traits.num_compute_tiles
-    head_fold = traits.head_fold
-    group_heads, group_bq = traits.group_heads, traits.group_bq
-    rotary_dim, rotary_k = traits.rotary_dim, traits.rotary_k
-    variant.check_operands(operands)
-    return_lse = variant.return_lse
-    sinks_smem_ref = operands.sinks_smem_ref
-
-    remaining_refs = list(refs)
-    if rotary_dim:
-        rotary_q_hbm_ref = remaining_refs.pop(0)
-        rotary_k_hbm_ref = remaining_refs.pop(0) if rotary_k else None
-    else:
-        rotary_q_hbm_ref = rotary_k_hbm_ref = None
-    o_hbm_ref = remaining_refs.pop(0)
-    lse_hbm_ref = remaining_refs.pop(0) if return_lse else None
-    q_vmem_ref = remaining_refs.pop(0)
-    k_vmem_ref, v_vmem_ref = remaining_refs.pop(0), remaining_refs.pop(0)
-    bounds_vmem_ref = remaining_refs.pop(0)
-    if rotary_dim:
-        rotary_q_vmem_ref = remaining_refs.pop(0)
-        rotary_k_vmem_ref = remaining_refs.pop(0) if rotary_k else None
-    else:
-        rotary_q_vmem_ref = rotary_k_vmem_ref = None
-    if return_lse:
-        *pipeline_refs, lse_stage_vmem_ref = remaining_refs
-    else:
-        pipeline_refs, lse_stage_vmem_ref = remaining_refs, None
-    # Note (david): the exact unpack pins this variable-arity tail against
-    # varlen_scratch_shapes's scratch list; a silent mismatch would shift every
-    # ref.
-    (
-        o_stage_vmem_ref,
-        row_max_vmem_ref,
-        row_sum_vmem_ref,
-        o_vmem_ref,
-        pending_probs_vmem_ref,
-        pending_v_vmem_ref,
-        guard_smem_ref,
-        parity_smem_ref,
-        pending_fields_smem_ref,
-        dma_sems,
-    ) = pipeline_refs
-    state = RowStateRefs(
-        row_max_vmem_ref=row_max_vmem_ref,
-        row_sum_vmem_ref=row_sum_vmem_ref,
-        o_vmem_ref=o_vmem_ref,
-        parity_smem_ref=parity_smem_ref,
-        guard_smem_ref=guard_smem_ref,
-    )
-    pending = PendingPVRefs(
-        probs_vmem_ref=pending_probs_vmem_ref,
-        v_vmem_ref=pending_v_vmem_ref,
-        fields_smem_ref=pending_fields_smem_ref,
-    )
-    out_refs = OutRefs(
-        o_hbm_ref=o_hbm_ref,
-        o_stage_vmem_ref=o_stage_vmem_ref,
-        lse_hbm_ref=lse_hbm_ref,
-        lse_stage_vmem_ref=lse_stage_vmem_ref,
-        dma_sems=dma_sems,
-    )
-    q_refs = QRefs(
-        hbm_ref=q_hbm_ref,
-        vmem_ref=q_vmem_ref,
-        rotary_hbm_ref=rotary_q_hbm_ref,
-        rotary_vmem_ref=rotary_q_vmem_ref,
-        dma_sems=dma_sems,
-    )
-    kv_refs = KVRefs(
-        k_hbm_ref=k_hbm_ref,
-        v_hbm_ref=v_hbm_ref,
-        k_vmem_ref=k_vmem_ref,
-        v_vmem_ref=v_vmem_ref,
-        rotary_hbm_ref=rotary_k_hbm_ref,
-        rotary_vmem_ref=rotary_k_vmem_ref,
-        dma_sems=dma_sems,
-    )
-    if return_lse:
-        lse_stage_vmem_ref[...] = jnp.zeros(
-            lse_stage_vmem_ref.shape, jnp.float32
-        )
-
-    num_head_groups = schedule.num_head_groups
-    num_rows = schedule.num_rows
-    # Note (david): only a left window can mask a row's whole first fragment
-    # while later keys stay visible; anchoring on that masked score would push
-    # the row's first visible key past the guard into a replay.
-    defers_row_start = schedule.has_q_span
-    mask = ScoreMask(
-        causal_offset=variant.mask_offset(operands),
-        bounds_vmem_ref=bounds_vmem_ref,
-        has_q_span=schedule.has_q_span,
-        defers_row_start=defers_row_start,
-    )
-
-    # Note (david): the kv stream prefetches two blocks ahead in a
-    # NUM_KV_STAGES ring. Mosaic's scheduler sinks a DMA start towards its
-    # wait, so a start and wait in one basic block leave the DMA no time to
-    # land, and a wait inside a copy splits the copy into two basic blocks with
-    # their own pipeline fill and drain (v6e, 512 x 512: 1574 + 1553 cycles
-    # against 2330 for the whole copy). Blocks j and j + 1 hold at most two
-    # slots, so the slot block j + 2 takes is free for its start anywhere in
-    # block j's step.
-    blocks = VarlenBlockStream(
-        traits=traits, schedule=schedule, kv_refs=kv_refs
-    )
-    reuses_blocks = blocks.reuses_blocks
-
-    def _start_block_data(desc, slot):
-        blocks.start(desc, slot)
-
-    def _wait_block_data(desc, slot):
-        del desc
-        blocks.wait(slot)
-
-    pending_frag = pending_fragment(traits)
+    group_heads = traits.group_heads
+    num_head_groups, num_rows = schedule.num_head_groups, schedule.num_rows
+    if variant.return_lse:
+        stage = out_refs.lse_stage_vmem_ref
+        stage[...] = jnp.zeros(stage.shape, jnp.float32)
 
     def _block_step(si, kv, lo, hi, ctx, row, ahead, carry):
-        """One kv block of row si. ahead holds the descriptors of the next row's
-        first two blocks in the flattened block order, and carry this block's
-        and the next block's ring slot, freshness and descriptor."""
+        """Stage block j + 2, then run the live tiles of block j."""
         q_tok, base_head, q_slot, row_parity, prev_row_finish = row
-        (
-            kv_slot,
-            next_slot,
-            is_fresh,
-            is_next_fresh,
-            block_desc,
-            next_block_desc,
-        ) = carry
+        kv_slot = carry[0]
         kv_tok = schedule.kv_token(kv, ctx)
         is_first = kv == lo
         is_partial, needs_bounds = schedule.block_flags(si, kv, ctx)
         num_live_tiles = schedule.num_live_tiles(kv, ctx)
-        first_live_tile = schedule.first_live_tile(kv, ctx)
-        # Note (david): row_sum and o scratch ping-pong, so a block's first kv
-        # tile reads the previous block's exit state while later tiles update in
-        # place; each head keeps its own guard flag, so one head's overflow
-        # never replays another. The parity is re-read from SMEM at every use:
-        # held as a loop value it lengthened every copy's schedule by about 30%
-        # (v6e, 512 x 512 paged: 3537 against 2872 bundles).
-        parity_smem_ref[0] = lax.rem(row_parity + kv - lo, 2)
+        first_live_tile = 0 if paged else schedule.first_live_tile(kv, ctx)
+        state.parity_smem_ref[0] = lax.rem(row_parity + kv - lo, 2)
 
-        ahead_desc = blocks.ahead_desc(base_head, kv, hi, ctx, ahead)
-        is_ahead_fresh = blocks.is_fresh(ahead_desc, next_block_desc).astype(
-            jnp.int32
-        )
-        ahead_slot = jnp.where(
-            is_ahead_fresh > 0, lax.rem(next_slot + 1, NUM_KV_STAGES), next_slot
-        )
-        for g in range(head_fold):
-            guard_smem_ref[g] = 0
-
-        @pl.when(is_fresh > 0)
-        def _wait_fresh_block():
-            _wait_block_data(block_desc, kv_slot)
-
-        if reuses_blocks:
-
-            @pl.when(is_ahead_fresh > 0)
-            def _start_fresh_ahead():
-                _start_block_data(ahead_desc, ahead_slot)
-
-        block = KVBlock(
-            q_slot=q_slot,
-            q_tok=q_tok,
-            kv_slot=kv_slot,
-            kv_tok=kv_tok,
-            is_first=is_first,
-        )
-
-        def _qk(frag):
-            return qk(traits, variant, q_refs, kv_refs, block, frag)
-
-        def _online_softmax(frag, logits, softmax_pass):
-            return online_softmax(
-                traits, variant, state, mask, block, frag, logits, softmax_pass
+        if paged:
+            _, next_slot, block_desc, next_desc = carry
+            first, second = ahead
+            ahead_desc = select_desc(
+                kv + 2 <= hi,
+                varlen_desc(schedule, base_head, kv + 2, ctx),
+                select_desc(kv + 1 == hi, first, second),
+            )
+            ahead_slot = lax.rem(next_slot + 1, NUM_KV_STAGES)
+            for head in range(traits.head_fold):
+                state.guard_smem_ref[head] = 0
+            wait_paged_kv_block(traits, kv_refs, block_desc, kv_slot)
+            next_carry = next_slot, ahead_slot, next_desc, ahead_desc
+        else:
+            ahead_desc = varlen_ahead_desc(
+                schedule,
+                base_head,
+                jnp.int32(0),
+                RowVisits(hi - kv + 1, lambda visit: kv + visit),
+                ctx,
+                ahead,
+            )
+            next_carry = advance_contiguous_kv(
+                traits, kv_refs, state, carry, ahead_desc
             )
 
-        def _block_pv(frag, frag_pv, is_tile_zero=None):
-            fragment_pv(
-                traits, state, kv_refs, block, frag, frag_pv, is_tile_zero
-            )
-
-        def _carry_out_pv(frag, frag_pv, is_tile_zero):
-            carry_out_pv(
-                traits,
-                state,
-                pending,
-                kv_refs,
-                block,
-                frag,
-                frag_pv,
-                is_tile_zero,
-            )
-
-        def _run_schedule(
-            guard_recovery,
-            static_g,
-            apply_bounds,
-            *,
-            skips_dead_tiles=False,
-            takes_pending=False,
-            carries_out=False,
-        ):
-            """takes_pending issues the previous block's pending PV after the
-            first softmax, and carries_out leaves the last fragment's PV
-            pending; a replay passes neither. skips_dead_tiles runs a
-            bounds-masked block's live tiles alone."""
-
-            def _after_first_softmax():
-                if takes_pending:
-                    issue_pending_pv(traits, state, pending)
-                    if not carries_out:
-                        cancel_pending_pv(pending)
-
-            # Note (david): static_g None is the fast path, one distance-1
-            # pipeline across every folded head so head g + 1's first QK
-            # overlaps head g's last PV. An int static_g is the rare per-head
-            # overflow replay, kept simple on purpose.
-            heads = range(head_fold) if static_g is None else (static_g,)
-            if skips_dead_tiles:
-                # Note (david): the live tiles run in a loop whose body is the q
-                # tiles of one kv tile, straight-line, with the pending PV in
-                # the carry; a cond around every fragment instead ran 17.4
-                # against 3.78 ms (v6e, 32:8 d128, paged (512, 2048, 128, 512)).
-                # A live tile past a q tile's own frontier scores fully masked
-                # fragments, which leave every anchored row's state as it was.
-                # The first live tile is peeled so the carry always holds a
-                # pending PV, and with two tiles per block it is the only live
-                # tile.
-                last_q_tile = num_q_compute_tiles - 1
-                has_tile_loop = num_k_compute_tiles > 2
-                # A block clamped at the padded kv end starts with tiles of
-                # the previous sequence, which are fully masked; the first tile
-                # that runs is first_live_tile, which anchors the row.
-                last_live_tile = (
-                    num_live_tiles - 1 if has_tile_loop else first_live_tile
+        def _attend(apply_bounds, skips_dead_tiles=False):
+            if apply_bounds:
+                stage_bounds(traits, schedule, bounds_vmem_ref, ctx, kv, kv_tok)
+            if paged:
+                # Start page DMAs inside this copy, away from their waits.
+                unpack_paged_block(traits, kv_refs, block_desc, kv_slot)
+                start_paged_kv_block(
+                    traits, schedule, kv_refs, ahead_desc, ahead_slot
                 )
-
-                def _tile_fragments(
-                    g, kv_compute_index, is_tile_zero, pending_pv
-                ):
-                    """Run kv tile kv_compute_index's fragments of head g after
-                    pending_pv, a (Fragment, FragmentPV, is_tile_zero) whose PV
-                    is still due (None before the first softmax); returns the
-                    last fragment's, now due."""
-                    softmax_pass = SoftmaxPass(
-                        needs_mask=False,
-                        guard_recovery=guard_recovery,
-                        apply_bounds=True,
-                        last_kv_tile=None if has_tile_loop else first_live_tile,
-                        is_tile_zero=is_tile_zero,
-                    )
-                    for q_compute_index in range(num_q_compute_tiles):
-                        frag = Fragment(g, kv_compute_index, q_compute_index)
-                        logits = _qk(frag)
-                        frag_pv = _online_softmax(frag, logits, softmax_pass)
-                        if pending_pv is None:
-                            _after_first_softmax()
-                        else:
-                            _block_pv(*pending_pv)
-                        pending_pv = (frag, frag_pv, is_tile_zero)
-                    return pending_pv
-
-                pending_pv = None
-                for g in heads:
-                    pending_pv = _tile_fragments(
-                        g, first_live_tile, True, pending_pv
-                    )
-                    if has_tile_loop:
-
-                        def _tile_step(kv_compute_index, carry, g=g):
-                            # The carried PV is first_live_tile's on the first
-                            # iteration, so its parity stays runtime. The
-                            # runtime parity takes tile 0 as the first tile, so
-                            # after a clamped start it reads the wrong half.
-                            # That is safe only because a clamped block is its
-                            # row's only block, and its PV writes the output
-                            # without reading it.
-                            carried_pv = (
-                                Fragment(g, kv_compute_index - 1, last_q_tile),
-                                carry,
-                                None,
-                            )
-                            _, frag_pv, _ = _tile_fragments(
-                                g, kv_compute_index, False, carried_pv
-                            )
-                            return frag_pv
-
-                        _, tile_zero_pv, _ = pending_pv
-                        carry = lax.fori_loop(
-                            first_live_tile + 1,
-                            num_live_tiles,
-                            _tile_step,
-                            tile_zero_pv,
-                        )
-                        pending_pv = (
-                            Fragment(g, last_live_tile, last_q_tile),
-                            carry,
-                            None,
-                        )
-                if carries_out:
-                    assert not guard_recovery
-                    _carry_out_pv(*pending_pv)
-                else:
-                    _block_pv(*pending_pv)
-                if has_tile_loop and not guard_recovery:
-                    # Note (david): once the loop ends each head's new-parity
-                    # row sums are its last live tile's, so one check replaces a
-                    # runtime tile compare in every fragment.
-                    for g in heads:
-                        new_parity, _ = state.block_parities()
-                        flag_overflow_risk(
-                            traits,
-                            state,
-                            g,
-                            row_sum_vmem_ref[
-                                new_parity, pl.ds(g * group_bq, group_bq), :
-                            ],
-                            True,
-                        )
             else:
-                if static_g is None:
-                    num_fragments = head_fold * num_compute_tiles
-
-                    def _fragment_coords(frag_idx):
-                        g = frag_idx // num_compute_tiles
-                        tile_idx = frag_idx % num_compute_tiles
-                        return Fragment(
-                            g,
-                            tile_idx // num_q_compute_tiles,
-                            tile_idx % num_q_compute_tiles,
-                        )
-
-                else:
-                    num_fragments = num_compute_tiles
-
-                    def _fragment_coords(frag_idx):
-                        return Fragment(
-                            static_g,
-                            frag_idx // num_q_compute_tiles,
-                            frag_idx % num_q_compute_tiles,
-                        )
-
-                # Note (david): a pinned g replaces the loop-carried copy as a
-                # Python int, because sub-tile (d64) lane windows need static
-                # offsets; a static g costs nothing on the other builds.
-                def _resolve_g(frag):
-                    if static_g is None:
-                        return frag
-                    return frag._replace(g=static_g)
-
-                softmax_pass = SoftmaxPass(
-                    needs_mask=False,
-                    guard_recovery=guard_recovery,
-                    apply_bounds=apply_bounds,
-                    last_kv_tile=num_k_compute_tiles - 1,
-                )
-                first = Fragment(
-                    *(jnp.int32(coord) for coord in _fragment_coords(0))
-                )
-                logits = _qk(_resolve_g(first))
-                first_pv = _online_softmax(
-                    _resolve_g(first), logits, softmax_pass
-                )
-                _after_first_softmax()
-
-                def _pipeline_step(frag_idx, carry):
-                    prev_pv, prev = carry
-                    current = _fragment_coords(frag_idx)
-                    logits = _qk(_resolve_g(current))
-                    current_pv = _online_softmax(
-                        _resolve_g(current), logits, softmax_pass
-                    )
-                    _block_pv(_resolve_g(prev), prev_pv)
-                    return current_pv, current
-
-                # The replay is rolled by default (guard_replay_unroll 1):
-                # unrolled, its copies make up most of the kernel's code, and a
-                # kernel that large splits its hot loop over several
-                # instruction overlays once libtpu compiles the program as HLO
-                # functions.
-                last_pv, last = lax.fori_loop(
-                    1,
-                    num_fragments,
-                    _pipeline_step,
-                    (first_pv, first),
-                    unroll=True
-                    if not guard_recovery
-                    else traits.guard_replay_unroll,
-                )
-                if carries_out:
-                    # Note (david): this copy runs every fragment, so its last
-                    # fragment is the static pending one.
-                    assert not guard_recovery
-                    _carry_out_pv(
-                        pending_frag, last_pv, num_k_compute_tiles == 1
-                    )
-                else:
-                    _block_pv(_resolve_g(last), last_pv)
-
-        def _run_group(apply_bounds, skips_dead_tiles=False):
-            """Run one copy of the block's fragment pipeline, whose last PV
-            stays pending for the next block (every row defers its finish),
-            then replay each head the guard flagged."""
-            # Note (david): the unpack (or K rotation) leads the copy in program
-            # order, where the scheduler overlaps it with the pending PV, which
-            # reads only scratch.
-            if rotary_dim and rotary_k:
-                rotate_staged(
-                    traits,
-                    kv_refs.k_vmem_ref,
-                    kv_refs.rotary_vmem_ref,
-                    kv_slot,
-                    bkv,
-                )
-            # Note (david): a path that loads every block starts the block two
-            # ahead inside the copy, where the page DMAs' scalar work rides the
-            # copy's idle scalar slots.
-            if not reuses_blocks:
-                _start_block_data(ahead_desc, ahead_slot)
-            _run_schedule(
-                guard_recovery=False,
-                static_g=None,
-                apply_bounds=apply_bounds,
-                skips_dead_tiles=skips_dead_tiles,
-                takes_pending=True,
-                carries_out=True,
+                rotate_and_prefetch_k(traits, kv_refs, kv_slot, next_carry)
+            attend_block(
+                traits,
+                variant,
+                q_refs,
+                kv_refs,
+                state,
+                q_slot=q_slot,
+                kv_slot=kv_slot,
+                q_tok=q_tok,
+                kv_tok=kv_tok,
+                is_first=is_first,
+                defer_pv=True,
+                bounds_vmem_ref=bounds_vmem_ref if apply_bounds else None,
+                has_q_span=schedule.has_q_span,
+                live_tiles=(first_live_tile, num_live_tiles)
+                if skips_dead_tiles
+                else None,
             )
 
-            for g in range(head_fold):
-
-                @pl.when(guard_smem_ref[g] > 0)
-                def _recover(g=g):
-                    _run_schedule(
-                        guard_recovery=True,
-                        static_g=g,
-                        apply_bounds=apply_bounds,
-                        skips_dead_tiles=skips_dead_tiles,
-                    )
-                    if g == pending_frag.g:
-                        cancel_pending_pv(pending)
-
-        # Note (david): a mask-free copy of the fragment pipeline and masked
-        # ones, because the masks cost about as many VPU ops as the softmax
-        # itself: one per partial-block offset under window_plans, else one
-        # applying every mask the build has. One copy per (causal, bounds) pair
-        # measured 2.6x slower at block 2048. A build carries either the static
-        # window (dense) or the per-seq bounds (varlen), never both, and
-        # has_static_mask still gates the former so a full-attention build never
-        # loses its upper triangle.
         needs_any_mask = jnp.logical_or(is_partial, needs_bounds)
 
         @pl.when(jnp.logical_not(needs_any_mask))
         def _run_unmasked_block():
-            _run_group(apply_bounds=False)
+            _attend(apply_bounds=False)
 
         # Note (david): a per-seq q block's kv frontier is a runtime scalar, so
         # a masked block runs only its kv compute tiles below it, in a tile
@@ -650,25 +274,25 @@ def varlen_fwd_body(
         # the loop: running every masked block through it slowed the packed
         # varlen kernel by 7% (v6e, 32:8 d128: 7.35 against 6.85 ms).
         if num_k_compute_tiles > 1:
-            skips_dead_tiles = jnp.logical_or(
-                num_live_tiles < num_k_compute_tiles, first_live_tile > 0
-            )
+            skips_dead_tiles = num_live_tiles < num_k_compute_tiles
+            if not paged:
+                skips_dead_tiles = jnp.logical_or(
+                    skips_dead_tiles, first_live_tile > 0
+                )
             runs_every_tile = jnp.logical_and(
                 needs_any_mask, jnp.logical_not(skips_dead_tiles)
             )
 
             @pl.when(jnp.logical_and(needs_any_mask, skips_dead_tiles))
             def _run_live_tile_block():
-                stage_bounds(traits, schedule, bounds_vmem_ref, ctx, kv, kv_tok)
-                _run_group(apply_bounds=True, skips_dead_tiles=True)
+                _attend(apply_bounds=True, skips_dead_tiles=True)
 
         else:
             runs_every_tile = needs_any_mask
 
         @pl.when(runs_every_tile)
         def _run_masked_block():
-            stage_bounds(traits, schedule, bounds_vmem_ref, ctx, kv, kv_tok)
-            _run_group(apply_bounds=True)
+            _attend(apply_bounds=True)
 
         # Note (david): the previous row's last PV ran inside this block's
         # copy, and its final parity stays untouched until this row's second
@@ -677,29 +301,17 @@ def varlen_fwd_body(
         def _finish_previous_row():
             _finish_row_out(prev_row_finish)
 
-        return (
-            next_slot,
-            ahead_slot,
-            is_next_fresh,
-            is_ahead_fresh,
-            next_block_desc,
-            ahead_desc,
-        )
+        return next_carry
 
     def _finish_row_out(finish):
         finish_row_out(
             traits,
-            variant,
             operands,
             state,
             out_refs,
             finish,
             schedule.packed_q_end,
         )
-
-    def _carried_finish(row_state):
-        row_parity, finish = row_state
-        return row_parity, carried_finish(finish)
 
     def _row_body(g, si, carry):
         """carry ends with the row's first block's new parity and the previous
@@ -713,14 +325,15 @@ def varlen_fwd_body(
             num_out_copies,
             row_state,
         ) = carry
-        row_parity, prev_row_finish = _carried_finish(row_state)
+        row_parity, prev_row_finish = row_state
+        prev_row_finish = carried_finish(prev_row_finish)
         lo, hi, ctx = schedule.row_interval(si)
         # Note (david): past the grid's last row the lookahead is that row
         # itself, so the q stream prefetches nothing, and the kv stream reloads
         # blocks the kernel waits out after its loop.
-        next_g, next_si = blocks.row_after(g, si)
+        next_g, next_si = row_after(schedule, g, si)
         first_next_desc, second_next_desc, (_, _, next_ctx) = (
-            blocks.first_two_blocks(next_g, next_si)
+            varlen_first_blocks(traits, schedule, next_g, next_si)
         )
         base_head = g * group_heads
         next_head = next_g * group_heads
@@ -766,24 +379,9 @@ def varlen_fwd_body(
             out_count=num_out_copies,
             parity=lax.rem(row_parity + hi - lo, 2),
         )
-        sinks = (
-            head_sinks(traits, sinks_smem_ref, None, base_head)
-            if variant.has_sinks
-            else None
+        finish_row_lse_and_sinks(
+            traits, variant, operands, schedule, state, out_refs, g, finish
         )
-        if return_lse:
-            finish_row_lse(
-                traits,
-                variant,
-                state,
-                out_refs,
-                g,
-                finish,
-                sinks,
-                schedule.packed_q_end,
-            )
-        if sinks is not None:
-            fold_out_sinks(traits, variant, state, finish, sinks)
         next_row_state = (1 - finish.parity, finish)
         return (
             q_loaded,
@@ -795,17 +393,19 @@ def varlen_fwd_body(
             next_row_state,
         )
 
-    cancel_pending_pv(pending)
-    first_desc, second_desc, _ = blocks.first_two_blocks(
-        jnp.int32(0), jnp.int32(0)
+    cancel_pending_pv(state)
+    first_desc, second_desc, _ = varlen_first_blocks(
+        traits, schedule, jnp.int32(0), jnp.int32(0)
     )
-    _start_block_data(first_desc, 0)
-    is_second_fresh = blocks.is_fresh(second_desc, first_desc).astype(jnp.int32)
-    second_slot = is_second_fresh
-
-    @pl.when(is_second_fresh > 0)
-    def _start_second():
-        _start_block_data(second_desc, second_slot)
+    if paged:
+        start_paged_kv_block(traits, schedule, kv_refs, first_desc, 0)
+        second_slot = jnp.int32(1)
+        start_paged_kv_block(
+            traits, schedule, kv_refs, second_desc, second_slot
+        )
+        kv_carry = jnp.int32(0), second_slot, first_desc, second_desc
+    else:
+        kv_carry = start_contiguous_kv(traits, kv_refs, first_desc, second_desc)
 
     minus_one = jnp.int32(-1)
     zero = jnp.int32(0)
@@ -813,14 +413,7 @@ def varlen_fwd_body(
         minus_one,
         minus_one,
         zero,
-        (
-            zero,
-            second_slot,
-            jnp.int32(1),
-            is_second_fresh,
-            first_desc,
-            second_desc,
-        ),
+        kv_carry,
         zero,
         zero,
         (zero, RowFinish(*([zero] * len(RowFinish._fields)))),
@@ -836,36 +429,20 @@ def varlen_fwd_body(
         ),
         init_carry,
     )
-    (
-        last_slot,
-        after_last_slot,
-        is_last_fresh,
-        is_after_last_fresh,
-        last_desc,
-        after_last_desc,
-    ) = kv_carry
-
-    # Note (david): the last row has no next row to run its pending PV and
-    # finish its output.
-    _, last_row_finish = _carried_finish(row_state)
-
-    @pl.when(pending_fields_smem_ref[PENDING_WRITE_PARITY] != TRASH_PARITY)
-    def _drain_last_pending_pv():
-        issue_pending_pv(traits, state, pending)
-
-    cancel_pending_pv(pending)
+    # No following row remains to issue the final PV or finish the output.
+    last_row_finish = carried_finish(row_state[1])
+    drain_pending_pv(traits, state)
 
     @pl.when(last_row_finish.is_live > 0)
     def _finish_last_row():
         _finish_row_out(last_row_finish)
 
-    @pl.when(is_last_fresh > 0)
-    def _wait_last():
-        _wait_block_data(last_desc, last_slot)
-
-    @pl.when(is_after_last_fresh > 0)
-    def _wait_after_last():
-        _wait_block_data(after_last_desc, after_last_slot)
+    if paged:
+        last, after, last_desc, after_desc = kv_carry
+        wait_paged_kv_block(traits, kv_refs, last_desc, last)
+        wait_paged_kv_block(traits, kv_refs, after_desc, after)
+    else:
+        drain_contiguous_kv(traits, kv_refs, kv_carry)
 
     drain(
         num_out_copies,
@@ -876,84 +453,6 @@ def varlen_fwd_body(
     fill_packed_tail(
         traits, variant, out_refs, schedule.packed_q_end, num_head_groups
     )
-
-
-def varlen_scratch_shapes(
-    traits: FwdTraits,
-    *,
-    q_dtype: jnp.dtype,
-    k_dtype: jnp.dtype,
-    v_dtype: jnp.dtype,
-    rotary_dtype: jnp.dtype | None,
-    return_lse: bool,
-) -> list[pl.MemoryRef]:
-    """Every scratch buffer of one varlen build, in the order varlen_fwd_body
-    unpacks them: Q, K and V stages, bounds rows per kv compute tile, Q and
-    (under rotary_k) K rotary coefficients, out stage, row max, row sum, f32
-    accumulator, pending probs, pending V tile, the SMEM guard flags, block
-    parity and pending-PV fields, the DMA semaphores and the lse stage.
-
-    Per-seq blocks keep the token axis second-minor, so every buffer is
-    HEAD_DIM_MINOR. rotary_dtype is None without rotary."""
-    bq, bkv = traits.bq, traits.bkv
-    bq_compute, bkv_compute = traits.bq_compute, traits.bkv_compute
-    num_stages = traits.num_stages
-    head_dim_qk, head_dim_v = traits.head_dim_qk, traits.head_dim_v
-    head_fold = traits.head_fold
-    rotary_dim, rotary_k = traits.rotary_dim, traits.rotary_k
-    num_rotary_streams = (1 + int(rotary_k)) if rotary_dim else 0
-    folded_bq = traits.group_heads * bq
-    layout = QKVLayout.HEAD_DIM_MINOR
-    vmem = pltpu.VMEM
-
-    scratch_shapes = [
-        vmem(
-            staged_shape(traits, bq, head_dim_qk, layout, num_stages), q_dtype
-        ),
-        vmem(
-            staged_shape(traits, bkv, head_dim_qk, layout, NUM_KV_STAGES),
-            k_dtype,
-        ),
-        vmem(
-            staged_shape(traits, bkv, head_dim_v, layout, NUM_KV_STAGES),
-            v_dtype,
-        ),
-    ]
-    # Note (david): the per-seq kernel synthesizes its bounds rows (the q
-    # lower bound, plus the span under a left window) once per block
-    # in-kernel, so it needs one block's rows, not a kv-stream ring. Both
-    # rows share one (8, 128) int32 tile, so the span row costs no extra
-    # VMEM.
-    scratch_shapes.append(vmem((bkv // bkv_compute, 2, bkv_compute), jnp.int32))
-    if rotary_dim:
-        scratch_shapes += [
-            vmem(
-                (stages, traits.rotary_groups, block, rotary_dim),
-                rotary_dtype,
-            )
-            for block, stages in (
-                ((bq, num_stages), (bkv, NUM_KV_STAGES))
-                if rotary_k
-                else ((bq, num_stages),)
-            )
-        ]
-    scratch_shapes += [
-        vmem(staged_shape(traits, bq, head_dim_v, layout, num_stages), q_dtype),
-        vmem((folded_bq, NUM_LANES), jnp.float32),
-        vmem((2, folded_bq, NUM_LANES), jnp.float32),
-        vmem((NUM_O_SLOTS, folded_bq, head_dim_v), jnp.float32),
-        vmem((bq_compute, bkv_compute), jnp.float32),
-        vmem((bkv_compute, head_dim_v), v_dtype),
-        pltpu.SMEM((head_fold,), jnp.int32),
-        pltpu.SMEM((1,), jnp.int32),
-        pltpu.SMEM((NUM_PENDING_FIELDS,), jnp.int32),
-        pltpu.SemaphoreType.DMA(
-            (NUM_SEMS + num_rotary_streams, max(num_stages, NUM_KV_STAGES))
-        ),
-    ]
-    if return_lse:
-        scratch_shapes.append(vmem((num_stages, bq, NUM_LANES), jnp.float32))
-    return scratch_shapes
 
 
 def varlen_pallas_call(
@@ -994,7 +493,7 @@ def varlen_pallas_call(
     if traits.uses_mxu_pipeline:
         scratch_shapes_of = varlen_mxu_scratch_shapes
     else:
-        scratch_shapes_of = varlen_scratch_shapes
+        scratch_shapes_of = qkv_scratch_shapes
     scratch_shapes = scratch_shapes_of(
         traits,
         q_dtype=q.dtype,
@@ -1062,6 +561,46 @@ def varlen_pallas_call(
     )
 
 
+def pad_to_blocks(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    rotary: tuple[jax.Array, jax.Array | None] | None,
+    traits: FwdTraits,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    tuple[jax.Array, jax.Array | None] | None,
+    VarlenSchedule,
+]:
+    """q, k, v and rotary with their packed token axes padded to at least
+    one block of traits, and the schedule of the padded totals. Padding rows
+    lie past cu_seqlens[-1], so no block reads them as keys."""
+    token_axis = q.ndim - 2
+    num_pad_q = max(traits.bq - q.shape[token_axis], 0)
+    num_pad_kv = max(traits.bkv - k.shape[token_axis], 0)
+    padded_q = pad_axis(q, token_axis, num_pad_q)
+    padded_k, padded_v = (
+        pad_axis(operand, token_axis, num_pad_kv) for operand in (k, v)
+    )
+    if rotary is None:
+        padded_rotary = None
+    else:
+        q_coeff, k_coeff = rotary
+        padded_rotary = (
+            pad_axis(q_coeff, ROTARY_TOKEN_AXIS, num_pad_q),
+            None
+            if k_coeff is None
+            else pad_axis(k_coeff, ROTARY_TOKEN_AXIS, num_pad_kv),
+        )
+    padded_sched = VarlenSchedule(
+        padded_total_q=padded_q.shape[token_axis],
+        padded_total_k=padded_k.shape[token_axis],
+    )
+    return padded_q, padded_k, padded_v, padded_rotary, padded_sched
+
+
 def flash_attn_forward_varlen(
     q: jax.Array,
     k: jax.Array,
@@ -1082,20 +621,35 @@ def flash_attn_forward_varlen(
     traits = dataclasses.replace(
         traits, **rotary_fields(rotary, rotary_interleaved)
     )
-    run_kernel = partial(
-        run_varlen_kernel,
+    # Head-major (heads, tokens, d) and token-major (tokens, heads * d)
+    # both have tokens on the penultimate axis. Rotary always has axis 1.
+    q_len = q.shape[-2]
+    if traits.uses_mxu_pipeline:
+        traits = dataclasses.replace(
+            traits,
+            head_fold=1,
+            gqa_fold=varlen_gqa_fold(
+                traits.q_heads_per_kv_head, traits.token_major is not None
+            ),
+        )
+        q, k, v, rotary, varlen_sched = pad_to_blocks(q, k, v, rotary, traits)
+    outputs = run_varlen_kernel(
+        q,
+        k,
+        v,
+        rotary,
         seq_operands=(cu_seqlens_q, cu_seqlens_k, sinks),
+        varlen_sched=varlen_sched,
+        traits=traits,
         variant=variant,
         interpret=interpret,
     )
-    if traits.uses_mxu_pipeline:
-        return run_padded_to_blocks(
-            run_kernel, q, k, v, rotary, traits, return_lse=variant.return_lse
-        )
-    else:
-        return run_kernel(
-            q, k, v, rotary, varlen_sched=varlen_sched, traits=traits
-        )
+    if not traits.uses_mxu_pipeline:
+        return outputs
+    if not variant.return_lse:
+        return outputs[..., :q_len, :]
+    out, lse = outputs
+    return out[..., :q_len, :], lse[:, :q_len]
 
 
 def check_varlen_sinks(
@@ -1157,7 +711,7 @@ def run_varlen_kernel(
     variant.check_sinks_operand(sinks)
     if sinks is not None:
         check_varlen_sinks(sinks, q, traits)
-        smem_operands.append(variant.sink_logits(sinks))
+        smem_operands.append(sink_logits(sinks))
 
     return varlen_pallas_call(
         smem_operands,

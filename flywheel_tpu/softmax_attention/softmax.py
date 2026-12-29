@@ -20,7 +20,7 @@ import math
 import jax
 import jax.numpy as jnp
 
-from flywheel_tpu.softmax_attention.config import DEFAULT_MASK_VALUE
+from flywheel_tpu.softmax_attention.config import DEFAULT_MASK_VALUE, LOG2E
 
 # Note (david): the guard keeps score <= e^T, row_sum <= kv_seq_len * e^T and
 # |o| <= row_sum * max|v| under the f32 max (e^88.7), assuming |v| <= 2^12 and
@@ -87,3 +87,28 @@ def fold_sink(
         1.0,
     )
     return anchor, row_sum, out_scale
+
+
+def apply_softcap(scores: jax.Array, log2_softcap: float) -> jax.Array:
+    """Q already carries softmax_scale / softcap when the cap is enabled."""
+    if log2_softcap:
+        return jnp.tanh(scores) * log2_softcap
+    return scores
+
+
+def sink_logits(sinks: jax.Array) -> jax.Array:
+    return sinks.astype(jnp.float32) * LOG2E
+
+
+def row_lse(
+    row_max: jax.Array, row_sum: jax.Array, sink: jax.Array | None
+) -> jax.Array:
+    """Convert the base-2 anchor and denominator to natural-log LSE."""
+    if sink is not None:
+        row_max, row_sum, _ = fold_sink(row_max, row_sum, sink)
+    return (row_max + jnp.log2(row_sum)) * math.log(2.0)
+
+
+def output_scale(row_sum: jax.Array, v_scale: jax.Array | None) -> jax.Array:
+    """Fold a quantized cache's V descale into the row normalization."""
+    return (1.0 if v_scale is None else v_scale) / row_sum

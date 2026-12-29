@@ -17,7 +17,7 @@
 A traits object holds what one build fixes at trace time: its tile sizes and
 layout, head counts and widths, head folds and rotary layout, plus the
 constants derived from them as properties. Each forward kernel's scratch
-shape function (dense_scratch_shapes, varlen_scratch_shapes,
+shape function (qkv_scratch_shapes, varlen_mxu_scratch_shapes,
 paged_scratch_shapes) sizes its scratch from it and the forward main loops read
 it; schedules, refs and traced scalars stay arguments. DecodeTraits does the
 same for the KV-cache decode kernel (kernels/decode.py), and BwdTraits for the
@@ -165,12 +165,18 @@ class FwdTraits(QKVTraits):
     rotary_k: bool = True
     guard_replay_unroll: int = 1
     uses_mxu_pipeline: bool = False
-    # A dense or varlen build reads separate K and V operands and stages one q
-    # head per pipeline head; PagedFwdTraits sets both fields.
-    paged: PagedKVInfo | None = dataclasses.field(default=None, init=False)
-    gqa_fold: int = dataclasses.field(default=1, init=False)
+    # A paged cache and the explicit varlen kernel can share a KV
+    # head across several Q heads stacked in one tile.
+    paged: PagedKVInfo | None = None
+    gqa_fold: int = 1
 
     def __post_init__(self) -> None:
+        if self.is_paged:
+            self._check_paged_layout()
+        elif self.gqa_fold != 1:
+            assert self.uses_mxu_pipeline and self.is_per_seq
+            assert self.head_fold == 1 and self.gqa_fold > 0
+            assert self.num_q_heads % (self.num_kv_heads * self.gqa_fold) == 0
         bq, bkv = self.bq, self.bkv
         bq_compute, bkv_compute = self.bq_compute, self.bkv_compute
         head_fold = self.head_fold
@@ -245,10 +251,46 @@ class FwdTraits(QKVTraits):
         ), (head_dim_qk, head_dim_v, bkv_compute, self.qkv_layout)
         # A per-seq schedule indexes its kv compute tiles at runtime, which
         # only a sublane token axis allows (see the live-tile copy of
-        # kernels/fwd_varlen.py's varlen_fwd_body).
+        # fwd_blocks.attend_block).
         assert not self.is_per_seq or (
             self.is_head_dim_minor and not self.transposed_pv
         ), (self.qkv_layout, self.transposed_pv)
+
+    def _check_paged_layout(self) -> None:
+        """One paged head group stages all Q heads of a single KV head."""
+        assert self.is_per_seq
+        gqa_fold, head_fold = self.gqa_fold, self.head_fold
+        transposed_pv, qkv_layout = self.transposed_pv, self.qkv_layout
+        bq_compute = self.bq_compute
+        num_q_heads, num_kv_heads = self.num_q_heads, self.num_kv_heads
+        if gqa_fold > 1 and (
+            head_fold != 1 or transposed_pv or gqa_fold > NUM_LANES
+        ):
+            # Note (david): a folded group's lse rides one 128-lane row per
+            # token.
+            raise ValueError(
+                f"{gqa_fold=} needs a paged build with head_fold == 1, no"
+                f" transposed pv and at most {NUM_LANES} folded heads; got"
+                f" {head_fold=}, {transposed_pv=}."
+            )
+        if gqa_fold > 1 and bq_compute % BF16_TILE_ROWS:
+            # Note (david): a folded q tile collapses (gqa_fold, bq_compute)
+            # into fragment rows, which moves no data only on whole bf16 tiles.
+            raise ValueError(
+                f"a gqa fold needs {bq_compute=} to be a multiple of"
+                f" {BF16_TILE_ROWS}."
+            )
+        if qkv_layout != QKVLayout.HEAD_DIM_MINOR:
+            raise ValueError(
+                "a paged KV cache needs a HEAD_DIM_MINOR layout; got"
+                f" {qkv_layout=}."
+            )
+        if num_q_heads != num_kv_heads * gqa_fold:
+            raise ValueError(
+                "a gqa fold stacks all of a kv head's q heads; got"
+                f" {num_q_heads=}, {num_kv_heads=}, {gqa_fold=}."
+            )
+        assert head_fold == 1, head_fold
 
     @property
     def qkv_layout(self) -> QKVLayout:
@@ -316,15 +358,6 @@ class FwdTraits(QKVTraits):
         return (self.bq_compute, self.bkv_compute)
 
     @property
-    def defers_row_finish(self) -> bool:
-        # Note (david): a per-seq row is often one or two blocks, so its row-end
-        # work is paid every block or two: on v6e (32:8 d128, 512 x 512,
-        # one-block rows) each row cost 0.97 us on top of its 1.89 us block,
-        # 0.50 of it the unoverlapped last PV. Dense rows are long and keep the
-        # row-end drain.
-        return self.is_per_seq
-
-    @property
     def lane_width_qk(self) -> int | None:
         return self.width_qk if self.is_lane_fold else None
 
@@ -353,54 +386,6 @@ class FwdTraits(QKVTraits):
             return self.head_fold
         else:
             return 1
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class PagedFwdTraits(FwdTraits):
-    """Static configuration of a forward build over a paged KV cache.
-
-    K and V come from the one merged interleaved cache paged describes. A group
-    is the gqa_fold q heads of one kv head, which gqa_fold > 1 stacks over the
-    rows of every score fragment.
-    """
-
-    paged: PagedKVInfo = dataclasses.field()
-    gqa_fold: int = dataclasses.field()
-
-    def __post_init__(self) -> None:
-        gqa_fold, head_fold = self.gqa_fold, self.head_fold
-        transposed_pv, qkv_layout = self.transposed_pv, self.qkv_layout
-        bq_compute = self.bq_compute
-        num_q_heads, num_kv_heads = self.num_q_heads, self.num_kv_heads
-        if gqa_fold > 1 and (
-            head_fold != 1 or transposed_pv or gqa_fold > NUM_LANES
-        ):
-            # Note (david): a folded group's lse rides one 128-lane row per
-            # token.
-            raise ValueError(
-                f"{gqa_fold=} needs a paged build with head_fold == 1, no"
-                f" transposed pv and at most {NUM_LANES} folded heads; got"
-                f" {head_fold=}, {transposed_pv=}."
-            )
-        if gqa_fold > 1 and bq_compute % BF16_TILE_ROWS:
-            # Note (david): a folded q tile collapses (gqa_fold, bq_compute)
-            # into fragment rows, which moves no data only on whole bf16 tiles.
-            raise ValueError(
-                f"a gqa fold needs {bq_compute=} to be a multiple of"
-                f" {BF16_TILE_ROWS}."
-            )
-        if qkv_layout != QKVLayout.HEAD_DIM_MINOR:
-            raise ValueError(
-                "a paged KV cache needs a HEAD_DIM_MINOR layout; got"
-                f" {qkv_layout=}."
-            )
-        if num_q_heads != num_kv_heads * gqa_fold:
-            raise ValueError(
-                "a gqa fold stacks all of a kv head's q heads; got"
-                f" {num_q_heads=}, {num_kv_heads=}, {gqa_fold=}."
-            )
-        assert head_fold == 1, head_fold
-        super().__post_init__()
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -634,7 +619,7 @@ class BwdTraits(QKVTraits):
     in. scales_scores recomputes the scores the way the explicit MXU forward
     computes them (FwdTraits.uses_mxu_pipeline): the f32 scores of the raw q,
     times the Q scale. Otherwise they come from q * Q scale rounded to q's
-    dtype, as the other forwards stage Q (Variant.transform_q).
+    dtype, as the other forwards stage Q (fwd_io.wait_q_row).
     """
 
     q_seq_len: int

@@ -26,7 +26,7 @@ import pytest
 
 from flywheel_tpu import flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache
 from flywheel_tpu.softmax_attention import dispatch, fwd_blocks
-from flywheel_tpu.softmax_attention.config import BlockSizes, next_pow2
+from flywheel_tpu.softmax_attention.config import BlockSizes, TokenMajorInfo, next_pow2
 from flywheel_tpu.softmax_attention.dispatch import (
     default_block_sizes,
     get_kernel,
@@ -36,6 +36,8 @@ from flywheel_tpu.softmax_attention.inputs import make_variant, pad_seqlen
 from flywheel_tpu.softmax_attention.kernels import fwd_varlen
 from flywheel_tpu.softmax_attention.mxu.config import dense_has_checked_units
 from flywheel_tpu.softmax_attention.mxu.pipeline import FRAGMENT_ROWS
+from flywheel_tpu.softmax_attention.schedule import VarlenSchedule
+from flywheel_tpu.softmax_attention.traits import FwdTraits
 from flywheel_tpu.softmax_attention.variant import Variant, fused_q_scale
 from tests.softmax_attention.util import (
     HAS_MXU_ACCUMULATORS,
@@ -428,7 +430,6 @@ def test_flash_attn_varlen_clamped_window_first_pass(
         del args, kwargs
 
     monkeypatch.setattr(fwd_blocks, "flag_overflow_risk", no_flag)
-    monkeypatch.setattr(fwd_varlen, "flag_overflow_risk", no_flag)
     jax.clear_caches()
     q, k, v, segments = packed_qkv(seqlens, 4, 2, 128)
     cu = cu_seqlens_of(seqlens)
@@ -442,6 +443,98 @@ def test_flash_attn_varlen_clamped_window_first_pass(
     for index, segment in enumerate(segments):
         rows = slice(int(cu[index]), int(cu[index + 1]))
         assert_output_close(out[rows][None], *segment, causal=causal)
+
+
+@pytest.mark.parametrize("token_major", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_varlen_mxu_pads_tokens_not_features(
+    monkeypatch, token_major, return_lse
+):
+    """Check MXU padding and output slicing without hardware."""
+    q_len, kv_len = 83, 161
+    heads, kv_heads, dim = 4, 2, 128
+    bq, bkv = 256, 512
+    layout = (
+        TokenMajorInfo(None, heads, kv_heads, dim, dim) if token_major else None
+    )
+    traits = FwdTraits(
+        block_sizes=BlockSizes(
+            bq, bkv, block_kv_compute=256, block_q_compute=128
+        ),
+        num_q_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim_qk=dim,
+        head_dim_v=dim,
+        head_fold=1,
+        token_major=layout,
+        transposed_pv=False,
+        is_per_seq=True,
+        guard_threshold=60.0,
+        uses_mxu_pipeline=True,
+    )
+
+    def shape(length, count):
+        return (length, count * dim) if token_major else (count, length, dim)
+
+    def check_kernel(q, k, v, rotary, *, varlen_sched, **kwargs):
+        assert varlen_sched == VarlenSchedule(bq, bkv)
+        assert q.shape == shape(bq, heads)
+        assert k.shape == v.shape == shape(bkv, kv_heads)
+        assert rotary[0].shape == (1, bq, dim)
+        assert rotary[1].shape == (1, bkv, dim)
+        assert kwargs["traits"].gqa_fold == (
+            1 if token_major else heads // kv_heads
+        )
+        if return_lse:
+            return q, jnp.zeros((heads, bq), jnp.float32)
+        return q
+
+    monkeypatch.setattr(fwd_varlen, "run_varlen_kernel", check_kernel)
+    q = jnp.zeros(shape(q_len, heads), jnp.bfloat16)
+    k = jnp.zeros(shape(kv_len, kv_heads), jnp.bfloat16)
+    result = fwd_varlen.flash_attn_forward_varlen(
+        q,
+        k,
+        k,
+        jnp.array([0, q_len]),
+        jnp.array([0, kv_len]),
+        varlen_sched=VarlenSchedule(q_len, kv_len),
+        traits=traits,
+        variant=Variant(softmax_scale=1.0, return_lse=return_lse),
+        interpret=False,
+        rotary=(jnp.zeros((1, q_len, dim)), jnp.zeros((1, kv_len, dim))),
+    )
+    if return_lse:
+        result, lse = result
+        assert lse.shape == (heads, q_len)
+    assert result.shape == q.shape
+
+
+def test_varlen_token_major_kv_narrower_than_block():
+    """Exercise real KV padding when the fused feature width is below BKV."""
+    lengths = [83, 37]
+    q, k, v, segments = packed_qkv(lengths, 4, 2, 128)
+    cu = cu_seqlens_of(lengths)
+    out, lse = flash_attn_varlen_func(
+        *(x.reshape(sum(lengths), -1) for x in (q, k, v)),
+        cu,
+        cu,
+        max(lengths),
+        max(lengths),
+        causal=True,
+        token_major=True,
+        head_dim=128,
+        block_sizes=(128, 512, 32, 256),
+        return_softmax_lse=True,
+        interpret=INTERPRET,
+    )
+    assert out.shape == (sum(lengths), 4 * 128)
+    assert lse.shape == (4, sum(lengths))
+    out = out.reshape(q.shape)
+    for index, segment in enumerate(segments):
+        rows = slice(int(cu[index]), int(cu[index + 1]))
+        assert_output_close(out[None, rows], *segment, causal=True)
+        assert_lse_close(lse[None, :, rows], *segment, causal=True)
 
 
 def random_sinks(nheads):

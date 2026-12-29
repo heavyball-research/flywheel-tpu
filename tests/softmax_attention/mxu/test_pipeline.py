@@ -406,7 +406,7 @@ def test_static_row_plan_runs_the_masked_softmax(
                         (block * tiles_a_block + tile) * KEYS,
                         is_row_start=is_first,
                         # The first interior body after left segments is
-                        # masked (DenseMxuLoop.run_row_start).
+                        # masked in _run_row_start.
                         is_masked=bool(plan.left)
                         and block_index == 0
                         and tile < mxu_config.LOOP_BODY_TILES,

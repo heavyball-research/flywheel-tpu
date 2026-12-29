@@ -17,7 +17,7 @@
 # A build with traits.uses_mxu_pipeline runs its fragments through
 # mxu/pipeline.py: a work item is FRAGMENT_ROWS q rows of one pipeline head
 # against one kv tile of MXU_COLUMNS keys. Its loop (mxu/kernels/dense.py,
-# mxu/kernels/varlen.py or mxu/kernels/paged.py) keeps fwd_blocks.RowStateRefs,
+# mxu/kernels/varlen.py or mxu/kernels/paged.py) keeps fwd_io.RowStateRefs,
 # with three differences from the dot_general pipeline while a row runs:
 #
 # - A row holds one parity of row_sum_vmem_ref and o_vmem_ref from its first
@@ -54,7 +54,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.core.tpu import MXU_COLUMNS, NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.softmax_attention.config import DEFAULT_MASK_VALUE
-from flywheel_tpu.softmax_attention.fwd_blocks import (
+from flywheel_tpu.softmax_attention.fwd_io import (
     OutRefs,
     RowFinish,
     RowStateRefs,
@@ -81,6 +81,7 @@ from flywheel_tpu.softmax_attention.schedule import FwdSchedule, ScheduleRow
 from flywheel_tpu.softmax_attention.softmax import (
     UNANCHORED_ROW_BOUND,
     UNANCHORED_ROW_MAX,
+    apply_softcap,
 )
 from flywheel_tpu.softmax_attention.traits import FwdTraits
 from flywheel_tpu.softmax_attention.variant import Variant, VariantOperands
@@ -423,7 +424,7 @@ def scaled_logits(variant: Variant, scores: jax.Array) -> jax.Array:
     """The log2-unit logits of raw f32 scores of an unscaled Q."""
     # Note (david): scaling each fragment's scores, in spare VALU slots,
     # saves each row a pass over its staged Q.
-    return variant.transform_logits(scores * variant.q_scale)
+    return apply_softcap(scores * variant.q_scale, variant.log2_softcap)
 
 
 def across_lanes(row_values: jax.Array) -> jax.Array:
@@ -923,7 +924,7 @@ def row_finish_state(
     guard_smem_ref: jax.Ref,
     parity: jax.Array | int,
 ) -> RowStateRefs:
-    """The state of the row at parity as the row finish of fwd_blocks reads
+    """The state of the row at parity as the row finish of fwd_io reads
     it; row_max_vmem_ref, row_sum_vmem_ref and o_vmem_ref lead with a
     NUM_ROW_PARITIES axis."""
     return RowStateRefs(
@@ -961,7 +962,6 @@ def stage_row_finish(
     if variant.return_lse:
         stage_row_lse(
             traits,
-            variant,
             state,
             out_refs,
             finish,
@@ -969,10 +969,9 @@ def stage_row_finish(
             sinks,
         )
     if sinks is not None:
-        fold_out_sinks(traits, variant, state, finish, sinks)
+        fold_out_sinks(traits, state, finish, sinks)
     stage_row_out(
         traits,
-        variant,
         operands,
         state,
         out_refs,

@@ -12,66 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Elementwise math of the softmax attention builds.
+"""Hashable attention options and the corresponding traced operands.
 
-A Variant fixes what one build does to its scores and outputs, apart from
-their layout (traits.py): the softmax and Q scales, the softcap, the causal or
-window mask with its causal offset, learnable sinks, the K and V descales and
-whether lse is returned. Every field is static, so a Variant can key a
-functools cache or be a jit static; the traced values a build may carry (sink
-logits, the K and V descales, a runtime causal offset) stay kernel operands,
-which the kernel hands its hooks as VariantOperands. Rotary is not part of a
-Variant: it stages Q and K rather than transforming scores.
-
-The forward building blocks (fwd_blocks.py) call the hooks at fixed points:
-transform_q on each staged Q tile (wait_q_row), transform_logits on each QK
-fragment (qk), mask_logits where the static mask applies (masked_scores),
-fold_sink and lse at a row's end (fold_out_sinks, finish_row_lse), and
-output_scale where the output is normalized (finish_row_out). The decode
-kernel (kernels/decode.py) calls transform_logits on each score fragment and
-fold_sink at a row's end; its caller scales Q, and it keeps its own window
-mask, output scale and lse, whose op order differs. The backward
-(bwd/kernels/bwd.py) reads softmax_scale and the causal mask with its causal
-offset, and check_backward rejects every other feature it lacks.
-
-Adding a Variant feature (a new score term such as ALiBi, say) touches:
-1. A static field with a default that means "off", checked in __post_init__
-   (Variants key caches, so every field is a hashable Python value). A traced
-   value also gets a VariantOperands field and a check_operands entry; each
-   entry kernel passes it as an SMEM operand (see sink_logits and
-   descaled_q_scale).
-2. The hooks. transform_logits sees each QK fragment before any mask, but
-   only its values: no query or key position and no head. mask_logits runs
-   only on fragments the schedule flags as partial (under lax.cond), never on
-   full blocks or in the per-seq builds, which take without_mask() and mask
-   in their schedule. A position- or head-dependent term therefore needs a
-   hook that fwd_blocks.qk hands its fragment's place (its KVBlock's q_tok
-   and kv_tok, the row's base_head and g; a per-seq row's diagonal is
-   k = q + its ScheduleRow's bottom_right_offset in packed coordinates).
-3. The decode kernel, whose score rows interleave the heads of a head group,
-   calls only transform_logits and fold_sink, and keeps its own mask, output
-   scale and lse.
-4. The backward calls no hook: name the feature in check_backward unless
-   bwd/kernels/bwd.py and bwd/pipeline.py learn it.
-5. dispatch: matches_tuned_table keeps a non-default field off the tuned
-   blocks until it is measured and named in TUNED_TABLE_FIELDS. The decode
-   table (dispatch.resolve_kvcache_config) keys on the left window bound and
-   return_lse only, so a decode feature that changes the best tiles needs its
-   own key there.
-6. Entry checks that limit where a feature runs, like check_paged_window and
-   make_flash_attn_mha's runtime_causal_offset check.
+The kernels implement the math directly. Only the static options participate
+in dispatch and JIT cache keys; sink logits, descales and runtime offsets
+remain operands.
 """
 
 import dataclasses
-import math
 from typing import NamedTuple
 
 import jax
-import jax.numpy as jnp
-from jax import lax
 
-from flywheel_tpu.softmax_attention.config import DEFAULT_MASK_VALUE, LOG2E
-from flywheel_tpu.softmax_attention.softmax import fold_sink
+from flywheel_tpu.softmax_attention.config import LOG2E
 
 # The Variant fields a tuned block entry may vary in (matches_tuned_table).
 TUNED_TABLE_FIELDS = ("softmax_scale", "causal", "has_sinks", "return_lse")
@@ -88,12 +41,12 @@ def fused_q_scale(softmax_scale: float, softcap: float) -> float:
 
 
 class VariantOperands(NamedTuple):
-    """The traced values a Variant's hooks take in one kernel run, each set
+    """The traced values a kernel takes in one kernel run, each set
     exactly when its Variant flag is.
 
     causal_offset: runtime_causal_offset's int32 scalar, read from SMEM.
     q_scale / v_scale: has_kv_scales' f32 scalars, the Q scale times K's
-      descale (Variant.descaled_q_scale) and V's descale.
+      descale (q_scale * k_descale) and V's descale.
     sinks_smem_ref: has_sinks' SMEM (nheads,) float32 sink logits in log2
       units.
     """
@@ -259,11 +212,6 @@ class Variant:
         assert (operands.v_scale is not None) == self.has_kv_scales, operands
         assert (operands.sinks_smem_ref is not None) == self.has_sinks, operands
 
-    def descaled_q_scale(self, k_descale: jax.Array) -> jax.Array:
-        """The q_scale operand of a has_kv_scales build: K's descale joins the
-        Q scale, since it multiplies every score."""
-        return self.q_scale * k_descale
-
     def mask_offset(self, operands: VariantOperands) -> int | jax.Array:
         """The causal offset the mask shifts query positions by: the static
         causal_offset, or the runtime scalar."""
@@ -271,97 +219,6 @@ class Variant:
             return operands.causal_offset
         else:
             return self.causal_offset
-
-    def _operand_q_scale(self, operands: VariantOperands) -> float | jax.Array:
-        if operands.q_scale is None:
-            return self.q_scale
-        else:
-            return operands.q_scale
-
-    def scales_q(self, operands: VariantOperands) -> bool:
-        """Whether transform_q changes a Q tile: a static 1.0 leaves it
-        untouched."""
-        q_scale = self._operand_q_scale(operands)
-        return isinstance(q_scale, jax.Array) or q_scale != 1.0
-
-    def transform_q(self, q: jax.Array, operands: VariantOperands) -> jax.Array:
-        """A staged Q tile scaled by the Q scale (K's descale included), in
-        f32 and cast back to q's dtype."""
-        q_scale = self._operand_q_scale(operands)
-        return (q.astype(jnp.float32) * q_scale).astype(q.dtype)
-
-    def transform_logits(self, logits: jax.Array) -> jax.Array:
-        """The softcap on a QK fragment's log2-unit logits."""
-        if self.log2_softcap:
-            return jnp.tanh(logits) * self.log2_softcap
-        else:
-            return logits
-
-    def mask_logits(
-        self,
-        scores: jax.Array,
-        q_first: int | jax.Array,
-        k_first: int | jax.Array,
-        tile_shape: tuple[int, int],
-    ) -> jax.Array:
-        """scores with the causal / window mask applied to a token tile whose
-        rows are queries from q_first, already shifted by the causal offset,
-        and whose columns are keys from k_first."""
-        left, right = self.window
-        q_ids = q_first + lax.broadcasted_iota(jnp.int32, tile_shape, 0)
-        k_ids = k_first + lax.broadcasted_iota(jnp.int32, tile_shape, 1)
-        if left is None:
-            left_masked = scores
-        else:
-            left_masked = jnp.where(
-                q_ids - left <= k_ids, scores, DEFAULT_MASK_VALUE
-            )
-        if right is None:
-            return left_masked
-        else:
-            return jnp.where(
-                k_ids <= q_ids + right, left_masked, DEFAULT_MASK_VALUE
-            )
-
-    def sink_logits(self, sinks: jax.Array) -> jax.Array:
-        """The sink logits as sinks_smem_ref holds them: float32, in the log2
-        units of the kernel's scores."""
-        return sinks.astype(jnp.float32) * LOG2E
-
-    def fold_sink(
-        self, row_max: jax.Array, row_sum: jax.Array, sink: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """softmax.fold_sink: a finished row's (anchor, row_sum, out_scale)
-        with its sink logit joined."""
-        return fold_sink(row_max, row_sum, sink)
-
-    def lse(
-        self,
-        row_max: jax.Array,
-        row_sum: jax.Array,
-        sink: jax.Array | None = None,
-    ) -> jax.Array:
-        """The natural-log lse of a finished row's static-anchor state, its
-        sink folded in first when given."""
-        if sink is not None:
-            row_max, row_sum, _ = self.fold_sink(row_max, row_sum, sink)
-        # Note (david): the static anchor keeps sum_j exp2(logit_j) ==
-        # exp2(row_max) * row_sum, so lse is row_max + log2(row_sum) in log2
-        # units; scale by ln(2) for the natural-log lse that is returned.
-        return (row_max + jnp.log2(row_sum)) * math.log(2.0)
-
-    def output_scale(
-        self, row_sum: jax.Array, operands: VariantOperands
-    ) -> jax.Array:
-        """The factor that normalizes the output accumulator's rows: 1 /
-        row_sum, times V's descale under has_kv_scales."""
-        # Note (david): a quantized cache's V descale is one per-tensor factor,
-        # folded into the softmax normalization.
-        if operands.v_scale is None:
-            v_scale = 1.0
-        else:
-            v_scale = operands.v_scale
-        return v_scale / row_sum
 
     def check_backward(self) -> None:
         """Raise NotImplementedError for what the backward kernel lacks: it
