@@ -31,11 +31,10 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tpu import BF16_TILE_ROWS, NUM_LANES, NUM_SUBLANES
+from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.sparse_attention.csa2.kernels.schedule import (
     CHUNK_ROWS,
     HEAD_DIM,
-    SWA_WINDOW,
     TILE_CHUNKS,
     TILE_ROWS,
     Tile,
@@ -50,19 +49,6 @@ TABLE_WINDOW = 2 * TABLE_BLOCK
 # Low and high halves of an int32 word holding two bf16 rows.
 LOW_ROW_BITS = 0xFFFF
 HIGH_ROW_BITS = ~0xFFFF
-
-
-def verify_window_rows(group: int) -> int:
-    """Rows needed for a shared window starting on a BF16 tile boundary."""
-    # K5 needs at most 128 + 5 live rows and 15 leading rows, rounded
-    # up to 160. The packed DMA still lands at the original page offset.
-    span = SWA_WINDOW + group - 1 + BF16_TILE_ROWS - 1
-    return pl.cdiv(span, BF16_TILE_ROWS) * BF16_TILE_ROWS
-
-
-def verify_window_origin(tile: Tile):
-    """Position of the first row in the compact BF16 window."""
-    return tile.lo & -BF16_TILE_ROWS
 
 
 def swa_in_window(first_position, lo, hi) -> jax.Array:
@@ -81,17 +67,11 @@ def swa_bias(first_position, lo, hi) -> jax.Array:
     return jnp.where(swa_in_window(first_position, lo, hi), 0.0, -jnp.inf)
 
 
-def verify_swa_lanes(first_position, lo, hi) -> tuple[jax.Array, jax.Array]:
-    """For each folded lane, return its tile half and window validity.
-
-    A verify run starts within the first 64 rows and advances at most five
-    rows. For each lane the first candidate at or after lo is therefore in
-    the low half if delta >= 0, otherwise in the high half. Its distance
-    from lo is delta modulo 128, even with a clipped or empty window.
-    """
-    lane = lax.broadcasted_iota(jnp.int32, (1, NUM_LANES), 1)
-    delta = lane + (first_position - lo)
-    return delta >= 0, (delta & (NUM_LANES - 1)) < (hi - lo)
+def folded_swa_lanes(first_position, lo, hi) -> tuple[jax.Array, jax.Array]:
+    """Select the visible half of each lane for windows up to NUM_LANES."""
+    mask = swa_in_window(first_position, lo, hi)
+    low = mask[..., :NUM_LANES]
+    return low, low | mask[..., NUM_LANES:]
 
 
 def folded_swa_in_window(first_position, lo, hi) -> jax.Array:
@@ -556,8 +536,6 @@ class SwaTiles:
         src_row_base,
         slot,
         index: int,
-        *,
-        rows=TILE_ROWS,
     ) -> None:
         """Masks all chunks of tile from src_ref into swa_ring[slot, index]."""
         if self.packed:
@@ -566,13 +544,7 @@ class SwaTiles:
             count = TILE_ROWS * self.rows_per_token
             start = pl.multiple_of(src_row_base * self.rows_per_token, count)
             first = tile.first_position
-            if rows < TILE_ROWS:
-                first = verify_window_origin(tile)
-                start += pl.multiple_of(
-                    (first - tile.first_position) * self.rows_per_token,
-                    BF16_TILE_ROWS * self.rows_per_token,
-                )
-            even = first + 2 * jnp.arange(rows // 2, dtype=jnp.int32)
+            even = first + 2 * jnp.arange(TILE_ROWS // 2, dtype=jnp.int32)
             lo, hi = tile.lo, tile.hi
             mask = jnp.where((lo <= even) & (even < hi), LOW_ROW_BITS, 0)
             mask |= jnp.where(
@@ -585,9 +557,11 @@ class SwaTiles:
             # token pair. Strided loads place pairs on consecutive sublanes.
             strips = HEAD_DIM // NUM_LANES
             for strip in range(strips):
-                packed = src_ref[pl.ds(start + strip, rows // 2, stride=strips)]
+                packed = src_ref[
+                    pl.ds(start + strip, TILE_ROWS // 2, stride=strips)
+                ]
                 self.swa_ring[
-                    pl.ds(dst_base, rows),
+                    pl.ds(dst_base, TILE_ROWS),
                     pl.ds(strip * NUM_LANES, NUM_LANES),
                 ] = pltpu.bitcast(packed & mask[:, None], jnp.bfloat16)
             return

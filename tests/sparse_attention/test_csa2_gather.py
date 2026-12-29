@@ -45,6 +45,7 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
+from flywheel_tpu.sparse_attention.common.gather import CHUNK_EMPTY_TOKENS
 from flywheel_tpu.sparse_attention.csa2 import attention as attention_module
 from flywheel_tpu.sparse_attention.csa2 import gather as csa2_gather
 from flywheel_tpu.sparse_attention.csa2.attention import (
@@ -252,6 +253,45 @@ def run_gather(case: Csa2Case, block_table: np.ndarray, chunk_tokens=None):
 def test_csa2_gather(param):
     case = make_csa2_case(param)
     check_gathered(case, *run_gather(case, case.selection.block_table))
+
+
+def test_csa2_routed_gather_padding():
+    """A masked-dense prefix must not shorten the following sparse request."""
+    if pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X:
+        pytest.skip("Sampled prefill requires TPU7x")
+
+    @jax.jit
+    def padding(selection, starts, lengths, routes):
+        tokens = selection.record_lens.shape[0]
+        sampled = gather_operands(
+            selection, starts, lengths, tokens, routes, sampled=True
+        )
+        chunk = attention_chunk_tokens(tokens)
+        regular = gather_operands(selection, starts, lengths, chunk, routes)
+        return jnp.stack([
+            sampled.chunk_row(0)[CHUNK_EMPTY_TOKENS],
+            *(
+                regular.chunk_row(i)[CHUNK_EMPTY_TOKENS]
+                for i in chunk_starts(tokens, chunk)
+            ),
+        ])
+
+    case = make_csa2_case(
+        Csa2Param(
+            q_lens=(9, 513) + (0,) * 14,
+            kv_lens=(256, 4096) + (0,) * 14,
+            padded_tokens=2048 - 522,
+        )
+    )
+    args = (
+        Csa2Selection(*case.selection.operands()),
+        case.cu_q_lens,
+        case.kv_lens,
+    )
+    np.testing.assert_array_equal(
+        padding(*args, attention_routes(case)), [2048 - 522, 0, 502, 512, 512]
+    )
+    np.testing.assert_array_equal(padding(*args, None), 0)
 
 
 @pytest.mark.skipif(

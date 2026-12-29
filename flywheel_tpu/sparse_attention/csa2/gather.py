@@ -34,6 +34,7 @@ For a single large prefill chunk, the subcores instead share a sample of
 selected physical rows. Hits and misses go directly to their original slots.
 """
 
+from dataclasses import dataclass
 import functools
 from typing import NamedTuple
 
@@ -46,6 +47,7 @@ from jax.experimental.pallas import tpu as pltpu, tpu_sc as plsc
 
 from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.sparse_attention.common.gather import (
+    CHUNK_EMPTY_TOKENS,
     CHUNK_FIRST_INDEX_ROW,
     CHUNK_FIRST_TOKEN,
     CHUNK_SLOTS,
@@ -264,27 +266,18 @@ class ScaleStream(NamedTuple):
         return SharedScaleRows(cache_hbm, *outputs, *scratch)
 
 
+@dataclass(frozen=True)
 class ScaleRows(SecondStream):
     """ScaleStream on the record scales, the scale output and its
     scratch."""
 
-    def __init__(
-        self,
-        cache_hbm: jax.Array,
-        out_hbm: jax.Array,
-        buffer: jax.Array,
-        scale_copy: jax.Array,
-        scale_copy_state: jax.Array,
-        reads_scale_copy: jax.Array,
-        scale_copy_sem: jax.Array,
-    ):
-        self.cache_hbm = cache_hbm
-        self.out_hbm = out_hbm
-        self.buffer = buffer
-        self.scale_copy = scale_copy
-        self.scale_copy_state = scale_copy_state
-        self.reads_scale_copy = reads_scale_copy
-        self.scale_copy_sem = scale_copy_sem
+    cache_hbm: jax.Ref
+    out_hbm: jax.Ref
+    buffer: jax.Ref
+    scale_copy: jax.Ref
+    scale_copy_state: jax.Ref
+    reads_scale_copy: jax.Ref
+    scale_copy_sem: jax.Ref
 
     def reset(self) -> None:
         self.scale_copy_state[SCALE_COPY_OFFSET] = NO_REQUEST
@@ -441,30 +434,24 @@ class VerifyStream(NamedTuple):
         return scratch
 
     def bind(self, cache_hbm, outputs, scratch):
-        return VerifyRows(cache_hbm, *outputs, *scratch, batch=self.batch)
+        return VerifyRows(self.batch, cache_hbm, *outputs, *scratch)
 
 
+@dataclass(frozen=True)
 class VerifyRows(SecondStream):
     """Resolve requests on each subcore and write scales in TensorCore order."""
 
     fixed_slots = True
 
-    def __init__(
-        self,
-        cache,
-        out,
-        buffer,
-        line_ids,
-        offsets,
-        lines,
-        starts,
-        tables=None,
-        *,
-        batch,
-    ):
-        self.cache, self.out, self.buffer = cache, out, buffer
-        self.line_ids, self.offsets, self.lines = line_ids, offsets, lines
-        self.starts, self.tables, self.batch = starts, tables, batch
+    batch: int
+    cache: jax.Ref
+    out: jax.Ref
+    buffer: jax.Ref
+    line_ids: jax.Ref
+    offsets: jax.Ref
+    lines: jax.Ref
+    starts: jax.Ref
+    tables: jax.Ref | None = None
 
     def prime_verify(self, ring, rows, first_index, num_local):
         """Start independent reads before looking up the first request."""
@@ -619,6 +606,7 @@ class VerifyRows(SecondStream):
         )
 
 
+@dataclass(frozen=True)
 class SampledRows(ScaleRows):
     """Share one selected chunk per subcore, indexed by physical record row.
 
@@ -627,39 +615,13 @@ class SampledRows(ScaleRows):
     eviction a miss, never a read of another record.
     """
 
-    def __init__(
-        self,
-        cache_hbm,
-        out_hbm,
-        buffer,
-        scale_copy,
-        scale_copy_state,
-        reads_scale_copy,
-        scale_copy_sem,
-        shared,
-        shared_ids,
-        sample_ids,
-        directory,
-        hbm_rows,
-        shared_rows,
-        shared_sems,
-    ):
-        super().__init__(
-            cache_hbm,
-            out_hbm,
-            buffer,
-            scale_copy,
-            scale_copy_state,
-            reads_scale_copy,
-            scale_copy_sem,
-        )
-        self.shared = shared
-        self.shared_ids = shared_ids
-        self.sample_ids = sample_ids
-        self.directory = directory
-        self.hbm_rows = hbm_rows
-        self.shared_rows = shared_rows
-        self.shared_sems = shared_sems
+    shared: jax.Ref
+    shared_ids: jax.Ref
+    sample_ids: jax.Ref
+    directory: jax.Ref
+    hbm_rows: jax.Ref
+    shared_rows: jax.Ref
+    shared_sems: jax.Ref
 
     def call_prologue(
         self, ring, rows, chunk_row, pages_per_seq, indices_hbm, first_chunk
@@ -766,39 +728,16 @@ class SampledRows(ScaleRows):
         self.shared_copy(ring, slot).wait()
 
 
+@dataclass(frozen=True)
 class SharedScaleRows(ScaleRows):
     """ScaleRows with the SparseCore's shared copy of the record words of the
     call's planned requests, and its scratch."""
 
-    def __init__(
-        self,
-        cache_hbm: jax.Array,
-        out_hbm: jax.Array,
-        buffer: jax.Array,
-        scale_copy: jax.Array,
-        scale_copy_state: jax.Array,
-        reads_scale_copy: jax.Array,
-        scale_copy_sem: jax.Array,
-        reads_shared: jax.Array,
-        shared: jax.Array,
-        plan: jax.Array,
-        num_started: jax.Array,
-        shared_sem: jax.Array,
-    ):
-        super().__init__(
-            cache_hbm,
-            out_hbm,
-            buffer,
-            scale_copy,
-            scale_copy_state,
-            reads_scale_copy,
-            scale_copy_sem,
-        )
-        self.reads_shared = reads_shared
-        self.shared = shared
-        self.plan = plan
-        self.num_started = num_started
-        self.shared_sem = shared_sem
+    reads_shared: jax.Ref
+    shared: jax.Ref
+    plan: jax.Ref
+    num_started: jax.Ref
+    shared_sem: jax.Ref
 
     def call_prologue(
         self, ring, rows, chunk_row, pages_per_seq, indices_hbm, first_chunk
@@ -962,10 +901,8 @@ def csa2_gather_pallas(
 ) -> tuple[jax.Array, jax.Array]:
     """The gather's SparseCore call for num_tokens consecutive tokens, on
     GatherOperands' operands, with the static scale and record stream;
-    chunk_row (CHUNK_WORDS,) int32 holds the first
-    token in lanes CHUNK_FIRST_INDEX_ROW and CHUNK_FIRST_TOKEN, the metadata
-    row of the call's plan (read with the shared copy) in lane
-    CHUNK_PLAN_ROW, 0 in the others."""
+    chunk_row holds the chunk's first token, skippable padding and plan
+    index (GatherOperands.chunk_row). Verify uses no chunk row."""
     return gather_pallas(
         chunk_row,
         indices,
@@ -1013,6 +950,26 @@ class GatherOperands(NamedTuple):
     page_records: int
     pages_per_seq: int
     stream: ScaleStream
+    live_tokens: jax.Array | None  # Unrouted gathers write padding too.
+
+    def chunk_row(self, first_token: int | jax.Array) -> jax.Array:
+        """Pack the SparseCore range, constant when all lanes are static."""
+        plan = (first_token + self.chunk_tokens - 1) // self.chunk_tokens
+        lanes = {
+            CHUNK_FIRST_INDEX_ROW: first_token,
+            CHUNK_FIRST_TOKEN: first_token,
+            CHUNK_PLAN_ROW: self.num_tokens + plan,
+        }
+        if self.live_tokens is not None:
+            # Only drop trailing padding, never masked-dense rows within the
+            # live prefix. The final chunk may overlap the preceding one.
+            end = first_token + self.chunk_tokens
+            lanes[CHUNK_EMPTY_TOKENS] = jnp.clip(
+                end - self.live_tokens, 0, self.chunk_tokens
+            )
+        return jnp.asarray(
+            [lanes.get(i, 0) for i in range(CHUNK_WORDS)], jnp.int32
+        )
 
 
 def read_once(*arrays: jax.Array) -> tuple[jax.Array, ...]:
@@ -1096,6 +1053,7 @@ def gather_operands(
         page_records=page_records,
         pages_per_seq=pages_per_seq,
         stream=stream,
+        live_tokens=cu_q_lens[-1] if routes is not None else None,
     )
 
 
@@ -1382,37 +1340,14 @@ def gather_chunk(
       (words, scales): (chunk_tokens * K, RECORD_WORDS) int32 and
       (chunk_tokens * K,) f32, K = operands.num_slots, slot-major per token.
     """
-    chunk = operands.chunk_tokens
-    # Note (david): a call without the shared copy reads no plan row; its
-    # lane still keeps a first chunk's row from being all zeros, which XLA
-    # would write to HBM in an op before the call instead of passing a
-    # literal.
-    plan = (first_token + chunk - 1) // chunk
-    lanes = {
-        CHUNK_FIRST_INDEX_ROW: first_token,
-        CHUNK_FIRST_TOKEN: first_token,
-        CHUNK_PLAN_ROW: operands.num_tokens + plan,
-    }
-    if isinstance(first_token, int):
-        # Note (david): a known first token makes the row a constant, which
-        # saves the call an XLA op.
-        row = np.zeros(CHUNK_WORDS, np.int32)
-        for lane, value in lanes.items():
-            row[lane] = value
-        row = jnp.asarray(row)
-    else:
-        row = lane_rows(
-            {lane: jnp.reshape(value, (1,)) for lane, value in lanes.items()},
-            CHUNK_WORDS,
-        )[0].astype(jnp.int32)
     return gather_chunk_records(
-        row,
+        operands.chunk_row(first_token),
         indices=operands.indices,
         token_meta=operands.token_meta,
         block_table=operands.block_table,
         record_cache=operands.record_cache,
         record_scales=operands.record_scales,
-        num_tokens=chunk,
+        num_tokens=operands.chunk_tokens,
         num_slots=operands.num_slots,
         page_records=operands.page_records,
         pages_per_seq=operands.pages_per_seq,

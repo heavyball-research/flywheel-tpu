@@ -40,8 +40,8 @@ In either case p = exp2(logit - anchor), P = bf16(p
 the output normalized after P @ V by 1 / denominator, which the softmax
 stores as lanes. Without main records the denominator sums the same bf16
 weights as PV, plus the f32 sink term, and lies in [1, TILE_ROWS + 1].
-A step with a row denominator outside [1, DEN_HIGH] is flagged. Its tokens
-are recomputed after the stream with the row max over all keys (two passes).
+With main records, a denominator above DEN_HIGH or, for zero-anchor verify,
+below VERIFY_DEN_LOW flags the step for replay with the row max over all keys.
 
 The first lag steps (fill) run before the loop without the parts of the
 steps before the first, the last step's P @ V and output (drain) after it.
@@ -58,6 +58,7 @@ tile and masked scales are its gathered rows.
 """
 
 import functools
+import itertools
 from typing import NamedTuple
 
 import jax
@@ -99,12 +100,10 @@ from flywheel_tpu.sparse_attention.csa2.kernels.swa_tiles import (
     TableWindows,
     folded_swa_bias,
     folded_swa_in_window,
+    folded_swa_lanes,
     swa_bias,
     swa_in_window,
     table_window,
-    verify_swa_lanes,
-    verify_window_origin,
-    verify_window_rows,
 )
 
 # The kernel's main records: none (SWA alone), the gathered int32 words
@@ -132,8 +131,9 @@ ROPE_LANE = NUM_LANES - ROPE_DIM
 # [cos | sin] rows of ROPE_BLOCK_POSITIONS positions.
 ROPE_BLOCK = TABLE_BLOCK
 ROPE_BLOCK_POSITIONS = ROPE_BLOCK // ROPE_DIM
-# The max-based anchor guarantees a denominator of at least one. With a
-# zero anchor, check both limits before accepting the normalized result.
+# Only zero-anchor verify can have a sum below one. The smallest V4.1-Flash
+# sink alone contributes exp(-1.329) > 1/4, before any keys are added.
+VERIFY_DEN_LOW = 0.25
 DEN_HIGH = 2.0**100
 # Note (david): a sink past +-SINK_LIMIT attends as one at the limit, which
 # takes a row's whole denominator, or none of it, exactly: an infinite sink
@@ -142,16 +142,14 @@ SINK_LIMIT = 2.0**100
 # Note (david): the loop body's steps, the fewest the alternating
 # accumulator sets allow: a longer body ran no faster and compiled longer.
 LOOP_STEPS = 2
-# Under three full K5 requests the pipeline costs more to fill than it saves.
-SHORT_VERIFY_TOKENS = 16
 # Note (david): steps from a step's QK to its P @ V. Without main records and
 # with one run a step, a step's softmax runs in the next step from its logits
 # in VMEM, beside that step's QK, and its P @ V a step later: measured faster
 # there, and slower with two runs a step or a tile per token at 64 heads.
 PV_LAG = 1
 LOGITS_PV_LAG = 2
-# For gathered prefill, issue the first PV block of each token in a group
-# before the second blocks. Forward the last two tokens' probabilities.
+# Interleave independent tokens' PV blocks, forwarding the last softmax
+# results directly instead of round-tripping them through VMEM.
 PV_GROUP_TOKENS = 4
 PV_FORWARD_TOKENS = 2
 # Note (david): ring depths are powers of two so every slot index lowers to a
@@ -359,40 +357,6 @@ class Csa2KernelParams(NamedTuple):
 FULL_TABLE_MAX_ENTRIES = 32768
 
 
-def expand_verify_rope(params: Csa2KernelParams) -> bool:
-    """Move RoPE permutations out of the SWA-only verify loop."""
-    return params.is_verify and params.main == MAIN_NONE
-
-
-def keep_folded_swa(params: Csa2KernelParams) -> bool:
-    """Keep only one 128-column weight tile across SWA-only verify steps."""
-    return (
-        params.is_verify
-        and params.main == MAIN_NONE
-        and params.num_tokens > SHORT_VERIFY_TOKENS
-    )
-
-
-def verify_run_rows(table, view, tokens: int, base: int = 0) -> jax.Array:
-    """Align one contiguous verify run from two adjacent VMEM tiles.
-
-    A run has at most six rows. Keep the first tile's suffix and the next
-    tile's prefix, then rotate the run to sublane zero. In the last tile
-    the second read repeats the first, never crossing the table boundary.
-    Only the first view.count rows belong to this run. Later slots have
-    independent accumulators, and are excluded from stores and replay flags.
-    """
-    width = NUM_SUBLANES
-    first = pl.multiple_of(view.first & -width, width)
-    second = pl.multiple_of(jnp.minimum(first + width, tokens - width), width)
-    offset = view.first & (width - 1)
-    top = table[pl.ds(first + base, width), :]
-    bottom = table[pl.ds(second + base, width), :]
-    lane = lax.broadcasted_iota(jnp.int32, top.shape, 0)
-    joined = jnp.where(lane < offset, bottom, top)
-    return pltpu.roll(joined, (-offset) & (width - 1), 0)
-
-
 class PagedRecords(NamedTuple):
     """A pages call's flat record block table and each token's selection
     bitmap (BITMAP_ROWS rows of NUM_LANES)."""
@@ -450,20 +414,6 @@ class Csa2Refs(NamedTuple):
     bitmap_ring: jax.Array | None
     record_table_ring: jax.Array | None
     sems: jax.Array
-
-
-def grouped_pv_items(items: list) -> list:
-    """Issue PV block-major within each group, preserving per-token order."""
-    stride = RECORD_BLOCKS * PV_GROUP_TOKENS
-    assert len(items) % RECORD_BLOCKS == 0
-    return [
-        items[first + token * RECORD_BLOCKS + block]
-        for first in range(0, len(items), stride)
-        for block in range(RECORD_BLOCKS)
-        for token in range(
-            min(PV_GROUP_TOKENS, (len(items) - first) // RECORD_BLOCKS)
-        )
-    ]
 
 
 def issue(items) -> None:
@@ -542,6 +492,14 @@ def inverse_lanes(lanes: jax.Array) -> jax.Array:
     return jnp.broadcast_to(1.0 / lanes.sum(axis=1, keepdims=True), lanes.shape)
 
 
+def denominator_in_range(inverse: jax.Array, *, verify_main: bool) -> jax.Array:
+    """Check the reciprocal already used by PV, rejecting NaNs by comparison."""
+    valid = inverse >= 1.0 / DEN_HIGH
+    if verify_main:
+        valid &= inverse <= 1.0 / VERIFY_DEN_LOW
+    return valid
+
+
 class Csa2Kernel:
     """One kernel call over the call's tokens [first, first + chunk)."""
 
@@ -588,9 +546,6 @@ class Csa2Kernel:
             self.has_routed = refs.routes[refs.kv_lens.shape[0]] >= 0
             self.has_sparse_pass = refs.routes[refs.kv_lens.shape[0] + 1] != 0
         self.schedule = self.make_schedule()
-        self.short_run = (
-            params.is_verify and params.num_tokens <= SHORT_VERIFY_TOKENS
-        )
         self.init_swa_tiles()
         # The heads of q and out, fewer than num_heads when it is padded.
         self.is_flat_q = params.is_flat_q
@@ -605,7 +560,6 @@ class Csa2Kernel:
         ns = functools.partial(pltpu.annotate, no_store=True)
         self.q_nd = ns(refs.q_ring)
         self.transpose_rope = params.is_verify and params.num_tokens > ROPE_DIM
-        self.expand_rope = expand_verify_rope(params)
         # Verify stores into these buffers. Keep true dependencies, even
         # for a value that the compiler can rematerialize after spilling.
         prior = (
@@ -615,9 +569,7 @@ class Csa2Kernel:
         )
         if params.is_verify:
             self.rope_nd = (
-                refs.rope_ring
-                if self.transpose_rope or self.expand_rope
-                else ns(refs.cos_sin)
+                refs.rope_ring if self.transpose_rope else ns(refs.cos_sin)
             )
             self.inv_den_nd = refs.inv_den
             self.sink_nd = refs.sink_rows
@@ -725,7 +677,6 @@ class Csa2Kernel:
         self.folds_swa_logits = (
             not params.has_windows and SWA_WINDOW <= NUM_LANES
         )
-        self.folded_swa_p = keep_folded_swa(params)
         # Split SWA QK across MXU0 (tokens 0..G/2-1) and MXU1 (tokens G/2..G-1)
         # only in paired TOKEN_TILES (group % 4 == 0), where it incurs zero
         # extra pushes. (2G SWA uses its own logits_step_2g ping-pong path.)
@@ -747,17 +698,6 @@ class Csa2Kernel:
         # Verify passes over different requests: there is no cross-request
         # SWA cache hit to offset the tag and replacement bookkeeping.
         self.stream_swa = params.is_verify and self.collapses_chunk_waits
-        self.swa_rows = (
-            verify_window_rows(params.group)
-            if self.stream_swa and self.folded_swa_p
-            else TILE_ROWS
-        )
-        # Clipping edge pages frees bandwidth for main KV and shortens the
-        # first window's critical path. The long SWA-only pipeline can hide
-        # its full-page reads and is faster without the extra address work.
-        self.trim_swa = self.stream_swa and (
-            params.main != MAIN_NONE or self.short_run
-        )
         self.fast_aligned_swa = (
             self.pairs_swa
             and self.collapses_chunk_waits
@@ -795,9 +735,6 @@ class Csa2Kernel:
         params, refs = self.params, self.refs
         self.has_main = params.main != MAIN_NONE
         self.verify_main = params.is_verify and params.main == MAIN_WORDS
-        self.use_grouped_pv = (
-            params.main == MAIN_KEYS and params.use_prefill_schedule
-        ) or self.verify_main
         if self.is_paged_qp:
             self.tail_count = 0
         elif self.is_paged:
@@ -827,8 +764,7 @@ class Csa2Kernel:
                 refs.record_table, refs.record_table_ring
             )
         self.key_lead = key_lead(params.main, params.layout)
-        self.join_verify_dmas = self.stream_swa and not self.short_run
-        if self.join_verify_dmas:
+        if self.stream_swa:
             assert self.is_flat_q
             assert self.q_lead < self.swa_ring_slots
             if self.verify_main:
@@ -837,7 +773,6 @@ class Csa2Kernel:
                 self.chunk_lead = self.key_lead + 1
                 assert self.chunk_lead + self.lag < self.swa_ring_slots
                 assert self.out_slots == self.swa_ring_slots == KEY_SLOTS
-                assert self.trim_swa
         # Steps ahead whose keys a step writes back: the next step's keys
         # once staged, or with pages the step's own once its tokens' scales
         # are masked.
@@ -1059,7 +994,7 @@ class Csa2Kernel:
         slot = index & (self.q_ring_slots - 1)
         sem = (
             self.verify_step_sem(index)
-            if self.join_verify_dmas
+            if self.stream_swa
             else refs.sems.at[SEM_TOKEN, slot]
         )
         count = self.copy_count(index, view)
@@ -1227,7 +1162,7 @@ class Csa2Kernel:
         step_slot = index & (KEY_SLOTS - 1)
         sem = (
             self.verify_step_sem(index)
-            if self.join_verify_dmas
+            if self.stream_swa
             else self.refs.sems.at[SEM_KEY, step_slot]
         )
         if not self.is_paged:
@@ -1350,7 +1285,7 @@ class Csa2Kernel:
         slot = index & (self.out_slots - 1)
         sem = (
             self.verify_step_sem(index + self.lag)
-            if self.join_verify_dmas and self.verify_main
+            if self.stream_swa and self.verify_main
             else refs.sems.at[SEM_OUT, slot]
         )
         return self.out_hbm_copy(slot, first, count, sem)
@@ -1601,7 +1536,7 @@ class Csa2Kernel:
         )
         self.refs.swa_cache_meta[META_DMA_COUNT_BASE] = (
             self.swa_tiles.start_compact(
-                tile, zero, self.refs.swa_raw, True, trim=self.trim_swa
+                tile, zero, self.refs.swa_raw, True, trim=self.verify_main
             )
         )
 
@@ -1614,7 +1549,7 @@ class Csa2Kernel:
                 slot,
                 self.refs.swa_raw,
                 index <= self.last_real,
-                trim=self.trim_swa,
+                trim=self.verify_main,
             )
             meta[META_DMA_COUNT_BASE + slot] = count
             return
@@ -1742,7 +1677,7 @@ class Csa2Kernel:
         meta = self.refs.swa_cache_meta
         slot = index & (self.swa_ring_slots - 1)
         if self.collapses_chunk_waits:
-            if self.trim_swa:
+            if self.stream_swa and self.verify_main:
                 # One semaphore counts all the clipped transfers in this slot.
                 rows = pl.multiple_of(
                     meta[META_DMA_COUNT_BASE + slot], NUM_SUBLANES
@@ -1862,7 +1797,6 @@ class Csa2Kernel:
                 raw_base,
                 slot,
                 0,
-                rows=self.swa_rows,
             )
             return
         self.for_swa_tiles(
@@ -1917,18 +1851,10 @@ class Csa2Kernel:
 
     def swa_tile_half(self, slot, swa_tile: int, half: int):
         base = (slot * self.num_swa_tiles + swa_tile) * TILE_ROWS
-        block = self.swa_nd[
-            pl.ds(pl.multiple_of(base, TILE_ROWS), self.swa_rows),
+        return self.swa_nd[
+            pl.ds(pl.multiple_of(base, TILE_ROWS), TILE_ROWS),
             pl.ds(half * MXU_TILE, MXU_TILE),
         ]
-        if self.swa_rows < TILE_ROWS:
-            # Supply zeros at the MXU input without writing or reloading
-            # the part of the tile no query can see.
-            tail = jnp.zeros(
-                (TILE_ROWS - self.swa_rows, MXU_TILE), jnp.bfloat16
-            )
-            return jnp.concatenate([block, tail], axis=0)
-        return block
 
     def swa_pair_half(self, slot, pair: int, half: int):
         num_pairs = self.num_swa_tiles // 2
@@ -2035,7 +1961,7 @@ class Csa2Kernel:
     def record_pv_items(
         self, index, yset, parity: int, tiles=None, forwarded=None
     ) -> list:
-        """Main P @ V, with optional same-step probabilities by token."""
+        """Main P @ V for the requested record tiles."""
         key_slot = self.pg_key_slot(index)
         tile_indices = range(self.record_tiles) if tiles is None else tiles
         tail_start = self.params.group - self.tail_count
@@ -2068,6 +1994,16 @@ class Csa2Kernel:
                     False,
                     matmuls,
                 ))
+        if forwarded is not None:
+            # Block-major within each group, preserving each token's order.
+            return [
+                item
+                for batch in itertools.batched(
+                    items, PV_GROUP_TOKENS * RECORD_BLOCKS
+                )
+                for block in range(RECORD_BLOCKS)
+                for item in batch[block::RECORD_BLOCKS]
+            ]
         return items
 
     def swa_pv_items(self, index, view, yset, parity: int) -> list:
@@ -2095,32 +2031,13 @@ class Csa2Kernel:
                 ))
             return items
 
-        def probability(row):
-            weights = self.p_swa_nd[parity, row]
-            if not self.folded_swa_p:
-                return weights
-            # The two candidates are 128 rows apart. If the later one
-            # precedes the causal end, the earlier one cannot be visible.
-            # Softmax already zeroed lanes excluded by the replay floor.
-            lane = lax.broadcasted_iota(jnp.int32, (1, NUM_LANES), 1)
-            first = self.tile_first_position(view, row)
-            low = lane + NUM_LANES >= (view.position(row) + 1) - first
-            zero = jnp.zeros_like(weights)
-            return jnp.concatenate(
-                [jnp.where(low, weights, zero), jnp.where(~low, weights, zero)],
-                axis=1,
-            )
-
         for swa_tile in range(self.num_swa_tiles):
-            # Short verify reads P in the same iteration that writes it.
-            # Q needs a clamped row in a partial run, but softmax writes all
-            # six P rows. A static slot lets the compiler forward each one.
             matmuls = [
                 (
                     functools.partial(
-                        probability,
+                        lambda row: self.p_swa_nd[parity, row],
                         token
-                        if self.short_run or self.folded_swa_p
+                        if self.params.is_verify
                         else self.member_row(view, swa_tile, token),
                     ),
                     yset[0][token],
@@ -2329,69 +2246,30 @@ class Csa2Kernel:
         scale = self.score_scale if score_scale is None else score_scale
         first_pos = self.tile_first_position(view, token)
         if self.pairs_swa:
-            half_scores = (
-                scores[:, :NUM_LANES]
-                if (token & 1) == 0
-                else scores[:, NUM_LANES:]
-            )
-            in_win = folded_swa_in_window(first_pos, lo, hi)
-            logits = jnp.where(in_win, half_scores * scale, -jnp.inf)
-            anchor = jnp.maximum(sink, logits.max(axis=1, keepdims=True))
-            p_folded = jnp.exp2(logits - anchor)
-            refs.p_swa[parity, token] = p_folded.astype(jnp.bfloat16)
+            start = (token & 1) * NUM_LANES
+            folded = scores[:, start : start + NUM_LANES]
+            valid = folded_swa_in_window(first_pos, lo, hi)
         else:
-            low, high = scores[:, :NUM_LANES], scores[:, NUM_LANES:]
-            if (
-                self.params.is_verify
-                and self.score_scale >= jnp.finfo(jnp.float32).tiny
-            ):
-                # A positive scale preserves -inf. Select the score and
-                # sentinel before multiplying, so only one half stays live.
-                # Invalid lanes have zero weight in both halves after exp2.
-                in_lo, valid = verify_swa_lanes(first_pos, lo, hi)
-                in_hi = ~in_lo
-                logits = (
-                    jnp.where(
-                        valid & in_hi,
-                        high,
-                        jnp.where(valid & in_lo, low, -jnp.inf),
-                    )
-                    * scale
-                )
-            else:
-                in_win = swa_in_window(first_pos, lo, hi)
-                in_lo = in_win[:, :NUM_LANES]
-                in_hi = in_win[:, NUM_LANES:]
-                folded_scores = jnp.where(in_lo, low, high)
-                logits = jnp.where(
-                    in_lo | in_hi, folded_scores * scale, -jnp.inf
-                )
-            # With main records, verify can use the existing row-max replay
-            # for out-of-range sums. Skip the per-query SWA reduction and
-            # the dependent shift of every record logit in the common case.
-            if self.verify_main:
-                anchor = jnp.zeros_like(sink)
-            else:
-                anchor = jnp.maximum(sink, logits.max(axis=1, keepdims=True))
-            p_folded = jnp.exp2(logits - anchor)
-            # Verify can round once before expanding the two masked halves.
-            # The denominator with main records still uses the FP32 weights.
-            weights = (
-                p_folded.astype(jnp.bfloat16)
-                if self.params.is_verify
-                else p_folded
+            low, valid = folded_swa_lanes(first_pos, lo, hi)
+            folded = jnp.where(
+                low, scores[:, :NUM_LANES], scores[:, NUM_LANES:]
             )
-            if self.folded_swa_p:
-                refs.p_swa[parity, token] = weights
-                return anchor, swa_only_sum_terms(p_folded)
-            p_lo = jnp.where(in_lo, weights, jnp.zeros_like(weights))
-            p_hi = jnp.where(in_hi, weights, jnp.zeros_like(weights))
-            refs.p_swa[parity, token] = jnp.concatenate(
-                [p_lo, p_hi], axis=1
-            ).astype(jnp.bfloat16)
-        if not self.has_main:
-            p_folded = swa_only_sum_terms(p_folded)
-        return anchor, p_folded
+        logits = jnp.where(valid, folded * scale, -jnp.inf)
+        anchor = (
+            jnp.zeros_like(sink)
+            if self.verify_main
+            else jnp.maximum(sink, logits.max(axis=1, keepdims=True))
+        )
+        p = jnp.exp2(logits - anchor)
+        weights = p.astype(jnp.bfloat16)
+        if not self.pairs_swa:
+            zero = jnp.zeros_like(weights)
+            weights = jnp.concatenate(
+                [jnp.where(low, weights, zero), jnp.where(low, zero, weights)],
+                axis=1,
+            )
+        refs.p_swa[parity, token] = weights
+        return anchor, p if self.has_main else swa_only_sum_terms(p)
 
     def swa_softmax_step(self, view, parity: int, xset) -> None:
         """Runs SWA softmax for all tokens in the step. With main records,
@@ -2474,11 +2352,7 @@ class Csa2Kernel:
 
     def tile_first_position(self, view, token: int):
         if self.params.is_verify:
-            # Verify has one run, so all queries use the same tile.
-            tile = view.tile(0)
-            if self.swa_rows < TILE_ROWS:
-                return verify_window_origin(tile)
-            return tile.first_position
+            return view.tile(0).first_position
         if self.params.layout == TOKEN_TILES:
             return view.tile(token).first_position
         return jnp.where(
@@ -2497,39 +2371,19 @@ class Csa2Kernel:
         sink_exp,
         step_flag=None,
         forward_to=None,
-        *,
-        before_swa=False,
     ):
-        """The token's main scores into P and 1 / den, tiled per MXU/128-lane
-        strip to cut peak live registers 4x; folds its (1, 128) row-reduced
-        overflow flag into step_flag and returns the updated flag. Before
-        SWA, return the record sum instead and finish the denominator
-        only after the window sum becomes available."""
+        """Compute one token's main probabilities and update its step flag."""
         refs = self.refs
         step_slot = index & (KEY_SLOTS - 1)
         key_slot = self.pg_key_slot(index)
-        if self.verify_main and not self.short_run:
-            # Adjacent tokens share a scale vector. Align it once per view
-            # rather than loading and rotating all four strips per token.
-            rows = view.cached(
-                ("verify_scales",),
-                lambda: verify_run_rows(
-                    self.scales_nd, view, self.params.num_tokens
-                ),
-            )
-            scale_tiles = [
-                rows[token : token + 1, col : col + NUM_LANES]
-                for col in range(0, RECORD_SLOTS, NUM_LANES)
-            ]
-        else:
-            scale_tiles = self.record_scale_tiles(
-                key_slot,
-                token,
-                view.count,
-                bitmap_slot=step_slot,
-                bitmap_offset=view.first & (NUM_SUBLANES - 1),
-                query=view.token(token) if self.params.is_verify else None,
-            )
+        scale_tiles = self.record_scale_tiles(
+            key_slot,
+            token,
+            view.count,
+            bitmap_slot=step_slot,
+            bitmap_offset=view.first & (NUM_SUBLANES - 1),
+            query=view.token(token) if self.verify_main else None,
+        )
         if self.is_paged and self.params.writes_keys:
             refs.token_scales[
                 step_slot,
@@ -2540,13 +2394,9 @@ class Csa2Kernel:
         lane = lax.broadcasted_iota(
             jnp.int32, (self.params.num_heads, NUM_LANES), 1
         )
-        if before_swa:
-            assert self.short_run and self.verify_main
-            terms = []
-        else:
-            lanes = refs.part_sum[parity, token]
-            if not self.verify_main:
-                lanes = lanes + jnp.where(lane == token, sink_exp, 0.0)
+        lanes = refs.part_sum[parity, token]
+        if not self.verify_main:
+            lanes = lanes + jnp.where(lane == token, sink_exp, 0.0)
         scores_pair = (
             pltpu.matmul_pop(xset[0][token]),
             pltpu.matmul_pop(xset[1][token]),
@@ -2568,10 +2418,7 @@ class Csa2Kernel:
                 p_tile = jnp.exp2(
                     jnp.where(is_used, sc * factor + neg_anchor, -jnp.inf)
                 )
-                if before_swa:
-                    terms.append(p_tile)
-                else:
-                    lanes = lanes + p_tile
+                lanes = lanes + p_tile
                 part = (p_tile * s_tile).astype(jnp.bfloat16)
                 if forward_to is not None:
                     strips.append(part)
@@ -2581,19 +2428,9 @@ class Csa2Kernel:
                     ] = part
             if forward_to is not None:
                 forward_to.append(jnp.concatenate(strips, axis=1))
-        if before_swa:
-            return (terms[0] + terms[1]) + (terms[2] + terms[3])
-        return self.finish_denominator(view, parity, token, lanes, step_flag)
-
-    def finish_denominator(self, view, parity, token, lanes, step_flag):
-        """Normalize the combined FP32 sum and update the replay flag."""
         inverse = inverse_lanes(lanes)
-        self.refs.inv_den[parity, token] = inverse
-        in_range = inverse >= 1.0 / DEN_HIGH
-        if self.verify_main:
-            # A zero or subunit denominator gives an infinite or large
-            # inverse. Ordered comparisons also reject a nonfinite result.
-            in_range = in_range & (inverse <= 1.0)
+        refs.inv_den[parity, token] = inverse
+        in_range = denominator_in_range(inverse, verify_main=self.verify_main)
         tok_flag = jnp.where(in_range, 0.0, 1.0).max(axis=0, keepdims=True)
         tok_flag = jnp.where(token < view.count, tok_flag, 0.0)
         return (
@@ -2604,12 +2441,6 @@ class Csa2Kernel:
         """rope_lanes of step index's slots, (G, NUM_LANES) each."""
         if self.params.is_verify:
             view = self.view(index)
-            if self.expand_rope:
-                tokens = self.params.num_tokens
-                group = self.params.group
-                cos = verify_run_rows(self.rope_nd, view, tokens)
-                sin = verify_run_rows(self.rope_nd, view, tokens, base=tokens)
-                return cos[:group], sin[:group]
             return self.compact_rope(
                 [view.token(i) for i in range(self.params.group)]
             )
@@ -2730,7 +2561,6 @@ class Csa2Kernel:
             dst = refs.words_ring.reshape(-1, RECORD_WORDS).at[pl.ds(0, rows)]
         else:
             # SWA-only streams read full pages and have a deeper output ring.
-            assert not self.trim_swa
             rows = pl.multiple_of(
                 count * heads + window * CHUNK_ROWS, CHUNK_ROWS
             )
@@ -2741,7 +2571,7 @@ class Csa2Kernel:
     def wait_dmas(self, index, stage: int) -> None:
         """Unconditional DMA waits at the top of step/logits_step so data is
         ready before compute without delaying push(0) behind DMA starts."""
-        if self.join_verify_dmas and stage > 0:
+        if self.stream_swa and stage > 0:
             self.wait_verify_step(index)
             if stage >= self.lag and not self.verify_main:
                 self.out_copy(index - self.lag - self.out_slots).wait()
@@ -3281,10 +3111,12 @@ class Csa2Kernel:
         )
         group = self.params.group
         main_sm_count = group - self.tail_count
-        # Build the PV thunks now. finish_tail_main fills these lists before
-        # run_item reads them. Fill and drain use the regular VMEM path.
+        # finish_tail_main fills the lists before the PV thunks read them.
+        reuse = (
+            self.params.main == MAIN_KEYS and self.params.use_prefill_schedule
+        )
         forwarded = None
-        if self.use_grouped_pv and previous is not None:
+        if previous is not None and (reuse or self.verify_main):
             forwarded = {t: [] for t in range(group - PV_FORWARD_TOKENS, group)}
         self.cur_q_slot_ref = self.bind_q_slot(index)
         self.cur_out_slot_ref = (
@@ -3363,8 +3195,6 @@ class Csa2Kernel:
             qk_toks = [
                 self.main_qk_items(index, view, t, xset) for t in range(group)
             ]
-            if self.use_grouped_pv:
-                rec_pv = grouped_pv_items(rec_pv)
             all_items = (
                 (swa_pv + swa_qk if swa_pv_first else swa_qk + swa_pv)
                 + rec_pv
@@ -4320,7 +4150,7 @@ class Csa2Kernel:
 
     def prologue(self) -> None:
         """Stage step zero, masking its SWA tile while records are in flight."""
-        if not self.join_verify_dmas:
+        if not self.stream_swa:
             self.prime_stream()
         if not self.params.is_verify:
             self.prime_out_copies()
@@ -4414,8 +4244,7 @@ class Csa2Kernel:
             rec_start = 3 if self.is_paged else unread
             for ahead in range(rec_start, self.key_lead + 1):
                 self.move_records(last + ahead, start=False)
-        first_swa = 2 if self.stream_swa else 3
-        for ahead in range(first_swa, self.chunk_lead + 1):
+        for ahead in range(3, self.chunk_lead + 1):
             self.wait_chunks(last + ahead)
         if self.fast_aligned_swa:
             for ahead in range(2, self.chunk_lead + 1):
@@ -4427,122 +4256,6 @@ class Csa2Kernel:
                 self.move_writebacks(
                     last - back + self.writeback_ahead, start=False
                 )
-
-    def short_verify(self, num_steps):
-        """Schedule QK and PV for one request in the same loop iteration.
-
-        The two accumulator sets hold SWA QK and main QK independently.
-        Reuse the first set for PV once its SWA scores have been consumed.
-        """
-        self.last_real = num_steps - 1
-        if not self.stream_swa:
-            self.start_chunks(0)
-        # These reads consume values produced in this same loop iteration.
-        self.swa_nd = self.refs.swa_ring
-        self.p_swa_nd = self.refs.p_swa
-        self.inv_den_nd = self.refs.inv_den
-        if self.has_main:
-            self.p_main_nd = self.refs.p_main
-
-        @pl.loop(0, num_steps)
-        def _step(index):
-            view = self.view(index)
-            first, second = self.sets
-            group = self.params.group
-
-            @pl.when(index + 1 < num_steps)
-            def _next():
-                self.start_chunks(index + 1)
-                self.move_tokens(index + 1, start=True)
-                if self.has_main:
-                    self.move_records(index + 1, start=True)
-
-            @pl.when(index == 0)
-            def _first():
-                for copy in verify_first_copies(self.refs, self.params):
-                    copy.wait()
-
-            @pl.when(index > 0)
-            def _wait():
-                self.move_tokens(index, start=False)
-                if self.has_main:
-                    self.move_records(index, start=False)
-
-            # The fixed origin makes the record weights independent of SWA.
-            # Finish two tokens' record QK and PV while waiting for the
-            # indirect window reads. Their PV stays in the second bank.
-            early = 2
-            output_set = first
-            remaining = []
-            if self.has_main:
-                self.cur_q_slot_ref = self.bind_q_slot(index)
-                records = [
-                    self.main_qk_items(index, view, t, second)
-                    for t in range(group)
-                ]
-                issue([item for pair in records[:early] for item in pair])
-                partials = [
-                    self.main_softmax(
-                        index, view, 0, t, second, None, before_swa=True
-                    )
-                    for t in range(early)
-                ]
-                issue(
-                    self.record_pv_items(index, second, 0, tiles=range(early))
-                )
-                output_set = tuple(
-                    b[:early] + a[early:]
-                    for a, b in zip(first, second, strict=True)
-                )
-                for pair in records[early:]:
-                    remaining.extend(pair)
-
-            self.wait_chunks(index)
-            self.mask_swa_tiles(index)
-            if not self.has_main:
-                self.cur_q_slot_ref = self.bind_q_slot(index)
-            issue(self.swa_qk_items(index, view, first) + remaining)
-            self.swa_softmax_step(view, 0, first)
-            issue(self.swa_pv_items(index, view, output_set, 0))
-            if self.has_main:
-                step_flag = None
-                for token, partial in enumerate(partials):
-                    lanes = self.refs.part_sum[0, token] + partial
-                    step_flag = self.finish_denominator(
-                        view, 0, token, lanes, step_flag
-                    )
-                for token in range(early, group):
-                    step_flag = self.main_softmax(
-                        index, view, 0, token, second, None, step_flag
-                    )
-                self.store_flags(index, step_flag)
-                issue(
-                    self.record_pv_items(
-                        index, first, 0, tiles=range(early, group)
-                    )
-                )
-                pl.when(index > 0)(self.out_copy(index - 1).wait)
-            self.cur_out_slot_ref = self.bind_out_slot(index)
-            rope = self.step_rope(index)
-            for token in range(group):
-                self.output(
-                    index,
-                    0,
-                    token,
-                    output_set[0][token],
-                    output_set[1][token],
-                    rope,
-                )
-            self.cur_q_slot_ref = None
-            self.cur_out_slot_ref = None
-            self.out_copy(index).start()
-            if not self.has_main:
-                # The shorter SWA-only body exposes the previous write.
-                # Adjacent steps use different slots, so enqueue this one
-                # first. At index zero the previous wait counts zero bytes.
-                self.out_copy(index - 1).wait()
-
-        self.out_copy(self.last_real).wait()
 
     def stream(self, num_steps) -> None:
         """Steps 0 to last + lag - 1, the first lag of them filling the
@@ -4829,29 +4542,6 @@ class Csa2Kernel:
                     )
 
     # ------------------------------------------------------------- call
-    def prepare_verify_rope(self) -> None:
-        """Stage the verify RoPE rows in token order before the first step."""
-        refs = self.refs
-        if self.transpose_rope:
-            tokens = self.params.num_tokens
-            width = pl.cdiv(tokens, NUM_LANES) * NUM_LANES
-            tile = jnp.pad(
-                refs.cos_sin[...],
-                ((0, NUM_LANES - ROPE_DIM), (0, width - tokens)),
-            )
-            if not self.expand_rope:
-                refs.rope_ring[...] = tile.T[:tokens, :ROPE_DIM]
-                return
-            rows = tile.T[:tokens, :]
-        elif self.expand_rope:
-            rows = jnp.pad(
-                refs.cos_sin[...], ((0, 0), (0, NUM_LANES - ROPE_DIM))
-            )
-        else:
-            return
-        cos, sin = rope_lanes(rows, jnp.zeros(rows.shape, jnp.int32))
-        refs.rope_ring[...] = jnp.concatenate([cos, sin], axis=0)
-
     def initialize(self) -> None:
         refs, group = self.refs, self.params.group
         if not self.params.is_verify:
@@ -4892,9 +4582,7 @@ class Csa2Kernel:
 
         meta = refs.swa_cache_meta
         # Preserve the row counts of every window already in flight.
-        primed = (
-            self.chunk_lead if self.join_verify_dmas else int(self.stream_swa)
-        )
+        primed = self.chunk_lead if self.stream_swa else 0
         for s in range(primed, self.swa_ring_slots):
             meta[META_DMA_COUNT_BASE + s] = 0
         if self.caches_swa and not self.stream_swa:
@@ -4919,7 +4607,14 @@ class Csa2Kernel:
         if self.has_main:
             refs.flags[...] = jnp.zeros(refs.flags.shape, refs.flags.dtype)
         if self.params.is_verify:
-            self.prepare_verify_rope()
+            if self.transpose_rope:
+                tokens = self.params.num_tokens
+                width = pl.cdiv(tokens, NUM_LANES) * NUM_LANES
+                tile = jnp.pad(
+                    refs.cos_sin[...],
+                    ((0, NUM_LANES - ROPE_DIM), (0, width - tokens)),
+                )
+                refs.rope_ring[...] = tile.T[:tokens, :ROPE_DIM]
             # Read the complete sink vector in one operation instead of
             # materializing one scalar broadcast per attention head.
             heads = self.params.num_heads
@@ -4951,7 +4646,7 @@ class Csa2Kernel:
         if self.stream_swa:
             pl.when(self.end_real > 0)(self.start_first_window)
         num_steps = 0 if self.is_paged else self.schedule.build()
-        if self.join_verify_dmas:
+        if self.stream_swa:
             # The schedule alone determines these reads. Queue them before
             # padding writes and overlap them with sink and RoPE setup.
             self.last_real = num_steps - 1
@@ -4990,77 +4685,13 @@ class Csa2Kernel:
             @pl.when(num_steps > 0)
             def _run_steps():
                 self.initialize()
-                if self.short_run:
-                    self.short_verify(num_steps)
-                else:
-                    self.stream(num_steps)
+                self.stream(num_steps)
                 if self.has_main:
                     self.recompute(num_steps)
 
         @pl.when(writes_pad)
         def _wait_pad():
             pl.loop(0, num_pad)(lambda index: self.padding_copy(index).wait())
-
-
-def ref_fields(params: Csa2KernelParams) -> list[str]:
-    """The Csa2Refs fields the pallas_call passes, in order."""
-    has_main = params.main != MAIN_NONE
-    outputs = ["out"] + (
-        ["keys_out", "scales_out"] if params.writes_keys else []
-    )
-    is_paged = params.main == MAIN_PAGES
-    fields = [] if params.is_verify else ["first_token"]
-    fields += ["cu_q_lens", "kv_lens"]
-    if params.is_verify and has_main:
-        fields.append("counts")
-    fields += ["windows"] if params.has_windows else []
-    fields += ["routes"] if params.has_modes else []
-    fields += ["sink", "q", "cos_sin", "swa_cache", "swa_table"]
-    if has_main:
-        fields += ["records", "scales"]
-    if is_paged:
-        fields += ["record_table", "bitmap"]
-    if params.has_previous:
-        fields += [f"previous_{name}" for name in outputs]
-    fields += outputs
-    fields += [
-        "q_ring",
-        "rope_ring",
-        "swa_ring",
-    ]
-    if params.layout == ONE_RUN or pairs_swa_of(params):
-        fields += ["swa_raw"]
-    fields += ["swa_cache_meta"]
-    fields += [
-        "table_ring",
-        "p_swa",
-        "inv_den",
-        "out_ring",
-        "zeros",
-        "steps",
-        "token_requests",
-        "token_positions",
-        "sink_rows",
-    ]
-    if has_main:
-        if not params.is_verify:
-            fields.append("sink_exp")
-        fields += [
-            "part_sum",
-            *([] if params.is_verify else ["anchors"]),
-            "flags",
-            "prev_flag",
-            "verify_keys" if params.is_verify else "keys_ring",
-            *([] if params.is_verify else ["scales_ring"]),
-            "p_main",
-        ]
-    if params.main in (MAIN_WORDS, MAIN_PAGES):
-        fields.append("words_ring")
-    if is_paged:
-        fields += ["bitmap_ring", "record_table_ring"]
-    if is_paged and params.writes_keys:
-        fields.append("token_scales")
-    return fields + ["sems"]
 
 
 def verify_first_copies(refs: Csa2Refs, params: Csa2KernelParams):
@@ -5081,57 +4712,33 @@ def verify_first_copies(refs: Csa2Refs, params: Csa2KernelParams):
 VERIFY_SCHEDULE_FIELDS = ("cu_q_lens", "kv_lens", "swa_table")
 
 
-def verify_prefetch_fields(main: str):
-    scalars = list(VERIFY_SCHEDULE_FIELDS)
-    vectors = ["sink", "cos_sin"]
-    if main == MAIN_WORDS:
-        scalars.append("counts")
-        vectors.append("scales")
-    return scalars, vectors
-
-
-def prefetch_verify(
-    names, refs, params: Csa2KernelParams
-) -> tuple[Csa2Refs, list]:
-    """Overlap the small SMEM and VMEM operands with the first Q and KV.
-
-    VMEM BlockSpecs would make the pipeline emitter wait on the entire
-    scale and RoPE tables before issuing even the request boundaries.
-    """
+def csa2_kernel(
+    *refs,
+    params: Csa2KernelParams,
+    names: tuple[str, ...],
+    prefetch: tuple[str, ...],
+) -> None:
     named = dict(zip(names, refs[: len(names)], strict=True))
-    *buffers, sems = refs[len(names) :]
-    scalars, vectors = verify_prefetch_fields(params.main)
-    copies = []
-    for i, (name, dest) in enumerate(
-        zip(scalars + vectors, buffers, strict=True)
-    ):
-        copy = pltpu.make_async_copy(named[name], dest, sems.at[i])
-        copy.start()
-        copies.append(copy)
-        named[name] = dest
-    if params.main == MAIN_WORDS:
-        # Recompute runs only after the stream has drained, one token at
-        # a time, so it can reuse the first token's buffer.
-        named["keys_ring"] = named["verify_keys"][0]
-    kernel_refs = Csa2Refs(*(named.get(field) for field in Csa2Refs._fields))
-    for copy in verify_first_copies(kernel_refs, params):
-        copy.start()
-    schedule_inputs = len(VERIFY_SCHEDULE_FIELDS)
-    for copy in copies[:schedule_inputs]:
-        copy.wait()
-    return kernel_refs, copies[schedule_inputs:]
-
-
-def csa2_kernel(*refs, params: Csa2KernelParams) -> None:
-    names = ref_fields(params)
+    pending_inputs = []
     if params.is_verify:
-        kernel_refs, pending_inputs = prefetch_verify(names, refs, params)
-    else:
-        pending_inputs = ()
-        named = dict(zip(names, refs, strict=True))
-        kernel_refs = Csa2Refs(
-            *(named.get(field) for field in Csa2Refs._fields)
-        )
+        # BlockSpecs would wait for the whole scale and RoPE tables before
+        # even issuing the first Q and KV reads.
+        *buffers, sems = refs[len(names) :]
+        for i, (name, dest) in enumerate(zip(prefetch, buffers, strict=True)):
+            copy = pltpu.make_async_copy(named[name], dest, sems.at[i])
+            copy.start()
+            pending_inputs.append(copy)
+            named[name] = dest
+        if params.main == MAIN_WORDS:
+            # Replay runs after the stream drains and needs only one token.
+            named["keys_ring"] = named["verify_keys"][0]
+    kernel_refs = Csa2Refs(*(named.get(field) for field in Csa2Refs._fields))
+    if params.is_verify:
+        for copy in verify_first_copies(kernel_refs, params):
+            copy.start()
+        for copy in pending_inputs[: len(VERIFY_SCHEDULE_FIELDS)]:
+            copy.wait()
+        pending_inputs = pending_inputs[len(VERIFY_SCHEDULE_FIELDS) :]
     acc_tokens = params.group // 2 if is_2g_swa_of(params) else params.group
     accs = [
         pltpu.ACC(mxu)((params.num_heads, MXU_TILE), jnp.float32)
@@ -5149,9 +4756,8 @@ def csa2_kernel(*refs, params: Csa2KernelParams) -> None:
 
 def scratch_shapes(
     params: Csa2KernelParams, table_entries: int, record_entries: int
-) -> list:
-    """The kernel's scratch, in ref_fields order, on flat SWA and (with
-    pages) record block tables of table_entries and record_entries."""
+) -> dict:
+    """Name buffers at allocation so the kernel and launcher share one order."""
     group, heads = params.group, params.num_heads
     num_swa_tiles = tiles_per_step(params.layout, group)
     window = table_window(table_entries)
@@ -5192,99 +4798,88 @@ def scratch_shapes(
     # stay 16 KiB-aligned, eliminating TPU v7x VMEM_LOAD_SLOT_CONFLICT stalls.
     rope_align = max(NUM_LANES, 16384 // (rings.q_slots * WORD_BYTES))
     rope_lanes_aligned = pl.cdiv(rope_lanes_count, rope_align) * rope_align
-    if expand_verify_rope(params):
-        rope_shape = (2 * params.num_tokens, NUM_LANES)
-    elif params.is_verify:
+    if params.is_verify:
         rope_shape = (params.num_tokens, ROPE_DIM)
     else:
         rope_shape = (rings.q_slots, 1, rope_lanes_aligned)
-    shapes = [
-        pltpu.VMEM(q_ring_shape, jnp.bfloat16),
-        pltpu.VMEM(rope_shape, jnp.float32),
-        pltpu.VMEM(
+    shapes = dict(
+        q_ring=pltpu.VMEM(q_ring_shape, jnp.bfloat16),
+        rope_ring=pltpu.VMEM(rope_shape, jnp.float32),
+        swa_ring=pltpu.VMEM(
             (rings.swa_slots * swa_ring_tiles * TILE_ROWS, HEAD_DIM),
             jnp.bfloat16,
         ),
-    ]
-    if params.is_verify:
-        shapes.append(
-            pltpu.VMEM(
-                (rings.swa_slots * TILE_ROWS * 2, RECORD_WORDS), jnp.int32
-            )
-        )
-    elif params.layout == ONE_RUN:
-        shapes.append(
-            pltpu.VMEM((rings.swa_slots * TILE_ROWS, HEAD_DIM), jnp.bfloat16)
-        )
-    elif pairs_swa:
-        shapes.append(
-            pltpu.VMEM(
-                (rings.swa_slots * num_swa_tiles * CHUNK_ROWS, HEAD_DIM),
-                jnp.bfloat16,
-            )
-        )
-    shapes.append(pltpu.SMEM((SWA_CACHE_META_WORDS,), jnp.int32))
-    p_swa_cols = (
-        NUM_LANES if pairs_swa or keep_folded_swa(params) else TILE_ROWS
     )
+    if params.is_verify:
+        shapes["swa_raw"] = pltpu.VMEM(
+            (rings.swa_slots * TILE_ROWS * 2, RECORD_WORDS), jnp.int32
+        )
+    elif params.layout == ONE_RUN or pairs_swa:
+        rows = num_swa_tiles * CHUNK_ROWS if pairs_swa else TILE_ROWS
+        shapes["swa_raw"] = pltpu.VMEM(
+            (rings.swa_slots * rows, HEAD_DIM), jnp.bfloat16
+        )
+    shapes["swa_cache_meta"] = pltpu.SMEM((SWA_CACHE_META_WORDS,), jnp.int32)
+    p_swa_cols = NUM_LANES if pairs_swa else TILE_ROWS
     table_ring_size = (
         1 if params.caches_full_table else TABLE_SLOTS * num_swa_tiles * window
     )
-    shapes += [
-        pltpu.SMEM((table_ring_size,), jnp.int32),
-        pltpu.VMEM((2, group + 1, heads, p_swa_cols), jnp.bfloat16),
-        row_lanes,
-        pltpu.VMEM(out_ring_shape, jnp.bfloat16),
-        pltpu.VMEM(zeros_shape, jnp.bfloat16),
-        pltpu.SMEM((steps * STEP_WORDS,), jnp.int32),
-        token_table,
-        token_table,
-        pltpu.VMEM((heads, NUM_LANES), jnp.float32),
-    ]
+    shapes.update(
+        table_ring=pltpu.SMEM((table_ring_size,), jnp.int32),
+        p_swa=pltpu.VMEM((2, group + 1, heads, p_swa_cols), jnp.bfloat16),
+        inv_den=row_lanes,
+        out_ring=pltpu.VMEM(out_ring_shape, jnp.bfloat16),
+        zeros=pltpu.VMEM(zeros_shape, jnp.bfloat16),
+        steps=pltpu.SMEM((steps * STEP_WORDS,), jnp.int32),
+        token_requests=token_table,
+        token_positions=token_table,
+        sink_rows=pltpu.VMEM((heads, NUM_LANES), jnp.float32),
+    )
     if params.main != MAIN_NONE:
         flag_blocks = pl.cdiv(-(-steps // NUM_SUBLANES), 4) * 4
+        if not params.is_verify:
+            shapes["sink_exp"] = pltpu.VMEM((2, heads, NUM_LANES), jnp.float32)
+        shapes["part_sum"] = row_lanes
+        if not params.is_verify:
+            shapes["anchors"] = row_lanes
+        shapes["flags"] = pltpu.VMEM(
+            (flag_blocks, NUM_SUBLANES, NUM_LANES), jnp.float32
+        )
+        shapes["prev_flag"] = pltpu.VMEM(
+            (4 * NUM_SUBLANES, NUM_LANES), jnp.float32
+        )
         if params.is_verify:
-            keys = tuple(
+            shapes["verify_keys"] = tuple(
                 pltpu.VMEM(
                     (VERIFY_KEY_SLOTS, RECORD_SLOTS, HEAD_DIM), FP8_DTYPE
                 )
                 for _ in range(group)
             )
         else:
-            keys = pltpu.VMEM((KEY_SLOTS, record_rows, HEAD_DIM), FP8_DTYPE)
-            shapes.append(pltpu.VMEM((2, heads, NUM_LANES), jnp.float32))
-        shapes += [
-            row_lanes,
-            *([] if params.is_verify else [row_lanes]),
-            pltpu.VMEM(
-                (flag_blocks, NUM_SUBLANES, NUM_LANES),
-                jnp.float32,
-            ),
-            pltpu.VMEM((4 * NUM_SUBLANES, NUM_LANES), jnp.float32),
-            keys,
-            *(
-                []
-                if params.is_verify
-                else [pltpu.VMEM((KEY_SLOTS, 1, record_rows), jnp.float32)]
-            ),
-            pltpu.VMEM((2, group, heads, HEAD_DIM), jnp.bfloat16),
-        ]
+            shapes["keys_ring"] = pltpu.VMEM(
+                (KEY_SLOTS, record_rows, HEAD_DIM), FP8_DTYPE
+            )
+            shapes["scales_ring"] = pltpu.VMEM(
+                (KEY_SLOTS, 1, record_rows), jnp.float32
+            )
+        shapes["p_main"] = pltpu.VMEM((2, group, heads, HEAD_DIM), jnp.bfloat16)
     if params.main in (MAIN_WORDS, MAIN_PAGES):
-        shapes.append(
-            pltpu.VMEM((KEY_SLOTS, record_rows, RECORD_WORDS), jnp.int32)
+        shapes["words_ring"] = pltpu.VMEM(
+            (KEY_SLOTS, record_rows, RECORD_WORDS), jnp.int32
         )
     if is_paged:
-        shapes += [
-            pltpu.VMEM((KEY_SLOTS * BITMAP_TILE_ROWS, NUM_LANES), jnp.int32),
-            pltpu.SMEM(
-                (TABLE_SLOTS * table_window(record_entries),), jnp.int32
-            ),
-        ]
-    if is_paged and params.writes_keys:
-        shapes.append(
-            pltpu.VMEM((KEY_SLOTS, 1, group * RECORD_SLOTS), jnp.float32)
+        shapes["bitmap_ring"] = pltpu.VMEM(
+            (KEY_SLOTS * BITMAP_TILE_ROWS, NUM_LANES), jnp.int32
         )
-    return shapes + [pltpu.SemaphoreType.DMA((NUM_SEMS, MAX_SLOTS))]
+        shapes["record_table_ring"] = pltpu.SMEM(
+            (TABLE_SLOTS * table_window(record_entries),), jnp.int32
+        )
+        if params.writes_keys:
+            shapes["token_scales"] = pltpu.VMEM(
+                (KEY_SLOTS, 1, group * RECORD_SLOTS), jnp.float32
+            )
+    shapes["sems"] = pltpu.SemaphoreType.DMA((NUM_SEMS, MAX_SLOTS))
+    return shapes
 
 
 def csa2_attention_pallas(
@@ -5357,86 +4952,87 @@ def csa2_attention_pallas(
         has_swa_pages=swa_cache.shape[0] > 0,
     )
     out_shape = (q.shape[0] * q.shape[1], HEAD_DIM) if is_flat_q else q.shape
-    out_shapes = [jax.ShapeDtypeStruct(out_shape, q.dtype)]
+    out_shapes = {"out": jax.ShapeDtypeStruct(out_shape, q.dtype)}
     if params.writes_keys:
         rows = q.shape[0] * RECORD_SLOTS
-        out_shapes += [
-            jax.ShapeDtypeStruct((rows, HEAD_DIM), FP8_DTYPE),
-            jax.ShapeDtypeStruct((rows,), jnp.float32),
-        ]
-    q_in = q.reshape(-1, HEAD_DIM) if is_flat_q else q
-    swa_cache_in = swa_cache.reshape(
-        -1, RECORD_WORDS if params.is_verify else HEAD_DIM
-    )
-    records_in = (
-        records.reshape(-1, RECORD_WORDS)
-        if params.main == MAIN_PAGES
-        else records
-    )
-    previous_in = previous
-    if previous is not None and is_flat_q:
-        previous_in = (previous[0].reshape(-1, HEAD_DIM), *previous[1:])
-    scalars = [] if params.is_verify else [first_token]
-    scalars += [cu_q_lens, kv_lens]
-    if params.is_verify and counts is not None:
-        scalars.append(counts)
+        out_shapes.update(
+            keys_out=jax.ShapeDtypeStruct((rows, HEAD_DIM), FP8_DTYPE),
+            scales_out=jax.ShapeDtypeStruct((rows,), jnp.float32),
+        )
+
+    # Scalar prefetch operands precede the HBM inputs in the Pallas ABI.
+    inputs = {} if params.is_verify else {"first_token": first_token}
+    inputs.update(cu_q_lens=cu_q_lens, kv_lens=kv_lens)
+    if counts is not None:
+        inputs["counts"] = counts
     if params.has_windows:
-        scalars.append(windows)
+        inputs["windows"] = windows
     if params.has_modes:
-        scalars.append(routes)
-    inputs = [sink, q_in, cos_sin, swa_cache_in, swa_table]
-    if params.main != MAIN_NONE:
-        inputs += [records_in, scales]
+        inputs["routes"] = routes
+    scalar_prefetch = 0 if params.is_verify else len(inputs)
+    inputs.update(
+        sink=sink,
+        q=q.reshape(out_shape),
+        cos_sin=cos_sin,
+        swa_cache=swa_cache.reshape(
+            -1, RECORD_WORDS if params.is_verify else HEAD_DIM
+        ),
+        swa_table=swa_table,
+    )
+    record_entries = 0
     if params.main == MAIN_PAGES:
-        inputs += list(paged)
-    if params.has_previous:
-        inputs += list(previous_in)
+        records = records.reshape(-1, RECORD_WORDS)
+    if params.main != MAIN_NONE:
+        inputs.update(records=records, scales=scales)
+    if params.main == MAIN_PAGES:
+        inputs.update(record_table=paged.block_table, bitmap=paged.bitmap)
+        record_entries = paged.block_table.shape[0]
     aliases = {}
     if params.has_previous:
-        first_previous = len(scalars) + len(inputs) - len(previous_in)
-        aliases = {first_previous + i: i for i in range(len(previous_in))}
-    record_entries = (
-        paged.block_table.shape[0] if params.main == MAIN_PAGES else 0
-    )
+        aliases = {len(inputs) + i: i for i in range(len(previous))}
+        for name, value in zip(out_shapes, previous, strict=True):
+            inputs[f"previous_{name}"] = value.reshape(out_shapes[name].shape)
+
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     scratch = scratch_shapes(params, swa_table.shape[0], record_entries)
+    names = (*inputs, *out_shapes, *scratch)
+    buffers = list(scratch.values())
+    prefetch = ()
     if params.is_verify:
-        scalar_prefetch = 0
-        in_specs = [hbm] * (len(scalars) + len(inputs))
-        fields = ref_fields(params)
-        operands = dict(
-            zip(fields[: len(in_specs)], scalars + inputs, strict=True)
-        )
-        scalar_names, vector_names = verify_prefetch_fields(params.main)
-        for space, names in (
-            (pltpu.SMEM, scalar_names),
-            (pltpu.VMEM, vector_names),
-        ):
-            for name in names:
-                operand = operands[name]
-                scratch.append(space(operand.shape, operand.dtype))
-        scratch.append(
-            pltpu.SemaphoreType.DMA((len(scalar_names) + len(vector_names),))
-        )
+        in_specs = [hbm] * len(inputs)
+        scalars = VERIFY_SCHEDULE_FIELDS
+        vectors = ("sink", "cos_sin")
+        if params.main == MAIN_WORDS:
+            scalars += ("counts",)
+            vectors += ("scales",)
+        prefetch = scalars + vectors
+        for name in prefetch:
+            space = pltpu.SMEM if name in scalars else pltpu.VMEM
+            buffers.append(space(inputs[name].shape, inputs[name].dtype))
+        buffers.append(pltpu.SemaphoreType.DMA((len(prefetch),)))
     else:
-        scalar_prefetch = len(scalars)
-        in_specs = [smem, hbm, hbm, hbm, smem if caches_full_table else hbm]
-        in_specs += [hbm] * (len(inputs) - 5)
+        smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+        resident = {"sink", "swa_table"} if caches_full_table else {"sink"}
+        in_specs = [
+            smem if name in resident else hbm
+            for name in list(inputs)[scalar_prefetch:]
+        ]
     outputs = pl.pallas_call(
-        functools.partial(csa2_kernel, params=params),
+        functools.partial(
+            csa2_kernel, params=params, names=names, prefetch=prefetch
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=scalar_prefetch,
             grid=(1,),
             in_specs=in_specs,
             out_specs=[hbm] * len(out_shapes),
-            scratch_shapes=scratch,
+            scratch_shapes=buffers,
         ),
-        out_shape=out_shapes,
+        out_shape=list(out_shapes.values()),
         input_output_aliases=aliases,
         compiler_params=compiler_params(params),
         name="csa2_attention",
-    )(*scalars, *inputs)
+    )(*inputs.values())
     if is_flat_q:
         outputs = (outputs[0].reshape(q.shape), *outputs[1:])
     return tuple(outputs)

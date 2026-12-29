@@ -20,7 +20,11 @@ import numpy as np
 import pytest
 
 from flywheel_tpu.sparse_attention.csa2 import verify
-from flywheel_tpu.sparse_attention.csa2.kernels.swa_tiles import verify_swa_lanes
+from flywheel_tpu.sparse_attention.csa2.kernels.attention import (
+    DEN_HIGH,
+    denominator_in_range,
+)
+from flywheel_tpu.sparse_attention.csa2.kernels.swa_tiles import folded_swa_lanes
 from tests.sparse_attention.csa2_reference import (
     BASE_SWA_PAGE_SIZE,
     MAX_TOP_K,
@@ -57,7 +61,7 @@ def test_csa2_verify_folded_window():
     offsets = np.arange(BASE_SWA_PAGE_SIZE + 5)[:, None, None]
     widths = np.arange(SWA_WINDOW + 1)[None, :, None]
     lo = start + offsets
-    low, valid = verify_swa_lanes(
+    low, valid = folded_swa_lanes(
         start, jnp.asarray(lo), jnp.asarray(lo + widths)
     )
     selected = np.concatenate(
@@ -71,6 +75,8 @@ def compact_inputs(case: Csa2Case, floors):
     tokens = case.q.shape[0]
     page = BASE_SWA_PAGE_SIZE
     starts = case.cu_q_lens
+    if floors is None:
+        floors = (0,) * (len(starts) - 1)
     positions = token_positions(starts, case.kv_lens, tokens)
     metadata = np.zeros(
         (len(starts) - 1, 3 + (tokens + SWA_WINDOW + page - 1) // page),
@@ -126,25 +132,22 @@ def test_csa2_verify_replay_every_run(ratio):
 
 
 def check_verify_main(ratio, tokens, peak_tokens):
+    floors = None
     if tokens == 16:
         widths = (0, 3, 6) + (0,) * 13
         lengths = (0, 19, 1320) + (0,) * 13
-        floors = (0,) * 16
     elif tokens == 32:
         widths, lengths = STRADDLING_WIDTHS, STRADDLING_LENGTHS
-        floors = (0,) * len(widths)
     elif tokens == 64:
         # Only the initial partial run is live. All later prefetches must
         # contribute zero bytes even as the output padding is written.
         widths = (0, 0, 3) + (0,) * 13
         lengths = (0, 0, 1474) + (0,) * 13
-        floors = (0,) * 16
     elif tokens == 96:
         # Wrap the DMA rings and reach the last request of the second
         # page-table tile, with a partial last run and a padded suffix.
         widths = (6,) * 15 + (2,)
         lengths = tuple(1500 + 33 * i for i in range(16))
-        floors = (0,) * 16
     elif tokens == 192:
         # Split a request across the first two windows. Partial runs and
         # clipped windows then overwrite each slot with a different DMA size.
@@ -171,6 +174,19 @@ def check_verify_main(ratio, tokens, peak_tokens):
     )
     case = make_csa2_case(param)
     swa, starts, positions, rope, meta, bounds = compact_inputs(case, floors)
+
+    def window(layer):
+        return (
+            swa,
+            None,
+            starts,
+            positions,
+            jnp.asarray(layer.sink),
+            rope,
+            meta,
+            bounds,
+        )
+
     selection = case.selection
     used, _ = used_slots(case)
     ids = np.where(used, selection.topk_indices, -1)
@@ -186,14 +202,7 @@ def check_verify_main(ratio, tokens, peak_tokens):
         jnp.asarray(ids),
         jnp.asarray(selection.block_table),
         starts,
-        swa,
-        None,
-        starts,
-        positions,
-        jnp.asarray(case.sink),
-        rope,
-        meta,
-        bounds,
+        *window(case),
         param.page_records,
         BASE_SWA_PAGE_SIZE,
         ratio,
@@ -234,14 +243,7 @@ def check_verify_main(ratio, tokens, peak_tokens):
         jnp.asarray(later.q),
         words,
         scales,
-        swa,
-        None,
-        starts,
-        positions,
-        jnp.asarray(later.sink),
-        rope,
-        meta,
-        bounds,
+        *window(later),
         counts,
         BASE_SWA_PAGE_SIZE,
         ratio,
@@ -412,10 +414,21 @@ def test_csa2_verify_key_lifetime():
     )
 
 
+def test_csa2_verify_denominator_range():
+    den = jnp.array(
+        [0, 0.249, 0.25, 0.72, 1, DEN_HIGH, 2 * DEN_HIGH, jnp.inf, jnp.nan],
+        jnp.float32,
+    )
+    np.testing.assert_array_equal(
+        denominator_in_range(1.0 / den, verify_main=True),
+        [False, False, True, True, True, True, False, False, False],
+    )
+
+
 @pytest.mark.parametrize("tokens", [16, 96])
 @pytest.mark.parametrize("mode", ["record_peak", "low_keys", "infinite_sink"])
 def test_csa2_verify_recompute(tokens, mode):
-    """Check both ends of the exponent range in both verify schedules."""
+    """Check both ends of the exponent range for two bucket sizes."""
     heads, dim = 64, 512
     width = verify.VERIFY_WIDTH
     batch = (tokens + width - 1) // width
@@ -426,8 +439,7 @@ def test_csa2_verify_recompute(tokens, mode):
     # Head 9 * lane selects a distinct head tile and sublane per overflow.
     peaks = np.zeros((tokens, heads), dtype=bool)
     if tokens == 16:
-        # Replay scores from both sides of the SWA wait, including a
-        # partial last run whose only live tokens precede the wait.
+        # Replay both full and partial runs in a small bucket.
         rows = (0, 1, 2, 3, 4, 5, 12, 13)
     else:
         # Cover every flag slot once across two flag blocks.
@@ -492,7 +504,7 @@ def test_csa2_verify_recompute(tokens, mode):
         (16, (6, 0, 6, 1), (134, 0, 8194, 130)),
         # A four-page window cut on both ends, then a single valid token.
         (16, (6, 1, 6, 1), (196, 1, 192, 130)),
-        # Fill every short-run output slot, with just one live P row each.
+        # Wrap the output ring with one live query per request.
         (16, (1,) * 16, (1, 64, 128, 129, 191, 192, 193, 257) * 2),
         (32, STRADDLING_WIDTHS, STRADDLING_LENGTHS),
         (48, (0, 6, 0, 0), (0, 255, 0, 0)),
@@ -583,13 +595,10 @@ def check_verify_swa(tokens, widths, lengths, floors):
         compress_ratio=0,
     )
     case = make_csa2_case(param)
-    swa, starts, positions, rope, meta, bounds = compact_inputs(
-        case, (0,) * len(widths) if floors is None else floors
-    )
+    swa, starts, positions, rope, meta, bounds = compact_inputs(case, floors)
 
-    def attend(starts):
-        return verify.attend_swa(
-            jnp.asarray(case.q),
+    def attend(starts, non_causal=False):
+        window = (
             swa,
             None,
             starts,
@@ -598,27 +607,17 @@ def check_verify_swa(tokens, widths, lengths, floors):
             rope,
             meta,
             bounds,
+        )
+        return verify.attend_swa(
+            jnp.asarray(case.q),
+            *window,
             BASE_SWA_PAGE_SIZE,
             SM_SCALE,
-            False,
-            6,
+            non_causal,
+            verify.VERIFY_WIDTH,
         )
 
     check_output(case, attend(starts), round_to_output(csa2_reference(case)))
     assert not np.asarray(attend(jnp.zeros_like(starts))).any()
     with pytest.raises(ValueError, match="causal K5"):
-        verify.attend_swa(
-            jnp.asarray(case.q),
-            swa,
-            None,
-            starts,
-            positions,
-            jnp.asarray(case.sink),
-            rope,
-            meta,
-            bounds,
-            BASE_SWA_PAGE_SIZE,
-            SM_SCALE,
-            True,
-            6,
-        )
+        attend(starts, non_causal=True)
