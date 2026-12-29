@@ -56,7 +56,6 @@ from flywheel_tpu.sparse_attention.dsa.kernels.masked_dense import (
 from flywheel_tpu.sparse_attention.dsa.kernels.union_attention import (
     HEADER_FIRST_UNION,
     HEADER_LAST_UNION,
-    HEADER_NUM_REAL,
     HEADER_ROW,
     HEADER_WORDS,
     ROW_FIRST_ROW,
@@ -150,8 +149,7 @@ def union_scratch_shapes(
     max_seqlen_k: int,
     num_index_buffers: int = NUM_INDEX_BUFFERS,
 ) -> tuple[tuple[int, ...], ...]:
-    """The shapes of the union kernel's int32 VMEM scratch, in UnionRefs
-    order."""
+    """The int32 VMEM scratch shapes in union_kernel argument order."""
     lanes = pltpu.get_tpu_info().sparse_core.num_lanes
     unions_per_worker = pl.cdiv(num_unions, num_union_workers())
     return (
@@ -200,353 +198,6 @@ def union_index_buffers(*sizes: int) -> int:
     return 1
 
 
-class UnionRefs(NamedTuple):
-    """The union kernel's operands, outputs and scratch."""
-
-    indices_hbm: jax.Array
-    previous_indices_hbm: jax.Array
-    unions_hbm: jax.Array
-    chunk_hbm: jax.Array
-    union_hbm: jax.Array
-    meta_hbm: jax.Array
-    bitmap_hbm: jax.Array
-    schedule_hbm: jax.Array
-    gather_row_hbm: jax.Array
-    union_row_vmem: jax.Array
-    index_vmem: jax.Array
-    bitmap_vmem: jax.Array
-    owner_vmem: jax.Array
-    union_vmem: jax.Array
-    meta_vmem: jax.Array
-    schedule_vmem: jax.Array
-    call_vmem: jax.Array
-    sems: jax.Array
-
-
-class UnionWorker:
-    """A worker's run of unions. A union's tokens mark each position they
-    select with the first of them that selects it, -(token + 1) in
-    owner_vmem; then token by token, a position's first selection gives it
-    the next union index, which replaces its mark. So a union lists its
-    positions in the order of their first selection, and no owner word is
-    read before its union writes it.
-
-    A token's slot is used as the gather reads it: its index in [0, the
-    token's position] and the slot not past that position. Its bitmap holds
-    the bit of each union index it selects (set_bitmap_bits).
-    """
-
-    def __init__(
-        self,
-        refs: UnionRefs,
-        *,
-        first_word: jax.Array,
-        first_union: jax.Array,
-        num_unions: jax.Array,
-        num_slots: int,
-        top_k: int,
-        num_slabs: int,
-        num_lanes: int,
-    ):
-        self.refs = refs
-        self.first_word = first_word
-        self.first_union = first_union
-        self.num_unions = num_unions
-        self.num_slots = num_slots
-        self.unions_per_worker = refs.union_row_vmem.shape[0] // UNION_WORDS
-        self.top_k = top_k
-        self.union_slots = refs.union_vmem.shape[0]
-        self.num_slabs = num_slabs
-        self.rows_per_token = refs.bitmap_vmem.shape[1]
-        self.lanes = num_lanes
-        self.num_vectors = top_k // num_lanes
-        self.num_index_buffers = refs.index_vmem.shape[0]
-        # Note (deepolar): on chips without MXU accumulators (v6e) a worker
-        # waits each of its copies right after it starts it. On jax 0.11.2 +
-        # libtpu 0.0.50, a v6e SparseCore with a union's copies in flight
-        # halted at random while the union attention loaded HBM. v7x keeps
-        # its copies in flight.
-        self.waits_each_copy = not pltpu.get_tpu_info().num_accumulators
-        self.lane = lax.broadcasted_iota(jnp.int32, (num_lanes,), 0)
-
-    def row_vector(self, local_union) -> jax.Array:
-        return self.refs.union_row_vmem[
-            pl.ds(local_union * UNION_WORDS, self.lanes)
-        ]
-
-    def union_row(self, local_union):
-        """(first token, tokens, first position) of the worker's union."""
-        row = self.row_vector(local_union)
-        return (
-            row[UNION_FIRST_TOKEN],
-            row[UNION_NUM_TOKENS],
-            row[UNION_FIRST_POSITION],
-        )
-
-    def index_copy(self, indices_hbm, row, buffer, token):
-        return pltpu.make_async_copy(
-            indices_hbm.at[row],
-            self.refs.index_vmem.at[buffer, token],
-            self.refs.sems.at[SEM_INDEX + buffer],
-        )
-
-    def index_copies(self, local_union, *, is_start: bool) -> None:
-        """Starts, or waits, the copies of the union's index rows: a token's
-        row from the indices, or from the previous indices before them."""
-        refs = self.refs
-        row = self.row_vector(local_union)
-        num_tokens = row[UNION_NUM_TOKENS]
-        buffer = lax.rem(local_union, self.num_index_buffers)
-
-        @pl.loop(0, num_tokens)
-        def _token(token):
-            wait = self.index_copy(refs.indices_hbm, 0, buffer, token).wait
-            if not is_start:
-                if not self.waits_each_copy:
-                    wait()
-                return
-            index_row = row[UNION_INDEX_ROW] + token
-            pl.when(index_row >= 0)(
-                self.index_copy(
-                    refs.indices_hbm, index_row, buffer, token
-                ).start
-            )
-            pl.when(index_row < 0)(
-                self.index_copy(
-                    refs.previous_indices_hbm,
-                    row[UNION_PREVIOUS_ROW] + token,
-                    buffer,
-                    token,
-                ).start
-            )
-            if self.waits_each_copy:
-                wait()
-
-    def bitmap_copy(self, token_row, slot):
-        rows = self.rows_per_token
-        return pltpu.make_async_copy(
-            self.refs.bitmap_vmem.at[slot],
-            self.refs.bitmap_hbm.at[pl.ds(token_row * rows, rows)],
-            self.refs.sems.at[SEM_BITMAP + slot],
-        )
-
-    def union_copy(self, local_union, page):
-        first_slot = (self.first_union + local_union) * self.union_slots
-        return pltpu.make_async_copy(
-            self.refs.union_vmem.at[pl.ds(page * UNION_PAGE, UNION_PAGE)],
-            self.refs.union_hbm.at[
-                pl.ds(first_slot + page * UNION_PAGE, UNION_PAGE)
-            ],
-            self.refs.sems.at[SEM_UNION],
-        )
-
-    def selected(self, buffer, token, vector, position):
-        """(index, is_used) of a vector of the token's slots; an unused
-        slot's index reads as 0."""
-        index = self.refs.index_vmem[
-            buffer, token, pl.ds(vector * self.lanes, self.lanes)
-        ]
-        slot = vector * self.lanes + self.lane
-        is_used = (index >= 0) & (index <= position) & (slot <= position)
-        return jnp.where(is_used, index, 0), is_used
-
-    def mark_owners(self, buffer, num_tokens, first_position):
-        """Each selected position's mark: the union's last token marks
-        first, so the first token that selects it marks it last."""
-
-        @pl.loop(0, num_tokens)
-        def _token(step):
-            token = num_tokens - 1 - step
-            mark = jnp.full((self.lanes,), -1 - token, jnp.int32)
-
-            @plsc.parallel_loop(0, self.num_vectors, unroll=UNION_UNROLL)
-            def _vector(vector):
-                index, is_used = self.selected(
-                    buffer, token, vector, first_position + token
-                )
-                plsc.store_scatter(
-                    self.refs.owner_vmem, [index], mark, mask=is_used
-                )
-
-    def assign_union_indices(self, buffer, token, position, size, slot):
-        """The token's first selections take union indices from size on, and
-        its bitmap goes to bitmap_vmem's slot; returns the union's new size.
-        A token's used indices are distinct, so its vectors touch distinct
-        owner words."""
-        refs = self.refs
-        clear_bitmap(refs.bitmap_vmem, slot, self.num_slabs, self.lanes)
-
-        def _vector(vector, size):
-            index, is_used = self.selected(buffer, token, vector, position)
-            owner = plsc.load_gather(refs.owner_vmem, [index])
-            is_first = is_used & (owner == -1 - token)
-            union_index = size + plsc.cumsum(is_first.astype(jnp.int32)) - 1
-            plsc.store_scatter(
-                refs.owner_vmem, [index], union_index, mask=is_first
-            )
-            plsc.store_compressed(
-                refs.union_vmem.at[pl.ds(size, self.lanes)],
-                index,
-                mask=is_first,
-            )
-            member = jnp.where(is_first, union_index, owner)
-            set_bitmap_bits(refs.bitmap_vmem.at[slot], member, is_used)
-            return size + plsc.all_reduce_population_count(is_first)[0]
-
-        return plsc.parallel_loop(
-            0, self.num_vectors, unroll=UNION_UNROLL, carry=size
-        )(_vector)
-
-    def unite(self, local_union, buffer, num_issued):
-        """The union's positions and its tokens' bitmaps, each token's
-        leaving as it is done; returns (union size, bitmaps issued)."""
-        first_token, num_tokens, first_position = self.union_row(local_union)
-
-        def _token(token, carry):
-            size, num_issued = carry
-            slot = lax.rem(num_issued, NUM_TOKEN_BITMAPS)
-            if not self.waits_each_copy:
-                pl.when(num_issued >= NUM_TOKEN_BITMAPS)(
-                    self.bitmap_copy(first_token, slot).wait
-                )
-            size = self.assign_union_indices(
-                buffer, token, first_position + token, size, slot
-            )
-            copy = self.bitmap_copy(first_token + token, slot)
-            copy.start()
-            if self.waits_each_copy:
-                copy.wait()
-            return size, num_issued + 1
-
-        return lax.fori_loop(0, num_tokens, _token, (jnp.int32(0), num_issued))
-
-    def finish_union(self, local_union, size):
-        """UNUSED_INDEX after the union's positions, their copy out and the
-        union's metadata row: the gather fills its size's slots, each one's
-        position at most its last token's; returns the pages in flight."""
-        refs = self.refs
-        unused = jnp.full((self.lanes,), UNUSED_INDEX, jnp.int32)
-        for slot in range(0, UNION_FILL_SLOTS, self.lanes):
-            refs.union_vmem[pl.ds(size + slot, self.lanes)] = unused
-        num_pages = (size + UNION_FILL_SLOTS + UNION_PAGE - 1) // UNION_PAGE
-
-        @pl.loop(0, num_pages)
-        def _page(page):
-            copy = self.union_copy(local_union, page)
-            copy.start()
-            if self.waits_each_copy:
-                copy.wait()
-
-        row = self.row_vector(local_union)
-        num_tokens = row[UNION_NUM_TOKENS]
-        last_position = jnp.where(
-            num_tokens > 0, row[UNION_FIRST_POSITION] + num_tokens - 1, -1
-        )
-        meta = meta_vector(
-            self.lane, row[UNION_TABLE_OFFSET], last_position, size
-        )
-        union = self.first_union + local_union
-        schedule = lane_vector(
-            self.lane,
-            {
-                ROW_FIRST_TOKEN: row[UNION_FIRST_TOKEN],
-                ROW_NUM_TOKENS: num_tokens,
-                ROW_SIZE: size,
-                ROW_FIRST_ROW: union * self.union_slots,
-                ROW_NUM_PERIODS: union_periods(num_tokens, size),
-                ROW_NEXT_UNION: jnp.where(
-                    union + 1 < self.num_unions, union + 1, self.num_slots
-                ),
-            },
-        )
-        for word in range(0, META_WORDS, self.lanes):
-            refs.meta_vmem[local_union, pl.ds(word, self.lanes)] = (
-                meta if word == 0 else jnp.zeros_like(meta)
-            )
-        for word in range(0, ROW_WORDS, self.lanes):
-            refs.schedule_vmem[local_union, pl.ds(word, self.lanes)] = (
-                schedule if word == 0 else jnp.zeros_like(schedule)
-            )
-        return num_pages
-
-    def wait_union(self, num_pages):
-        if self.waits_each_copy:
-            return
-
-        @pl.loop(0, num_pages)
-        def _page(page):
-            self.union_copy(0, page).wait()
-
-    def load_rows(self) -> None:
-        """Loads the union rows from the worker's first on."""
-        refs = self.refs
-        pltpu.sync_copy(
-            refs.unions_hbm.at[
-                pl.ds(
-                    self.first_word + self.first_union * UNION_WORDS,
-                    refs.union_row_vmem.shape[0],
-                )
-            ],
-            refs.union_row_vmem,
-        )
-
-    def run_union(self, num_local, local_union, carry):
-        num_issued, num_pages = carry
-        _, num_tokens, first_position = self.union_row(local_union)
-        buffer = lax.rem(local_union, self.num_index_buffers)
-        start_next = functools.partial(
-            pl.when(local_union + 1 < num_local),
-            functools.partial(
-                self.index_copies, local_union + 1, is_start=True
-            ),
-        )
-        if self.num_index_buffers > 1:
-            start_next()
-        self.index_copies(local_union, is_start=False)
-        self.mark_owners(buffer, num_tokens, first_position)
-        # Note (david): the union stage is free once the union before's
-        # pages have left; they leave while this union marks.
-        self.wait_union(num_pages)
-        size, num_issued = self.unite(local_union, buffer, num_issued)
-        if self.num_index_buffers == 1:
-            start_next()
-        return num_issued, self.finish_union(local_union, size)
-
-    def run(self, num_local) -> None:
-        """Unites the worker's first num_local unions and stores their
-        metadata and schedule rows."""
-        self.index_copies(0, is_start=True)
-        num_issued, num_pages = lax.fori_loop(
-            0,
-            num_local,
-            functools.partial(self.run_union, num_local),
-            (jnp.int32(0), jnp.int32(0)),
-        )
-        self.wait_union(num_pages)
-        if not self.waits_each_copy:
-            wait_last_copies(
-                num_issued,
-                NUM_TOKEN_BITMAPS,
-                lambda issued: self.bitmap_copy(
-                    0, lax.rem(issued, NUM_TOKEN_BITMAPS)
-                ).wait(),
-            )
-
-        @pl.loop(0, num_local)
-        def _store(local_union):
-            union = self.first_union + local_union
-            pltpu.sync_copy(
-                self.refs.meta_vmem.at[local_union],
-                self.refs.meta_hbm.at[union],
-            )
-            pltpu.sync_copy(
-                self.refs.schedule_vmem.at[local_union],
-                self.refs.schedule_hbm.at[
-                    HEADER_ROW + 1 + union, pl.ds(0, ROW_WORDS)
-                ],
-            )
-
-
 def lane_vector(lane: jax.Array, words: dict[int, jax.Array]) -> jax.Array:
     """A vector of the given words at their lanes, zeros elsewhere."""
     vector = jnp.zeros_like(lane)
@@ -573,99 +224,354 @@ def meta_vector(
     )
 
 
-def read_row_word(
-    refs: UnionRefs, row_hbm: jax.Array, lane: int, num_lanes: int
-) -> jax.Array:
-    """The lane of a row of UNION_WORDS words in HBM."""
-    pltpu.sync_copy(row_hbm, refs.union_row_vmem.at[pl.ds(0, UNION_WORDS)])
-    return refs.union_row_vmem[pl.ds(0, num_lanes)][lane]
-
-
-def store_call_rows(
-    refs: UnionRefs,
-    num_unions: jax.Array,
-    *,
-    num_slots: int,
-    num_real: int,
-    lane: jax.Array,
-) -> None:
-    """The schedule's header and the gather's chunk row of the call's
-    num_unions unions out of num_slots: the gather skips the slots past
-    them."""
-    rows = {
-        CALL_SCHEDULE_HEADER: {
-            HEADER_FIRST_UNION: jnp.where(num_unions > 0, 0, num_slots),
-            HEADER_LAST_UNION: num_unions - 1,
-            HEADER_NUM_REAL: jnp.int32(num_real),
-        },
-        CALL_GATHER_ROW: {CHUNK_EMPTY_TOKENS: num_slots - num_unions},
-    }
-    num_lanes = lane.shape[0]
-    for row, words in rows.items():
-        vector = lane_vector(lane, words)
-        for word in range(0, UNION_WORDS, num_lanes):
-            refs.call_vmem[row, pl.ds(word, num_lanes)] = (
-                vector if word == 0 else jnp.zeros_like(vector)
-            )
-    pltpu.sync_copy(
-        refs.call_vmem.at[CALL_SCHEDULE_HEADER],
-        refs.schedule_hbm.at[HEADER_ROW, pl.ds(0, HEADER_WORDS)],
-    )
-    pltpu.sync_copy(
-        refs.call_vmem.at[CALL_GATHER_ROW, pl.ds(0, CHUNK_WORDS)],
-        refs.gather_row_hbm,
-    )
-
-
 def union_kernel(
-    *refs: jax.Array,
+    indices_hbm: jax.Array,
+    previous_indices_hbm: jax.Array,
+    unions_hbm: jax.Array,
+    chunk_hbm: jax.Array,
+    union_hbm: jax.Array,
+    meta_hbm: jax.Array,
+    bitmap_hbm: jax.Array,
+    schedule_hbm: jax.Array,
+    gather_row_hbm: jax.Array,
+    union_row_vmem: jax.Array,
+    index_vmem: jax.Array,
+    bitmap_vmem: jax.Array,
+    owner_vmem: jax.Array,
+    union_vmem: jax.Array,
+    meta_vmem: jax.Array,
+    schedule_vmem: jax.Array,
+    call_vmem: jax.Array,
+    sems: jax.Array,
+    *,
     top_k: int,
     num_slabs: int,
     num_slots: int,
-    num_real: int,
     num_subcores: int,
     num_lanes: int,
 ) -> None:
-    """The workers split the chunk's first unions, as many as its count row
-    names, into even runs; each unites its run and stores the run's
-    metadata and schedule rows, and the first worker the call rows."""
-    refs = UnionRefs(*refs)
+    """Split the chunk's unions evenly across workers and store their rows.
+
+    Each selected position is marked with -(token + 1) for the first token
+    that selects it. Walk the tokens in order and replace each mark with a
+    union index on its first visit. This preserves selection order and never
+    reads owner_vmem before writing it.
+
+    A token's slot is used as the gather reads it: its index in [0, the
+    token's position] and the slot not past that position. Its bitmap holds
+    the bit of each union index it selects (set_bitmap_bits).
+    """
+
+    def read_row_word(row_hbm, word):
+        pltpu.sync_copy(row_hbm, union_row_vmem.at[pl.ds(0, UNION_WORDS)])
+        return union_row_vmem[pl.ds(0, num_lanes)][word]
+
     num_workers = num_union_workers()
     worker = lax.axis_index("core") * num_subcores + lax.axis_index("subcore")
-    block_word = read_row_word(
-        refs, refs.chunk_hbm, CHUNK_BLOCK_WORD, num_lanes
-    )
+    block_word = read_row_word(chunk_hbm, CHUNK_BLOCK_WORD)
     num_unions = read_row_word(
-        refs,
-        refs.unions_hbm.at[pl.ds(block_word, UNION_WORDS)],
-        COUNT_UNIONS,
-        num_lanes,
+        unions_hbm.at[pl.ds(block_word, UNION_WORDS)], COUNT_UNIONS
     )
     lane = lax.broadcasted_iota(jnp.int32, (num_lanes,), 0)
-    pl.when(worker == 0)(
-        functools.partial(
-            store_call_rows,
-            refs,
-            num_unions,
-            num_slots=num_slots,
-            num_real=num_real,
-            lane=lane,
+
+    @pl.when(worker == 0)
+    def store_call_rows():
+        """The schedule's header and the gather's chunk row of the call's
+        num_unions unions out of num_slots: the gather skips the slots past
+        them."""
+        rows = {
+            CALL_SCHEDULE_HEADER: {
+                HEADER_FIRST_UNION: jnp.where(num_unions > 0, 0, num_slots),
+                HEADER_LAST_UNION: num_unions - 1,
+            },
+            CALL_GATHER_ROW: {CHUNK_EMPTY_TOKENS: num_slots - num_unions},
+        }
+        for row, words in rows.items():
+            vector = lane_vector(lane, words)
+            for word in range(0, UNION_WORDS, num_lanes):
+                call_vmem[row, pl.ds(word, num_lanes)] = (
+                    vector if word == 0 else jnp.zeros_like(vector)
+                )
+        pltpu.sync_copy(
+            call_vmem.at[CALL_SCHEDULE_HEADER],
+            schedule_hbm.at[HEADER_ROW, pl.ds(0, HEADER_WORDS)],
         )
-    )
+        pltpu.sync_copy(
+            call_vmem.at[CALL_GATHER_ROW, pl.ds(0, CHUNK_WORDS)],
+            gather_row_hbm,
+        )
+
     per_worker = (num_unions + num_workers - 1) // num_workers
-    union = UnionWorker(
-        refs,
-        first_word=block_word + UNION_WORDS,
-        first_union=worker * per_worker,
-        num_unions=num_unions,
-        num_slots=num_slots,
-        top_k=top_k,
-        num_slabs=num_slabs,
-        num_lanes=num_lanes,
-    )
-    union.load_rows()
-    num_local = jnp.clip(num_unions - worker * per_worker, 0, per_worker)
-    pl.when(num_local > 0)(functools.partial(union.run, num_local))
+    first_word = block_word + UNION_WORDS
+    first_union = worker * per_worker
+    union_slots = union_vmem.shape[0]
+    rows_per_token = bitmap_vmem.shape[1]
+    num_vectors = top_k // num_lanes
+    num_index_buffers = index_vmem.shape[0]
+    # Note (deepolar): on chips without MXU accumulators (v6e) a worker
+    # waits each of its copies right after it starts it. On jax 0.11.2 +
+    # libtpu 0.0.50, a v6e SparseCore with a union's copies in flight
+    # halted at random while the union attention loaded HBM. v7x keeps
+    # its copies in flight.
+    waits_each_copy = not pltpu.get_tpu_info().num_accumulators
+
+    def row_vector(local_union) -> jax.Array:
+        return union_row_vmem[pl.ds(local_union * UNION_WORDS, num_lanes)]
+
+    def union_row(local_union):
+        """(first token, tokens, first position) of the worker's union."""
+        row = row_vector(local_union)
+        return (
+            row[UNION_FIRST_TOKEN],
+            row[UNION_NUM_TOKENS],
+            row[UNION_FIRST_POSITION],
+        )
+
+    def index_copy(source, row, buffer, token):
+        return pltpu.make_async_copy(
+            source.at[row],
+            index_vmem.at[buffer, token],
+            sems.at[SEM_INDEX + buffer],
+        )
+
+    def index_copies(local_union, *, is_start: bool) -> None:
+        """Starts, or waits, the copies of the union's index rows: a token's
+        row from the indices, or from the previous indices before them."""
+        row = row_vector(local_union)
+        num_tokens = row[UNION_NUM_TOKENS]
+        buffer = lax.rem(local_union, num_index_buffers)
+
+        @pl.loop(0, num_tokens)
+        def _token(token):
+            if not is_start:
+                if not waits_each_copy:
+                    index_copy(indices_hbm, 0, buffer, token).wait()
+                return
+            index_row = row[UNION_INDEX_ROW] + token
+            pl.when(index_row >= 0)(
+                index_copy(indices_hbm, index_row, buffer, token).start
+            )
+            pl.when(index_row < 0)(
+                index_copy(
+                    previous_indices_hbm,
+                    row[UNION_PREVIOUS_ROW] + token,
+                    buffer,
+                    token,
+                ).start
+            )
+            if waits_each_copy:
+                index_copy(indices_hbm, 0, buffer, token).wait()
+
+    def bitmap_copy(token_row, slot):
+        rows = rows_per_token
+        return pltpu.make_async_copy(
+            bitmap_vmem.at[slot],
+            bitmap_hbm.at[pl.ds(token_row * rows, rows)],
+            sems.at[SEM_BITMAP + slot],
+        )
+
+    def union_copy(local_union, page):
+        first_slot = (first_union + local_union) * union_slots
+        return pltpu.make_async_copy(
+            union_vmem.at[pl.ds(page * UNION_PAGE, UNION_PAGE)],
+            union_hbm.at[pl.ds(first_slot + page * UNION_PAGE, UNION_PAGE)],
+            sems.at[SEM_UNION],
+        )
+
+    def selected(buffer, token, vector, position):
+        """(index, is_used) of a vector of the token's slots; an unused
+        slot's index reads as 0."""
+        index = index_vmem[buffer, token, pl.ds(vector * num_lanes, num_lanes)]
+        slot = vector * num_lanes + lane
+        is_used = (index >= 0) & (index <= position) & (slot <= position)
+        return jnp.where(is_used, index, 0), is_used
+
+    def mark_owners(buffer, num_tokens, first_position):
+        """Each selected position's mark: the union's last token marks
+        first, so the first token that selects it marks it last."""
+
+        @pl.loop(0, num_tokens)
+        def _token(step):
+            token = num_tokens - 1 - step
+            mark = jnp.full((num_lanes,), -1 - token, jnp.int32)
+
+            @plsc.parallel_loop(0, num_vectors, unroll=UNION_UNROLL)
+            def _vector(vector):
+                index, is_used = selected(
+                    buffer, token, vector, first_position + token
+                )
+                plsc.store_scatter(owner_vmem, [index], mark, mask=is_used)
+
+    def assign_union_indices(buffer, token, position, size, slot):
+        """The token's first selections take union indices from size on, and
+        its bitmap goes to bitmap_vmem's slot; returns the union's new size.
+        A token's used indices are distinct, so its vectors touch distinct
+        owner words."""
+        clear_bitmap(bitmap_vmem, slot, num_slabs, num_lanes)
+
+        def _vector(vector, size):
+            index, is_used = selected(buffer, token, vector, position)
+            owner = plsc.load_gather(owner_vmem, [index])
+            is_first = is_used & (owner == -1 - token)
+            union_index = size + plsc.cumsum(is_first.astype(jnp.int32)) - 1
+            plsc.store_scatter(owner_vmem, [index], union_index, mask=is_first)
+            plsc.store_compressed(
+                union_vmem.at[pl.ds(size, num_lanes)],
+                index,
+                mask=is_first,
+            )
+            member = jnp.where(is_first, union_index, owner)
+            set_bitmap_bits(bitmap_vmem.at[slot], member, is_used)
+            return size + plsc.all_reduce_population_count(is_first)[0]
+
+        return plsc.parallel_loop(
+            0, num_vectors, unroll=UNION_UNROLL, carry=size
+        )(_vector)
+
+    def unite(local_union, buffer, num_issued):
+        """The union's positions and its tokens' bitmaps, each token's
+        leaving as it is done; returns (union size, bitmaps issued)."""
+        first_token, num_tokens, first_position = union_row(local_union)
+
+        def _token(token, carry):
+            size, num_issued = carry
+            slot = lax.rem(num_issued, NUM_TOKEN_BITMAPS)
+            if not waits_each_copy:
+                pl.when(num_issued >= NUM_TOKEN_BITMAPS)(
+                    bitmap_copy(first_token, slot).wait
+                )
+            size = assign_union_indices(
+                buffer, token, first_position + token, size, slot
+            )
+            copy = bitmap_copy(first_token + token, slot)
+            copy.start()
+            if waits_each_copy:
+                copy.wait()
+            return size, num_issued + 1
+
+        return lax.fori_loop(0, num_tokens, _token, (jnp.int32(0), num_issued))
+
+    def finish_union(local_union, size):
+        """UNUSED_INDEX after the union's positions, their copy out and the
+        union's metadata row: the gather fills its size's slots, each one's
+        position at most its last token's; returns the pages in flight."""
+        unused = jnp.full((num_lanes,), UNUSED_INDEX, jnp.int32)
+        for slot in range(0, UNION_FILL_SLOTS, num_lanes):
+            union_vmem[pl.ds(size + slot, num_lanes)] = unused
+        num_pages = (size + UNION_FILL_SLOTS + UNION_PAGE - 1) // UNION_PAGE
+
+        @pl.loop(0, num_pages)
+        def _page(page):
+            copy = union_copy(local_union, page)
+            copy.start()
+            if waits_each_copy:
+                copy.wait()
+
+        row = row_vector(local_union)
+        num_tokens = row[UNION_NUM_TOKENS]
+        last_position = jnp.where(
+            num_tokens > 0, row[UNION_FIRST_POSITION] + num_tokens - 1, -1
+        )
+        meta = meta_vector(lane, row[UNION_TABLE_OFFSET], last_position, size)
+        union = first_union + local_union
+        schedule = lane_vector(
+            lane,
+            {
+                ROW_FIRST_TOKEN: row[UNION_FIRST_TOKEN],
+                ROW_NUM_TOKENS: num_tokens,
+                ROW_SIZE: size,
+                ROW_FIRST_ROW: union * union_slots,
+                ROW_NUM_PERIODS: union_periods(num_tokens, size),
+                ROW_NEXT_UNION: jnp.where(
+                    union + 1 < num_unions, union + 1, num_slots
+                ),
+            },
+        )
+        for word in range(0, META_WORDS, num_lanes):
+            meta_vmem[local_union, pl.ds(word, num_lanes)] = (
+                meta if word == 0 else jnp.zeros_like(meta)
+            )
+        for word in range(0, ROW_WORDS, num_lanes):
+            schedule_vmem[local_union, pl.ds(word, num_lanes)] = (
+                schedule if word == 0 else jnp.zeros_like(schedule)
+            )
+        return num_pages
+
+    def wait_union(num_pages):
+        if waits_each_copy:
+            return
+
+        @pl.loop(0, num_pages)
+        def _page(page):
+            union_copy(0, page).wait()
+
+    def load_rows() -> None:
+        """Loads the union rows from the worker's first on."""
+        pltpu.sync_copy(
+            unions_hbm.at[
+                pl.ds(
+                    first_word + first_union * UNION_WORDS,
+                    union_row_vmem.shape[0],
+                )
+            ],
+            union_row_vmem,
+        )
+
+    def run_union(local_union, carry):
+        num_issued, num_pages = carry
+        _, num_tokens, first_position = union_row(local_union)
+        buffer = lax.rem(local_union, num_index_buffers)
+        start_next = functools.partial(
+            pl.when(local_union + 1 < num_local),
+            functools.partial(index_copies, local_union + 1, is_start=True),
+        )
+        if num_index_buffers > 1:
+            start_next()
+        index_copies(local_union, is_start=False)
+        mark_owners(buffer, num_tokens, first_position)
+        # Note (david): the union stage is free once the union before's
+        # pages have left; they leave while this union marks.
+        wait_union(num_pages)
+        size, num_issued = unite(local_union, buffer, num_issued)
+        if num_index_buffers == 1:
+            start_next()
+        return num_issued, finish_union(local_union, size)
+
+    load_rows()
+    num_local = jnp.clip(num_unions - first_union, 0, per_worker)
+
+    @pl.when(num_local > 0)
+    def _unite():
+        """Unites the worker's first num_local unions and stores their
+        metadata and schedule rows."""
+        index_copies(0, is_start=True)
+        num_issued, num_pages = lax.fori_loop(
+            0,
+            num_local,
+            run_union,
+            (jnp.int32(0), jnp.int32(0)),
+        )
+        wait_union(num_pages)
+        if not waits_each_copy:
+            wait_last_copies(
+                num_issued,
+                NUM_TOKEN_BITMAPS,
+                lambda issued: bitmap_copy(
+                    0, lax.rem(issued, NUM_TOKEN_BITMAPS)
+                ).wait(),
+            )
+
+        @pl.loop(0, num_local)
+        def _store(local_union):
+            union = first_union + local_union
+            pltpu.sync_copy(
+                meta_vmem.at[local_union],
+                meta_hbm.at[union],
+            )
+            pltpu.sync_copy(
+                schedule_vmem.at[local_union],
+                schedule_hbm.at[HEADER_ROW + 1 + union, pl.ds(0, ROW_WORDS)],
+            )
 
 
 class UnionShape(NamedTuple):
@@ -712,7 +618,6 @@ def union_plan(
         top_k=top_k,
         num_slabs=shape.num_slabs,
         num_slots=shape.num_slots,
-        num_real=shape.num_tokens,
         num_subcores=sparse_core.num_subcores,
         num_lanes=sparse_core.num_lanes,
     )

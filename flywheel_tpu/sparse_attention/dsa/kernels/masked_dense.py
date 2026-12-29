@@ -142,37 +142,6 @@ class KernelParams(NamedTuple):
     has_previous_out: bool
 
 
-class KernelRefs(NamedTuple):
-    """The masked-dense kernel's operands, outputs and scratch."""
-
-    schedule: jax.Array
-    cu_q_lens: jax.Array
-    kv_lens: jax.Array
-    block_table: jax.Array
-    kv_scale: jax.Array
-    q_nope: jax.Array
-    q_pe_t: jax.Array
-    nope_cache: jax.Array
-    rope_cache: jax.Array
-    bitmap: jax.Array | None
-    previous_out: jax.Array | None
-    out: jax.Array
-    lse: jax.Array | None
-    nope_ring: jax.Array
-    rope_ring: jax.Array
-    keys: jax.Array
-    rope_words: jax.Array
-    query_buffer: jax.Array
-    q_pe_stage: jax.Array
-    out_stage: jax.Array
-    row_max: jax.Array
-    row_sum: jax.Array
-    accumulator: jax.Array
-    sems: jax.Array
-    bitmap_stage: jax.Array | None
-    lse_stage: jax.Array | None
-
-
 class QueryBlock(NamedTuple):
     """Scalars of one q block of the schedule."""
 
@@ -504,7 +473,82 @@ def selected_keys(
     return jnp.concatenate(tiles, axis=0) != 0
 
 
-class MaskedDenseKernel:
+def attend_kv_block(
+    query_buffer_ref,
+    keys_ref,
+    row_max_ref,
+    row_sum_ref,
+    accumulator_ref,
+    query_slot,
+    score_scale,
+    is_first,
+    row_groups: int,
+) -> None:
+    """Update online softmax and PV for one block, one group ahead on QK."""
+    _, block_q, num_heads, _ = query_buffer_ref.shape
+    block_kv = keys_ref.shape[0]
+    group_tokens = block_q // row_groups
+    group_rows = group_tokens * num_heads
+
+    def softmax(group):
+        rows = pl.ds(group * group_rows, group_rows)
+        tokens = pl.ds(group * group_tokens, group_tokens)
+        queries = query_buffer_ref[query_slot, tokens].reshape(
+            group_rows, KEY_ROW_DIM
+        )
+        scores = lax.dot_general(
+            queries,
+            keys_ref[...],
+            NT_DIM_NUMBERS,
+            preferred_element_type=jnp.float32,
+        )
+        scores = scores * score_scale
+        previous_max = jnp.where(is_first, NO_KEY_MAX, row_max_ref[rows])
+        row_max = jnp.maximum(
+            previous_max,
+            lane_broadcast(scores.max(axis=1, keepdims=True), NUM_LANES),
+        )
+        rescale = jnp.exp2(previous_max - row_max)
+        probabilities = jnp.exp2(scores - lane_broadcast(row_max, block_kv))
+        row_max_ref[rows] = row_max
+        previous_sum = jnp.where(is_first, 0.0, row_sum_ref[rows])
+        # Note (david): row_sum keeps a partial sum per lane, which the q
+        # block's finish adds up once.
+        row_sum_ref[rows] = rescale * previous_sum + lane_sums(probabilities)
+        return rows, probabilities.astype(PROBABILITY_DTYPE), rescale
+
+    def accumulate(rows, probabilities, rescale):
+        pv = jnp.dot(
+            probabilities,
+            keys_ref[:, pl.ds(0, LATENT_DIM)],
+            preferred_element_type=jnp.float32,
+        )
+        previous = jnp.where(is_first, 0.0, accumulator_ref[rows])
+        accumulator_ref[rows] = (
+            lane_broadcast(rescale, LATENT_DIM) * previous + pv
+        )
+
+    pending = softmax(0)
+    for group in range(1, row_groups):
+        current = softmax(group)
+        accumulate(*pending)
+        pending = current
+    accumulate(*pending)
+
+
+def dsa_masked_dense_kernel(
+    schedule_ref: jax.Array,
+    cu_q_lens_ref: jax.Array,
+    kv_lens_ref: jax.Array,
+    block_table_ref: jax.Array,
+    kv_scale_ref: jax.Array,
+    q_nope_ref: jax.Array,
+    q_pe_t_ref: jax.Array,
+    nope_cache_ref: jax.Array,
+    rope_cache_ref: jax.Array,
+    *buffers: jax.Array,
+    params: KernelParams,
+) -> None:
     """One masked-dense call: the schedule's items, (q block, kv block) pairs
     in q block order. Each item stages its kv block's keys from the split cache
     with its selection mask, then updates the q block's rows by online softmax,
@@ -513,42 +557,59 @@ class MaskedDenseKernel:
     Score rows are a q block's tokens times its heads, token-major (row
     t * H + h); scores are in log2 units.
     """
+    # Optional input and scratch buffers occur in matching pairs.
+    bitmap_ref = bitmap_stage_ref = None
+    lse_ref = lse_stage_ref = None
+    if params.bitmap_rows:
+        bitmap_ref, *buffers = buffers
+    if params.has_previous_out:
+        buffers = buffers[1:]  # Aliased to out_ref.
+    out_ref, *buffers = buffers
+    if params.return_lse:
+        lse_ref, *buffers, lse_stage_ref = buffers
+    if params.bitmap_rows:
+        *buffers, bitmap_stage_ref = buffers
+    (
+        nope_ring_ref,
+        rope_ring_ref,
+        keys_ref,
+        rope_words_ref,
+        query_buffer_ref,
+        q_pe_stage_ref,
+        out_stage_ref,
+        row_max_ref,
+        row_sum_ref,
+        accumulator_ref,
+        sems_ref,
+    ) = buffers
+    block_q, block_kv, row_groups = params.config
+    num_heads = params.num_heads
+    num_rows = block_q * num_heads
+    num_q_blocks = schedule_ref[2 * params.max_q_blocks]
+    num_items = schedule_ref[2 * params.max_q_blocks + 1]
+    kv_scale = kv_scale_ref[0]
+    # Note (david): K and V share the cache's kv_scale, so it folds into
+    # the score scale and the output normalization.
+    score_scale = kv_scale * params.sm_scale_log2
 
-    def __init__(self, params: KernelParams, refs: KernelRefs):
-        self.params = params
-        self.refs = refs
-        self.block_q, self.block_kv, self.row_groups = params.config
-        self.num_heads = params.num_heads
-        self.num_rows = self.block_q * self.num_heads
-        self.group_tokens = self.block_q // self.row_groups
-        self.group_rows = self.group_tokens * self.num_heads
-        self.num_q_blocks = refs.schedule[2 * params.max_q_blocks]
-        self.num_items = refs.schedule[2 * params.max_q_blocks + 1]
-        self.kv_scale = refs.kv_scale[0]
-        # Note (david): K and V share the cache's kv_scale, so it folds into
-        # the score scale and the output normalization.
-        self.score_scale = self.kv_scale * params.sm_scale_log2
-
-    def query_block(self, ordinal: jax.Array) -> QueryBlock:
-        max_q_blocks = self.params.max_q_blocks
+    def query_block(ordinal: jax.Array) -> QueryBlock:
+        max_q_blocks = params.max_q_blocks
         # Note (david): the prefetch cursor runs past the last q block on the
         # last items, so its read stays in the table.
         entry_index = jnp.minimum(ordinal, max_q_blocks - 1)
-        entry = self.refs.schedule[entry_index]
+        entry = schedule_ref[entry_index]
         request = lax.shift_right_logical(entry, REQUEST_SHIFT)
-        q_end = self.refs.cu_q_lens[request + 1]
-        q_start = (
-            self.refs.cu_q_lens[request] + (entry & Q_BLOCK_MASK) * self.block_q
-        )
-        kv_len = self.refs.kv_lens[request]
+        q_end = cu_q_lens_ref[request + 1]
+        q_start = cu_q_lens_ref[request] + (entry & Q_BLOCK_MASK) * block_q
+        kv_len = kv_lens_ref[request]
         return QueryBlock(
             ordinal,
             request,
             q_start,
-            jnp.minimum(self.block_q, q_end - q_start),
+            jnp.minimum(block_q, q_end - q_start),
             kv_len,
             kv_len - q_end + q_start,
-            self.refs.schedule[max_q_blocks + entry_index],
+            schedule_ref[max_q_blocks + entry_index],
         )
 
     @staticmethod
@@ -562,13 +623,13 @@ class MaskedDenseKernel:
         )
 
     def cache_windows(
-        self, kv_block: jax.Array
+        kv_block: jax.Array,
     ) -> list[tuple[int, jax.Array, jax.Array, int]]:
         """(ring row, page index, page row, tokens) of each cache window the
         kv block reads: its whole pages, or its part of one page."""
-        page_size = self.params.page_size
-        if self.block_kv >= page_size:
-            pages_per_block = self.block_kv // page_size
+        page_size = params.page_size
+        if block_kv >= page_size:
+            pages_per_block = block_kv // page_size
             return [
                 (
                     page * page_size,
@@ -579,108 +640,105 @@ class MaskedDenseKernel:
                 for page in range(pages_per_block)
             ]
         else:
-            blocks_per_page = page_size // self.block_kv
+            blocks_per_page = page_size // block_kv
             page_row = pl.multiple_of(
-                lax.rem(kv_block, blocks_per_page) * self.block_kv,
-                self.block_kv,
+                lax.rem(kv_block, blocks_per_page) * block_kv,
+                block_kv,
             )
-            return [(0, kv_block // blocks_per_page, page_row, self.block_kv)]
+            return [(0, kv_block // blocks_per_page, page_row, block_kv)]
 
     def kv_copies(
-        self, block: QueryBlock, kv_block: jax.Array, slot: jax.Array
+        block: QueryBlock, kv_block: jax.Array, slot: jax.Array
     ) -> list[tuple[jax.Array, tuple]]:
         """(is_copied, (nope copy, rope copy)) of each cache window; a window
         that holds no position below kv_len copies nothing."""
-        pages_per_seq = self.params.pages_per_seq
-        first_key = kv_block * self.block_kv
+        pages_per_seq = params.pages_per_seq
+        first_key = kv_block * block_kv
         copies = []
-        for ring_row, page_index, page_row, num_tokens in self.cache_windows(
+        for ring_row, page_index, page_row, num_tokens in cache_windows(
             kv_block
         ):
             is_copied = block.kv_len > first_key + ring_row
             table_index = block.request * pages_per_seq + jnp.minimum(
                 page_index, pages_per_seq - 1
             )
-            page = jnp.where(is_copied, self.refs.block_table[table_index], 0)
+            page = jnp.where(is_copied, block_table_ref[table_index], 0)
             rope_row = page_row // ROPE_TOKENS_PER_ROW
             num_rope_rows = num_tokens // ROPE_TOKENS_PER_ROW
             nope_copy = pltpu.make_async_copy(
-                self.refs.nope_cache.at[page, pl.ds(page_row, num_tokens)],
-                self.refs.nope_ring.at[slot, pl.ds(ring_row, num_tokens)],
-                self.refs.sems.at[SEM_NOPE, slot],
+                nope_cache_ref.at[page, pl.ds(page_row, num_tokens)],
+                nope_ring_ref.at[slot, pl.ds(ring_row, num_tokens)],
+                sems_ref.at[SEM_NOPE, slot],
             )
             rope_copy = pltpu.make_async_copy(
-                self.refs.rope_cache.at[page, pl.ds(rope_row, num_rope_rows)],
-                self.refs.rope_ring.at[
+                rope_cache_ref.at[page, pl.ds(rope_row, num_rope_rows)],
+                rope_ring_ref.at[
                     slot,
                     pl.ds(ring_row // ROPE_TOKENS_PER_ROW, num_rope_rows),
                 ],
-                self.refs.sems.at[SEM_ROPE, slot],
+                sems_ref.at[SEM_ROPE, slot],
             )
             copies.append((is_copied, (nope_copy, rope_copy)))
         return copies
 
     def start_kv_copies(
-        self, block: QueryBlock, kv_block: jax.Array, slot: jax.Array
+        block: QueryBlock, kv_block: jax.Array, slot: jax.Array
     ) -> None:
-        for is_copied, window_copies in self.kv_copies(block, kv_block, slot):
+        for is_copied, window_copies in kv_copies(block, kv_block, slot):
             pl.when(is_copied)(functools.partial(_start_all, window_copies))
 
     def wait_kv_copies(
-        self, block: QueryBlock, kv_block: jax.Array, slot: jax.Array
+        block: QueryBlock, kv_block: jax.Array, slot: jax.Array
     ) -> None:
-        for is_copied, window_copies in self.kv_copies(block, kv_block, slot):
+        for is_copied, window_copies in kv_copies(block, kv_block, slot):
             pl.when(is_copied)(functools.partial(_wait_all, window_copies))
 
-    def query_copies(self, block: QueryBlock, slot: jax.Array) -> tuple:
-        refs = self.refs
-        sem = refs.sems.at[SEM_QUERY, slot]
+    def query_copies(block: QueryBlock, slot: jax.Array) -> tuple:
+        sem = sems_ref.at[SEM_QUERY, slot]
         tokens = pl.ds(block.q_start, block.q_count)
         staged = pl.ds(0, block.q_count)
         copies = (
             pltpu.make_async_copy(
-                refs.q_nope.at[tokens],
-                refs.query_buffer.at[slot, staged, :, pl.ds(0, LATENT_DIM)],
+                q_nope_ref.at[tokens],
+                query_buffer_ref.at[slot, staged, :, pl.ds(0, LATENT_DIM)],
                 sem,
             ),
             pltpu.make_async_copy(
-                refs.q_pe_t.at[tokens], refs.q_pe_stage.at[slot, staged], sem
+                q_pe_t_ref.at[tokens], q_pe_stage_ref.at[slot, staged], sem
             ),
         )
-        if refs.bitmap is None:
+        if bitmap_ref is None:
             return copies
         else:
-            rows = self.params.bitmap_rows
+            rows = params.bitmap_rows
             return copies + (
                 pltpu.make_async_copy(
-                    refs.bitmap.at[
+                    bitmap_ref.at[
                         pl.ds(block.q_start * rows, block.q_count * rows)
                     ],
-                    refs.bitmap_stage.at[slot, pl.ds(0, block.q_count * rows)],
+                    bitmap_stage_ref.at[slot, pl.ds(0, block.q_count * rows)],
                     sem,
                 ),
             )
 
-    def output_copies(self, block: QueryBlock, slot: jax.Array) -> tuple:
-        refs = self.refs
-        sem = refs.sems.at[SEM_OUTPUT, slot]
+    def output_copies(block: QueryBlock, slot: jax.Array) -> tuple:
+        sem = sems_ref.at[SEM_OUTPUT, slot]
         out_copy = pltpu.make_async_copy(
-            refs.out_stage.at[slot, pl.ds(0, block.q_count)],
-            refs.out.at[pl.ds(block.q_start, block.q_count)],
+            out_stage_ref.at[slot, pl.ds(0, block.q_count)],
+            out_ref.at[pl.ds(block.q_start, block.q_count)],
             sem,
         )
-        if refs.lse is None:
+        if lse_ref is None:
             return (out_copy,)
         else:
             return (
                 out_copy,
                 pltpu.make_async_copy(
-                    refs.lse_stage.at[slot], refs.lse.at[block.ordinal], sem
+                    lse_stage_ref.at[slot], lse_ref.at[block.ordinal], sem
                 ),
             )
 
-    def stage_keys(
-        self,
+    def stage_kv(
         block: QueryBlock,
         kv_block: jax.Array,
         kv_slot: jax.Array,
@@ -692,16 +750,16 @@ class MaskedDenseKernel:
         # block sees whole: a branch around them would end the item's basic
         # block before its matmuls, which costs more than the lanes.
         stage_keys(
-            self.refs.nope_ring.at[kv_slot],
-            self.refs.rope_ring.at[kv_slot],
-            self.refs.keys,
-            self.refs.rope_words,
-            block.kv_len - kv_block * self.block_kv,
-            functools.partial(self.mask_lanes, block, kv_block, query_slot),
+            nope_ring_ref.at[kv_slot],
+            rope_ring_ref.at[kv_slot],
+            keys_ref,
+            rope_words_ref,
+            block.kv_len - kv_block * block_kv,
+            functools.partial(mask_lanes, block, kv_block, query_slot),
         )
 
     def mask_lanes(
-        self, block: QueryBlock, kv_block: jax.Array, query_slot: jax.Array
+        block: QueryBlock, kv_block: jax.Array, query_slot: jax.Array
     ) -> jax.Array:
         """(block_kv, NUM_LANES) f32 key lanes that mask the scores: lane
         ROPE_LANES + t of a key is MASKED_KEY where q block token t does not
@@ -709,8 +767,8 @@ class MaskedDenseKernel:
         token's causal prefix, and a longer one the part of each token's
         bitmap within that prefix.
         """
-        first_key = kv_block * self.block_kv
-        shape = (self.block_kv, NUM_LANES)
+        first_key = kv_block * block_kv
+        shape = (block_kv, NUM_LANES)
         key = lax.broadcasted_iota(jnp.int32, shape, 0)
         lane = lax.broadcasted_iota(jnp.int32, shape, 1)
         mask = jnp.where(
@@ -718,15 +776,15 @@ class MaskedDenseKernel:
             0.0,
             MASKED_KEY,
         )
-        if self.refs.bitmap_stage is not None:
-            is_bitmap_request = block.kv_len > self.params.top_k
+        if bitmap_stage_ref is not None:
+            is_bitmap_request = block.kv_len > params.top_k
             is_selected = selected_keys(
-                self.refs.bitmap_stage.at[query_slot],
+                bitmap_stage_ref.at[query_slot],
                 first_key,
-                block_q=self.block_q,
-                block_kv=self.block_kv,
-                num_slabs=self.params.num_slabs,
-                rows_per_token=self.params.bitmap_rows,
+                block_q=block_q,
+                block_kv=block_kv,
+                num_slabs=params.num_slabs,
+                rows_per_token=params.bitmap_rows,
             )
             mask = jnp.where(
                 jnp.logical_and(
@@ -737,200 +795,138 @@ class MaskedDenseKernel:
             )
         return jnp.where(lane >= ROPE_LANES, mask, 0.0)
 
-    def softmax(
-        self, query_slot: jax.Array, group: int, is_first: jax.Array
-    ) -> tuple[pl.Slice, jax.Array, jax.Array]:
-        """Row group group's online-softmax update by the staged kv block:
-        returns its rows, bf16 probabilities and the rescale of its earlier
-        sums."""
-        refs = self.refs
-        rows = pl.ds(group * self.group_rows, self.group_rows)
-        tokens = pl.ds(group * self.group_tokens, self.group_tokens)
-        queries = refs.query_buffer[query_slot, tokens].reshape(
-            self.group_rows, KEY_ROW_DIM
-        )
-        scores = lax.dot_general(
-            queries,
-            refs.keys[...],
-            NT_DIM_NUMBERS,
-            preferred_element_type=jnp.float32,
-        )
-        scores = scores * self.score_scale
-        previous_max = jnp.where(is_first, NO_KEY_MAX, refs.row_max[rows])
-        row_max = jnp.maximum(
-            previous_max,
-            lane_broadcast(scores.max(axis=1, keepdims=True), NUM_LANES),
-        )
-        rescale = jnp.exp2(previous_max - row_max)
-        probabilities = jnp.exp2(
-            scores - lane_broadcast(row_max, self.block_kv)
-        )
-        refs.row_max[rows] = row_max
-        previous_sum = jnp.where(is_first, 0.0, refs.row_sum[rows])
-        # Note (david): row_sum keeps a partial sum per lane, which the q
-        # block's finish adds up once.
-        refs.row_sum[rows] = rescale * previous_sum + lane_sums(probabilities)
-        return rows, probabilities.astype(PROBABILITY_DTYPE), rescale
-
-    def accumulate(
-        self,
-        rows: pl.Slice,
-        probabilities: jax.Array,
-        rescale: jax.Array,
-        is_first: jax.Array,
-    ) -> None:
-        refs = self.refs
-        pv = jnp.dot(
-            probabilities,
-            refs.keys[:, pl.ds(0, LATENT_DIM)],
-            preferred_element_type=jnp.float32,
-        )
-        previous = jnp.where(is_first, 0.0, refs.accumulator[rows])
-        refs.accumulator[rows] = (
-            lane_broadcast(rescale, LATENT_DIM) * previous + pv
-        )
-
-    def attend(self, kv_block: jax.Array, query_slot: jax.Array) -> None:
-        """The q block's update by the staged kv block, each row group's
-        P @ V after the next group's softmax."""
-        is_first = kv_block == 0
-        pending = self.softmax(query_slot, 0, is_first)
-        for group in range(1, self.row_groups):
-            current = self.softmax(query_slot, group, is_first)
-            self.accumulate(*pending, is_first)
-            pending = current
-        self.accumulate(*pending, is_first)
-
-    def stage_outputs(self, slot: jax.Array) -> None:
+    def stage_outputs(slot: jax.Array) -> None:
         """The q block's normalized rows into out_stage at slot, and their
         lse into lse_stage; a row that saw no key gets 0 and +inf."""
-        refs = self.refs
-        row_max = refs.row_max[...]
+        row_max = row_max_ref[...]
         row_sum = lane_broadcast(
-            refs.row_sum[...].sum(axis=1, keepdims=True), NUM_LANES
+            row_sum_ref[...].sum(axis=1, keepdims=True), NUM_LANES
         )
         has_keys = row_max > 0.5 * NO_KEY_MAX
-        inverse_row_sum = jnp.where(has_keys, self.kv_scale / row_sum, 0.0)
-        refs.out_stage[slot] = (
-            (
-                refs.accumulator[...]
-                * lane_broadcast(inverse_row_sum, LATENT_DIM)
-            )
-            .reshape(self.block_q, self.num_heads, LATENT_DIM)
-            .astype(refs.out_stage.dtype)
+        inverse_row_sum = jnp.where(has_keys, kv_scale / row_sum, 0.0)
+        out_stage_ref[slot] = (
+            (accumulator_ref[...] * lane_broadcast(inverse_row_sum, LATENT_DIM))
+            .reshape(block_q, num_heads, LATENT_DIM)
+            .astype(out_stage_ref.dtype)
         )
-        if refs.lse_stage is not None:
+        if lse_stage_ref is not None:
             lse = jnp.where(
                 has_keys, (row_max + jnp.log2(row_sum)) * math.log(2.0), jnp.inf
             )
             # Note (david): a token's lse leaves as one lane-dense row, lane h
             # its head h.
-            shape = (self.num_rows, NUM_LANES)
+            shape = (num_rows, NUM_LANES)
             row = lax.broadcasted_iota(jnp.int32, shape, 0)
-            head = row - row // self.num_heads * self.num_heads
+            head = row - row // num_heads * num_heads
             is_head_lane = lax.broadcasted_iota(jnp.int32, shape, 1) == head
-            refs.lse_stage[slot] = (
+            lse_stage_ref[slot] = (
                 jnp.where(is_head_lane, lse, 0.0)
-                .reshape(self.block_q, self.num_heads, NUM_LANES)
+                .reshape(block_q, num_heads, NUM_LANES)
                 .sum(axis=1)
             )
 
-    def wait_output(self, ordinal: jax.Array) -> None:
-        for copy in self.output_copies(
-            self.query_block(ordinal), lax.rem(ordinal, NUM_QUERY_SLOTS)
+    def wait_output(ordinal: jax.Array) -> None:
+        for copy in output_copies(
+            query_block(ordinal), lax.rem(ordinal, NUM_QUERY_SLOTS)
         ):
             copy.wait()
 
-    def finish_query_block(self, block: QueryBlock, slot: jax.Array) -> None:
+    def finish_query_block(block: QueryBlock, slot: jax.Array) -> None:
         previous_ordinal = block.ordinal - NUM_QUERY_SLOTS
         pl.when(previous_ordinal >= 0)(
-            functools.partial(self.wait_output, previous_ordinal)
+            functools.partial(wait_output, previous_ordinal)
         )
-        self.stage_outputs(slot)
-        for copy in self.output_copies(block, slot):
+        stage_outputs(slot)
+        for copy in output_copies(block, slot):
             copy.start()
 
-    def start_query_block(self, block: QueryBlock, slot: jax.Array) -> None:
+    def start_query_block(block: QueryBlock, slot: jax.Array) -> None:
         """Wait for the q block's copies, put its rope queries in their
         lanes, and start the next q block's copies."""
-        refs = self.refs
-        for copy in self.query_copies(block, slot):
+        for copy in query_copies(block, slot):
             copy.wait()
         # Note (david): the rope queries arrive heads minor and narrower than a
         # lane tile, so no copy window can address their lanes; a transpose and
         # vector stores place them.
-        q_pe = jnp.swapaxes(refs.q_pe_stage[slot].astype(jnp.float32), 1, 2)
-        refs.query_buffer[slot, :, :, pl.ds(LATENT_DIM, ROPE_DIM)] = (
-            q_pe.astype(refs.query_buffer.dtype)
+        q_pe = jnp.swapaxes(q_pe_stage_ref[slot].astype(jnp.float32), 1, 2)
+        query_buffer_ref[slot, :, :, pl.ds(LATENT_DIM, ROPE_DIM)] = q_pe.astype(
+            query_buffer_ref.dtype
         )
         next_ordinal = block.ordinal + 1
 
-        @pl.when(next_ordinal < self.num_q_blocks)
+        @pl.when(next_ordinal < num_q_blocks)
         def _start_next_query_copies():
-            for copy in self.query_copies(
-                self.query_block(next_ordinal),
+            for copy in query_copies(
+                query_block(next_ordinal),
                 lax.rem(next_ordinal, NUM_QUERY_SLOTS),
             ):
                 copy.start()
 
-    def run_item(self, item: jax.Array, carry: tuple) -> tuple:
+    def run_item(item: jax.Array, carry: tuple) -> tuple:
         block_ordinal, kv_block, prefetch_ordinal, prefetch_kv_block = carry
         prefetch_item = item + NUM_KV_STAGES - 1
-        prefetch_block = self.query_block(prefetch_ordinal)
+        prefetch_block = query_block(prefetch_ordinal)
 
         # Note (david): the copies go to the slot the previous item has just
         # read, so they start after its last load.
-        @pl.when(prefetch_item < self.num_items)
+        @pl.when(prefetch_item < num_items)
         def _prefetch():
-            self.start_kv_copies(
+            start_kv_copies(
                 prefetch_block,
                 prefetch_kv_block,
                 lax.rem(prefetch_item, NUM_KV_STAGES),
             )
 
-        prefetch_ordinal, prefetch_kv_block = self.next_item(
+        prefetch_ordinal, prefetch_kv_block = next_item(
             prefetch_block, prefetch_kv_block
         )
-        block = self.query_block(block_ordinal)
+        block = query_block(block_ordinal)
         query_slot = lax.rem(block_ordinal, NUM_QUERY_SLOTS)
         kv_slot = lax.rem(item, NUM_KV_STAGES)
         pl.when(kv_block == 0)(
-            functools.partial(self.start_query_block, block, query_slot)
+            functools.partial(start_query_block, block, query_slot)
         )
-        self.wait_kv_copies(block, kv_block, kv_slot)
-        self.stage_keys(block, kv_block, kv_slot, query_slot)
-        self.attend(kv_block, query_slot)
+        wait_kv_copies(block, kv_block, kv_slot)
+        stage_kv(block, kv_block, kv_slot, query_slot)
+        attend_kv_block(
+            query_buffer_ref,
+            keys_ref,
+            row_max_ref,
+            row_sum_ref,
+            accumulator_ref,
+            query_slot,
+            score_scale,
+            kv_block == 0,
+            row_groups,
+        )
         pl.when(kv_block == block.num_kv_blocks - 1)(
-            functools.partial(self.finish_query_block, block, query_slot)
+            functools.partial(finish_query_block, block, query_slot)
         )
         return (
-            *self.next_item(block, kv_block),
+            *next_item(block, kv_block),
             prefetch_ordinal,
             prefetch_kv_block,
         )
 
-    def zero_padding(self) -> None:
+    def zero_padding() -> None:
         """Zero the output rows past cu_q_lens[B], which no q block holds."""
-        refs = self.refs
-        num_tokens = refs.out.shape[0]
-        first_padding = refs.cu_q_lens[refs.kv_lens.shape[0]]
-        num_chunks = (
-            num_tokens - first_padding + self.block_q - 1
-        ) // self.block_q
+        num_tokens = out_ref.shape[0]
+        first_padding = cu_q_lens_ref[kv_lens_ref.shape[0]]
+        num_chunks = (num_tokens - first_padding + block_q - 1) // block_q
 
         @pl.when(num_chunks > 0)
         def _zero():
-            refs.out_stage[0] = jnp.zeros(
-                refs.out_stage.shape[1:], refs.out_stage.dtype
+            out_stage_ref[0] = jnp.zeros(
+                out_stage_ref.shape[1:], out_stage_ref.dtype
             )
 
             def _copy(chunk):
-                start = first_padding + chunk * self.block_q
-                count = jnp.minimum(self.block_q, num_tokens - start)
+                start = first_padding + chunk * block_q
+                count = jnp.minimum(block_q, num_tokens - start)
                 return pltpu.make_async_copy(
-                    refs.out_stage.at[0, pl.ds(0, count)],
-                    refs.out.at[pl.ds(start, count)],
-                    refs.sems.at[SEM_OUTPUT, 0],
+                    out_stage_ref.at[0, pl.ds(0, count)],
+                    out_ref.at[pl.ds(start, count)],
+                    sems_ref.at[SEM_OUTPUT, 0],
                 )
 
             # Note (david): every chunk copies the same zeros, so all copies
@@ -942,55 +938,53 @@ class MaskedDenseKernel:
                 0, num_chunks, lambda chunk, carry: _copy(chunk).wait(), None
             )
 
-    def run(self) -> None:
-        refs = self.refs
-        # Note (david): token t's rows hold FLAG_QUERY in mask lane t and
-        # zeros in the others, the same in every q block; the scratch's
-        # garbage there could be NaN, which a zero key lane turns into NaN.
-        shape = refs.query_buffer.shape[1:-1] + (MAX_BLOCK_Q,)
-        flags = jnp.where(
-            lax.broadcasted_iota(jnp.int32, shape, 0)
-            == lax.broadcasted_iota(jnp.int32, shape, 2),
-            FLAG_QUERY,
-            0.0,
-        ).astype(refs.query_buffer.dtype)
-        for slot in range(NUM_QUERY_SLOTS):
-            refs.query_buffer[
-                slot, :, :, pl.ds(LATENT_DIM + ROPE_LANES, MAX_BLOCK_Q)
-            ] = flags
+    # Note (david): token t's rows hold FLAG_QUERY in mask lane t and
+    # zeros in the others, the same in every q block; the scratch's
+    # garbage there could be NaN, which a zero key lane turns into NaN.
+    shape = query_buffer_ref.shape[1:-1] + (MAX_BLOCK_Q,)
+    flags = jnp.where(
+        lax.broadcasted_iota(jnp.int32, shape, 0)
+        == lax.broadcasted_iota(jnp.int32, shape, 2),
+        FLAG_QUERY,
+        0.0,
+    ).astype(query_buffer_ref.dtype)
+    for slot in range(NUM_QUERY_SLOTS):
+        query_buffer_ref[
+            slot, :, :, pl.ds(LATENT_DIM + ROPE_LANES, MAX_BLOCK_Q)
+        ] = flags
 
-        @pl.when(self.num_q_blocks > 0)
-        def _start_first_query_copies():
-            for copy in self.query_copies(self.query_block(jnp.int32(0)), 0):
-                copy.start()
+    @pl.when(num_q_blocks > 0)
+    def _start_first_query_copies():
+        for copy in query_copies(query_block(jnp.int32(0)), 0):
+            copy.start()
 
-        prefetch_ordinal = jnp.int32(0)
-        prefetch_kv_block = jnp.int32(0)
-        for item in range(NUM_KV_STAGES - 1):
-            prefetch_block = self.query_block(prefetch_ordinal)
-            pl.when(item < self.num_items)(
-                functools.partial(
-                    self.start_kv_copies,
-                    prefetch_block,
-                    prefetch_kv_block,
-                    item,
-                )
+    prefetch_ordinal = jnp.int32(0)
+    prefetch_kv_block = jnp.int32(0)
+    for item in range(NUM_KV_STAGES - 1):
+        prefetch_block = query_block(prefetch_ordinal)
+        pl.when(item < num_items)(
+            functools.partial(
+                start_kv_copies,
+                prefetch_block,
+                prefetch_kv_block,
+                item,
             )
-            prefetch_ordinal, prefetch_kv_block = self.next_item(
-                prefetch_block, prefetch_kv_block
-            )
-        lax.fori_loop(
-            0,
-            self.num_items,
-            self.run_item,
-            (jnp.int32(0), jnp.int32(0), prefetch_ordinal, prefetch_kv_block),
         )
-        # Note (david): the kernel must not exit with copies in flight; each
-        # earlier output was waited for by the q block that reused its slot.
-        for distance in range(NUM_QUERY_SLOTS, 0, -1):
-            ordinal = self.num_q_blocks - distance
-            pl.when(ordinal >= 0)(functools.partial(self.wait_output, ordinal))
-        self.zero_padding()
+        prefetch_ordinal, prefetch_kv_block = next_item(
+            prefetch_block, prefetch_kv_block
+        )
+    lax.fori_loop(
+        0,
+        num_items,
+        run_item,
+        (jnp.int32(0), jnp.int32(0), prefetch_ordinal, prefetch_kv_block),
+    )
+    # Note (david): the kernel must not exit with copies in flight; each
+    # earlier output was waited for by the q block that reused its slot.
+    for distance in range(NUM_QUERY_SLOTS, 0, -1):
+        ordinal = num_q_blocks - distance
+        pl.when(ordinal >= 0)(functools.partial(wait_output, ordinal))
+    zero_padding()
 
 
 def _start_all(copies: tuple) -> None:
@@ -1014,28 +1008,6 @@ def lane_sums(values: jax.Array) -> jax.Array:
         pairs = [a + b for a, b in zip(lane_tiles[0::2], lane_tiles[1::2])]
         lane_tiles = pairs + lane_tiles[2 * len(pairs) :]
     return lane_tiles[0]
-
-
-def split_refs(refs: tuple, params: KernelParams) -> KernelRefs:
-    """The pallas_call's refs, in dsa_masked_dense_pallas's order, as
-    KernelRefs; the optional ones None when absent."""
-    absent = set()
-    if not params.bitmap_rows:
-        absent |= {"bitmap", "bitmap_stage"}
-    if not params.return_lse:
-        absent |= {"lse", "lse_stage"}
-    if not params.has_previous_out:
-        absent.add("previous_out")
-    refs = list(refs)
-    taken = [
-        None if name in absent else refs.pop(0) for name in KernelRefs._fields
-    ]
-    assert not refs, f"{len(refs)} refs left over."
-    return KernelRefs(*taken)
-
-
-def dsa_masked_dense_kernel(*refs: jax.Array, params: KernelParams) -> None:
-    MaskedDenseKernel(params, split_refs(refs, params)).run()
 
 
 def masked_dense_vmem_bytes(
@@ -1174,7 +1146,7 @@ def masked_dense_plan(
 
 
 def scratch_shapes(params: KernelParams, q_dtype: jnp.dtype) -> list:
-    """The kernel's scratch, in KernelRefs order."""
+    """Scratch buffers in dsa_masked_dense_kernel argument order."""
     block_q, block_kv, _ = params.config
     num_heads = params.num_heads
     num_rows = block_q * num_heads

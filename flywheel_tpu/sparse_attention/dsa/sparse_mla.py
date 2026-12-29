@@ -18,12 +18,11 @@ The token axis runs in chunks of one size: the SparseCore gathers chunk
 i + 1's rows from the split cache while the TensorCore attends chunk i.
 """
 
+import collections
 import functools
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.experimental import pallas as pl
 
 from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
@@ -32,6 +31,7 @@ from flywheel_tpu.softmax_attention.mla.kernels.decode import (
     ROPE_DIM,
 )
 from flywheel_tpu.sparse_attention.common.utils import (
+    after,
     chunk_starts,
     lane_rows,
     slot_indices,
@@ -54,6 +54,7 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     ROPE_WORDS,
     dsa_gather_pallas,
     dsa_topk_gather_pallas,
+    fused_topk_vmem_words,
     gather_slots,
 )
 from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
@@ -63,20 +64,17 @@ from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
     max_blocked_slots,
     tokens_per_step,
 )
-from flywheel_tpu.topk.kernels.sparse_core_topk import TopkGeometry
+from flywheel_tpu.sparse_attention.dsa.selection import (
+    ATTEND_LAG,
+    ScoreChunk,
+    assemble_indices,
+    check_chunk_tokens,
+    whole_steps,
+)
+from flywheel_tpu.topk import topk
 
 # Note (david): a chunk's kernels lower once per shape, however many chunks
 # of a call run them.
-gather_chunk_rows = jax.jit(
-    dsa_gather_pallas,
-    static_argnames=(
-        "num_tokens",
-        "top_k",
-        "page_size",
-        "pages_per_seq",
-        "writes_cache_rows",
-    ),
-)
 attend_chunk_rows = jax.jit(
     dsa_sparse_mla_pallas,
     static_argnames=(
@@ -107,205 +105,118 @@ def default_chunk_tokens(num_tokens: int, top_k: int) -> int:
     return pl.cdiv(target, step_tokens) * step_tokens
 
 
-def token_metadata(
+def sparse_chunk_tokens(
+    chunk_tokens: int | None, num_tokens: int, top_k: int
+) -> int:
+    """Choose the sparse gather size in whole MLA steps."""
+    if chunk_tokens is None:
+        return default_chunk_tokens(num_tokens, top_k)
+    check_chunk_tokens(chunk_tokens, num_tokens, top_k)
+    return chunk_tokens
+
+
+def chunk_row(first_index_row: int, first_token: int | jax.Array) -> jax.Array:
+    """Offsets into the index rows and the batch's token metadata."""
+    lanes = jnp.arange(CHUNK_WORDS, dtype=jnp.int32)
+    row = jnp.where(lanes == CHUNK_FIRST_TOKEN, first_token, 0)
+    return jnp.where(lanes == CHUNK_FIRST_INDEX_ROW, first_index_row, row)
+
+
+def padded_block_table(block_table: jax.Array) -> jax.Array:
+    """Align each request's page IDs to a 32-byte SparseCore DMA granule."""
+    width = block_table.shape[1]
+    return jnp.pad(block_table, ((0, 0), (0, -width % NUM_SUBLANES)))
+
+
+def sparse_metadata(
     cu_q_lens: jax.Array,
     kv_lens: jax.Array,
+    block_table: jax.Array,
+    kv_scale: jax.Array,
     num_tokens: int,
-    pages_per_seq: int,
-    top_k: int,
-) -> tuple[jax.Array, jax.Array]:
-    """The (T, META_WORDS) int32 rows the gather reads per token, and the
-    (T / G,) int32 slots each attention step of G tokens attends.
-
-    A token's row holds its request's block-table offset, the last position
-    it may attend (-1 for padding) and its step's slots: the first min(top_k,
-    position + 1) slots of each of the step's tokens up to whole
-    BLOCK_SLOTS, top_k past max_blocked_slots(top_k), 0 for a step of
-    padding. A pure function of cu_q_lens and kv_lens, which layers share.
-    """
+    num_slots: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Aligned page table, per-token gather rows and per-step MLA scalars."""
+    table = padded_block_table(block_table)
     request, position = token_positions(cu_q_lens, kv_lens, num_tokens)
-    step_tokens = tokens_per_step(num_tokens, top_k)
-    used = jnp.clip(position + 1, 0, top_k).reshape(-1, step_tokens).max(1)
+    step_tokens = tokens_per_step(num_tokens, num_slots)
+    used = jnp.clip(position + 1, 0, num_slots).reshape(-1, step_tokens).max(1)
     blocked = (used + BLOCK_SLOTS - 1) // BLOCK_SLOTS * BLOCK_SLOTS
-    step_slots = jnp.where(blocked > max_blocked_slots(top_k), top_k, blocked)
+    step_slots = jnp.where(
+        blocked > max_blocked_slots(num_slots), num_slots, blocked
+    )
     token_meta = lane_rows(
         {
-            META_TABLE_OFFSET: request * pages_per_seq,
+            META_TABLE_OFFSET: request * table.shape[1],
             META_POSITION: position,
             META_SLOTS: jnp.repeat(step_slots, step_tokens),
         },
         META_WORDS,
     )
-    return token_meta, step_slots
+    scale = jnp.asarray(kv_scale, jnp.float32).reshape(1)
+    return table, token_meta, attention_scalars(scale, step_slots)
 
 
-def chunk_row(first_index_row: int, first_token: int) -> jax.Array:
-    """The gather's (CHUNK_WORDS,) int32 chunk row, a constant."""
-    row = np.zeros(CHUNK_WORDS, np.int32)
-    row[CHUNK_FIRST_INDEX_ROW] = first_index_row
-    row[CHUNK_FIRST_TOKEN] = first_token
-    return jnp.asarray(row)
-
-
-class SplitCache(NamedTuple):
-    """The gather's view of the split cache: keyword operands of
-    dsa_gather_pallas and dsa_topk_gather_pallas, top_k the slots a token
-    takes, gather_slots of the call's top_k."""
-
-    block_table: jax.Array
-    nope_cache: jax.Array
-    rope_cache: jax.Array
-    top_k: int
-    page_size: int
-    pages_per_seq: int
-
-
-def split_cache(
+@functools.partial(
+    jax.jit, static_argnames=("num_tokens", "num_slots", "writes_cache_rows")
+)
+def gather_rows(
+    row: jax.Array,
+    indices: jax.Array,
+    token_meta: jax.Array,
+    block_table: jax.Array,
     nope_cache: jax.Array,
     rope_cache: jax.Array,
-    block_table: jax.Array,
+    *,
+    num_tokens: int,
     num_slots: int,
-) -> SplitCache:
-    """The gather's view of the split cache, a token taking num_slots
-    slots."""
-    # Note (david): the SparseCore DMAs whole 32-byte granules, so a table
-    # row starts on one.
-    pages_per_seq = pl.cdiv(block_table.shape[1], NUM_SUBLANES) * NUM_SUBLANES
-    table = jnp.pad(
-        block_table, ((0, 0), (0, pages_per_seq - block_table.shape[1]))
-    )
-    return SplitCache(
-        block_table=table.reshape(-1),
-        nope_cache=nope_cache.reshape(-1, NOPE_WORDS),
-        rope_cache=rope_cache.reshape(-1, ROPE_WORDS),
+    writes_cache_rows: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Gather NoPE, RoPE and flags from a page-aligned split cache."""
+    return dsa_gather_pallas(
+        row,
+        indices.reshape(-1),
+        token_meta,
+        block_table.reshape(-1),
+        nope_cache.reshape(-1, NOPE_WORDS),
+        rope_cache.reshape(-1, ROPE_WORDS),
+        num_tokens=num_tokens,
         top_k=num_slots,
         page_size=nope_cache.shape[1],
-        pages_per_seq=pages_per_seq,
+        pages_per_seq=block_table.shape[1],
+        writes_cache_rows=writes_cache_rows,
     )
 
 
-class ChunkAttention(NamedTuple):
-    """The operands every chunk's gather and attention share."""
-
-    q_nope: jax.Array
-    q_pe: jax.Array
-    token_meta: jax.Array
-    scalars: jax.Array
-    cu_q_lens: jax.Array
-    cache: SplitCache
-    sm_scale: float
-    return_lse: bool
-
-    def gather_rows(
-        self, row: jax.Array, indices: jax.Array, num_tokens: int
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """The SparseCore's (nope_rows, rope_rows, flag_rows) of num_tokens
-        tokens, their first index row and token in the gather's chunk
-        row."""
-        return gather_chunk_rows(
-            row,
-            indices,
-            self.token_meta,
-            num_tokens=num_tokens,
-            writes_cache_rows=False,
-            **self.cache._asdict(),
-        )
-
-    def select_and_gather_rows(
-        self,
-        row: jax.Array,
-        num_tokens: int,
-        row_lengths: jax.Array,
-        scores: jax.Array,
-        geometry: TopkGeometry,
-    ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], jax.Array]:
-        """The top-k of num_tokens tokens' checked scores and row_lengths,
-        their first token in the gather's chunk row, and in the same
-        SparseCore call gather_rows's rows of their selection; returns the
-        rows and the (num_tokens, geometry.k) indices."""
-        *rows, indices = dsa_topk_gather_pallas(
-            row,
-            self.token_meta,
-            row_lengths=row_lengths,
-            scores=scores,
-            num_tokens=num_tokens,
-            geometry=geometry,
-            **self.cache._asdict(),
-        )
-        return tuple(rows), indices
-
-    def attend_rows(
-        self,
-        rows: tuple[jax.Array, jax.Array, jax.Array],
-        previous: tuple[jax.Array, ...] | None,
-        *,
-        first_token: int | jax.Array,
-        num_tokens: int,
-        scalars: jax.Array,
-        writes_padding: bool = True,
-    ) -> tuple[jax.Array, ...]:
-        """Attend the call's tokens [first_token, first_token + num_tokens)
-        over their gathered rows, with scalars the call's scalars, which a
-        caller may pass through a barrier; returns (out, [lse]) with their
-        rows written into previous's, the rows of steps of padding only if
-        writes_padding."""
-        return attend_chunk_rows(
-            self.q_nope,
-            self.q_pe,
-            *rows,
-            scalars,
-            previous,
-            cu_q_lens=self.cu_q_lens,
-            first_token=jnp.full((1,), first_token, jnp.int32),
-            num_chunk_tokens=num_tokens,
-            sm_scale=self.sm_scale,
-            return_lse=self.return_lse,
-            writes_padding=writes_padding,
-        )
-
-
-def chunk_attention(
-    q_nope: jax.Array,
-    q_pe: jax.Array,
+@functools.partial(jax.jit, static_argnames=("top_k",))
+def select_and_gather(
+    row: jax.Array,
+    scores: jax.Array,
+    row_lengths: jax.Array,
+    token_meta: jax.Array,
+    block_table: jax.Array,
     nope_cache: jax.Array,
     rope_cache: jax.Array,
-    cu_q_lens: jax.Array,
-    kv_lens: jax.Array,
-    block_table: jax.Array,
     *,
     top_k: int,
-    sm_scale: float,
-    kv_scale: jax.Array,
-    return_lse: bool,
-) -> ChunkAttention:
-    """The shared operands of a call's chunks on checked operands, its
-    queries padded to whole attention steps and each token's top_k slots
-    to gather_slots(top_k)."""
-    num_tokens = q_nope.shape[0]
-    step_tokens = tokens_per_step(num_tokens, top_k)
-    # Note (david): the attention steps over whole groups of tokens, so the
-    # padded rows join with no position and a zero output.
-    padded_tokens = pl.cdiv(num_tokens, step_tokens) * step_tokens
-    token_pad = ((0, padded_tokens - num_tokens), (0, 0), (0, 0))
-    cache = split_cache(
-        nope_cache, rope_cache, block_table, gather_slots(top_k)
+) -> tuple[jax.Array, ...]:
+    """One SparseCore launch: top-k, then gather directly from its VMEM."""
+    geometry = topk.flat_topk_geometry(
+        scores, row_lengths, top_k, fused_topk_vmem_words()
     )
-    token_meta, step_slots = token_metadata(
-        cu_q_lens, kv_lens, padded_tokens, cache.pages_per_seq, cache.top_k
-    )
-    return ChunkAttention(
-        q_nope=jnp.pad(q_nope, token_pad),
-        # Note (david): the kernel reads q_pe with the heads minor, as XLA
-        # lays (T, 128, ROPE_DIM) out, so the swap is a bitcast.
-        q_pe=jnp.pad(jnp.swapaxes(q_pe, 1, 2), token_pad),
-        token_meta=token_meta,
-        scalars=attention_scalars(
-            jnp.asarray(kv_scale, jnp.float32).reshape(1), step_slots
-        ),
-        cu_q_lens=cu_q_lens,
-        cache=cache,
-        sm_scale=sm_scale,
-        return_lse=return_lse,
+    return dsa_topk_gather_pallas(
+        row,
+        token_meta,
+        block_table.reshape(-1),
+        nope_cache.reshape(-1, NOPE_WORDS),
+        rope_cache.reshape(-1, ROPE_WORDS),
+        row_lengths,
+        scores,
+        num_tokens=scores.shape[0],
+        top_k=gather_slots(top_k),
+        page_size=nope_cache.shape[1],
+        pages_per_seq=block_table.shape[1],
+        geometry=geometry,
     )
 
 
@@ -372,17 +283,14 @@ def dsa_sparse_mla(
       out (T, H, LATENT_DIM) bf16, or (out, lse) with return_lse, lse (H, T)
       f32, +inf for a token that sees no key.
     """
-    num_tokens, num_heads, _ = q_nope.shape
+    num_tokens = q_nope.shape[0]
     check_operands(
         q_nope, q_pe, nope_cache, rope_cache, cu_q_lens, kv_lens, block_table
     )
     check_indices(topk_indices, num_tokens)
     top_k = topk_indices.shape[1]
-    if chunk_tokens is None:
-        chunk_tokens = default_chunk_tokens(num_tokens, top_k)
-    else:
-        check_chunk_tokens(chunk_tokens, num_tokens, top_k)
-    chunk = chunk_attention(
+    chunk_tokens = sparse_chunk_tokens(chunk_tokens, num_tokens, top_k)
+    out, _ = sparse_attention(
         q_nope,
         q_pe,
         nope_cache,
@@ -394,31 +302,108 @@ def dsa_sparse_mla(
         sm_scale=sm_scale,
         kv_scale=kv_scale,
         return_lse=return_lse,
+        chunk_tokens=chunk_tokens,
+        topk_indices=topk_indices,
+        score_chunk=None,
     )
-    outputs = attend_in_chunks(chunk, topk_indices, chunk_tokens)
-    return chunk_outputs(outputs, num_tokens, num_heads)
+    return out
 
 
-def attend_in_chunks(
-    chunk: ChunkAttention, topk_indices: jax.Array, chunk_tokens: int
-) -> tuple[jax.Array, ...]:
-    """Gather and attend every token's (T, top_k) indices chunk after chunk;
-    chunk i + 1's gather depends on nothing of chunk i's attention, so the
-    SparseCore runs it under that attention. Returns (out, [lse])."""
-    padded_tokens = chunk.q_nope.shape[0]
-    chunk_tokens = min(chunk_tokens, padded_tokens)
-    indices = slot_indices(topk_indices, chunk.cache.top_k).reshape(-1)
-    outputs = None
-    for first in chunk_starts(padded_tokens, chunk_tokens):
-        rows = chunk.gather_rows(chunk_row(first, first), indices, chunk_tokens)
-        outputs = chunk.attend_rows(
-            rows,
-            outputs,
-            first_token=first,
-            num_tokens=chunk_tokens,
-            scalars=chunk.scalars,
+def sparse_attention(
+    q_nope: jax.Array,
+    q_pe: jax.Array,
+    nope_cache: jax.Array,
+    rope_cache: jax.Array,
+    cu_q_lens: jax.Array,
+    kv_lens: jax.Array,
+    block_table: jax.Array,
+    *,
+    top_k: int,
+    sm_scale: float,
+    kv_scale: jax.Array,
+    return_lse: bool,
+    chunk_tokens: int,
+    topk_indices: jax.Array | None,
+    score_chunk: ScoreChunk | None,
+) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
+    """Attend given selections or pipeline scoring with attention."""
+    num_tokens, num_heads, _ = q_nope.shape
+    padded = whole_steps(num_tokens, top_k)
+    pad = ((0, padded - num_tokens), (0, 0), (0, 0))
+    q_nope = jnp.pad(q_nope, pad)
+    q_pe_t = jnp.pad(jnp.swapaxes(q_pe, 1, 2), pad)
+    num_slots = gather_slots(top_k)
+    table, meta, scalars = sparse_metadata(
+        cu_q_lens, kv_lens, block_table, kv_scale, padded, num_slots
+    )
+    gather_inputs = meta, table, nope_cache, rope_cache
+
+    # With one score chunk, run top-k once and tile only the gather and MLA.
+    if score_chunk is not None and chunk_tokens == padded:
+        scores, lengths = score_chunk(0, padded, None)
+        topk_indices = topk.top_k(scores, top_k, row_lengths=lengths)
+        chunk_tokens = default_chunk_tokens(padded, top_k)
+
+    chunk_tokens = min(chunk_tokens, padded)
+    starts = chunk_starts(padded, chunk_tokens)
+
+    def attend(first, rows, previous, anchor=None):
+        return attend_chunk_rows(
+            q_nope,
+            q_pe_t,
+            *rows,
+            scalars if anchor is None else after(scalars, anchor),
+            previous,
+            cu_q_lens=cu_q_lens,
+            first_token=jnp.full((1,), first, jnp.int32),
+            num_chunk_tokens=chunk_tokens,
+            sm_scale=sm_scale,
+            return_lse=return_lse,
+            writes_padding=True,
         )
-    return outputs
+
+    outputs = None
+    if topk_indices is not None:
+        indices = slot_indices(topk_indices, num_slots)
+        for first in starts:
+            rows = gather_rows(
+                chunk_row(first, first),
+                indices,
+                *gather_inputs,
+                num_tokens=chunk_tokens,
+                num_slots=num_slots,
+            )
+            outputs = attend(first, rows, outputs)
+    else:
+        # TensorCore scores c + lag before attending c. The intervening
+        # SparseCore calls select and gather independently of the attention.
+        lag = min(ATTEND_LAG, len(starts) - 1)
+        pending = collections.deque()
+        selections = []
+        anchor = None
+        for first in starts:
+            scores, lengths = score_chunk(first, chunk_tokens, anchor)
+            *rows, selected = select_and_gather(
+                chunk_row(0, first),
+                scores,
+                lengths,
+                *gather_inputs,
+                top_k=top_k,
+            )
+            pending.append((first, rows))
+            selections.append((first, selected))
+            anchor = scores
+            if len(pending) > lag:
+                outputs = attend(*pending.popleft(), outputs, scores)
+                anchor = outputs[0]
+        for first, rows in pending:
+            outputs = attend(first, rows, outputs)
+        topk_indices = assemble_indices(selections, num_tokens)
+
+    return (
+        chunk_outputs(outputs, num_tokens, num_heads),
+        topk_indices[:num_tokens],
+    )
 
 
 def whole_chunk_slots(top_k: int) -> int:
@@ -464,17 +449,6 @@ def check_operands(
         raise NotImplementedError(
             f"The sparse MLA supports a multiple of {NUM_SUBLANES} heads up to"
             f" {MAX_HEADS}; got {num_heads}."
-        )
-
-
-def check_chunk_tokens(chunk_tokens: int, num_tokens: int, top_k: int) -> None:
-    """Fails unless chunk_tokens is a multiple of the attention step's tokens
-    in a call of num_tokens tokens of top_k slots."""
-    step_tokens = tokens_per_step(num_tokens, top_k)
-    if chunk_tokens % step_tokens:
-        raise ValueError(
-            f"chunk_tokens must be a multiple of {step_tokens} tokens; got"
-            f" {chunk_tokens}."
         )
 
 

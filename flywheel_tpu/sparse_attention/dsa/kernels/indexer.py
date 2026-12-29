@@ -170,33 +170,11 @@ def kv_geometry(
     )
 
 
-class Scalars(NamedTuple):
-    """The kernel's scalar-prefetched tables, in SMEM."""
-
-    cu_q_lens: jax.Array
-    kv_lens: jax.Array
-    block_table: jax.Array
-    decode_pairs: jax.Array
-    decode_runs: jax.Array
-    prefill_table: jax.Array
-    counts: jax.Array
-
-
-class Hbm(NamedTuple):
-    """The kernel's HBM operands; weights are lane-broadcast bf16 columns,
-    (T, num_heads, NUM_LANES)."""
-
-    queries: jax.Array
-    weights: jax.Array
-    cache: jax.Array
-    scores: jax.Array
-
-
-def start_piece_copy(hbm, piece_ref, sem, geometry, page, lane, size):
+def start_piece_copy(cache_hbm, piece_ref, sem, geometry, page, lane, size):
     """Start the copy of size (0 or 1) pieces of the cache, lanes [lane,
     lane + piece_keys) of page, into piece_ref."""
     pltpu.make_async_copy(
-        hbm.cache.at[pl.ds(page, size), :, :, pl.ds(lane, geometry.piece_keys)],
+        cache_hbm.at[pl.ds(page, size), :, :, pl.ds(lane, geometry.piece_keys)],
         piece_ref.at[pl.ds(0, size), :, :, pl.ds(0, geometry.piece_keys)],
         sem,
     ).start()
@@ -218,17 +196,8 @@ def page_and_lane(geometry, block, page_of):
     ]
 
 
-class PieceCopy(NamedTuple):
-    """One piece's copy: size (0 or 1) pieces of lanes [lane, lane +
-    piece_keys) of cache page `page`."""
-
-    page: jax.Array
-    lane: jax.Array
-    size: jax.Array
-
-
-def plan_key_copies(scalars, geometry, request, block, limit, is_live):
-    """The PieceCopy of each of kv block `block`'s pieces of `request`; a
+def plan_key_copies(block_table_ref, geometry, request, block, limit, is_live):
+    """Plan (page, lane, size) for each piece of this request's KV block. A
     piece at or past `limit` keys moves nothing."""
     table_row = request * geometry.pages_per_seq
     is_whole = geometry.pieces == 1
@@ -247,26 +216,26 @@ def plan_key_copies(scalars, geometry, request, block, limit, is_live):
             position = block * geometry.block_kv + piece * geometry.piece_keys
             is_copied = jnp.logical_and(is_live, position < limit)
         size = is_copied.astype(jnp.int32)
-        page = jnp.where(size > 0, scalars.block_table[index], 0)
-        plan.append(PieceCopy(page, jnp.int32(lane), size))
+        page = jnp.where(size > 0, block_table_ref[index], 0)
+        plan.append((page, jnp.int32(lane), size))
     return tuple(plan)
 
 
-def start_planned_copies(hbm, keys_stage, sem, geometry, plan):
+def start_planned_copies(cache_hbm, keys_stage, sem, geometry, plan):
     """Start a plan's piece copies into pieces [0, len(plan)) of
     keys_stage; returns the live piece count. A plan carried through a loop
     loses its lanes' alignment, which the copy restates."""
-    for piece, copy in enumerate(plan):
+    for piece, (page, lane, size) in enumerate(plan):
         start_piece_copy(
-            hbm,
+            cache_hbm,
             keys_stage.at[pl.ds(piece, 1)],
             sem,
             geometry,
-            copy.page,
-            pl.multiple_of(copy.lane, NUM_LANES),
-            copy.size,
+            page,
+            pl.multiple_of(lane, NUM_LANES),
+            size,
         )
-    return sum(copy.size for copy in plan)
+    return sum(size for _, _, size in plan)
 
 
 def word_rows(keys_ref: jax.Array) -> jax.Array:
@@ -376,53 +345,6 @@ def slab_scores(logits, head_weights, slab, num_keys):
     return jnp.sum(bf16_product(relu, weights), axis=0)
 
 
-class DecodeStage(NamedTuple):
-    """One stage of DecodeScratch: the buffers an item's copies fill and its
-    compute reads."""
-
-    index: jax.Array
-    keys: jax.Array
-    key_rows: jax.Array
-    queries: jax.Array
-    weights: jax.Array
-    scores: jax.Array
-    run_firsts: jax.Array
-    run_requests: jax.Array
-    counts: jax.Array
-    sems: jax.Array
-
-    def sem(self, kind: int) -> jax.Array:
-        return self.sems.at[kind, self.index]
-
-
-class DecodeScratch(NamedTuple):
-    """The decode phase's scratch: each array holds DECODE_STAGES buffers along
-    its leading axis; item i uses buffer i % DECODE_STAGES."""
-
-    keys: jax.Array
-    queries: jax.Array
-    weights: jax.Array
-    scores: jax.Array
-    run_firsts: jax.Array
-    run_requests: jax.Array
-    counts: jax.Array
-    sems: jax.Array
-
-    def stage(self, index: jax.Array) -> DecodeStage:
-        return DecodeStage(
-            index=index,
-            keys=self.keys.at[index],
-            key_rows=word_rows(self.keys).at[index],
-            queries=self.queries.at[index],
-            weights=self.weights.at[index],
-            scores=self.scores.at[index],
-            run_firsts=self.run_firsts.at[index],
-            run_requests=self.run_requests.at[index],
-            counts=self.counts.at[index],
-            sems=self.sems,
-        )
-
-
 # An entry is one (request, kv block) pair of an item; consecutive entries of
 # one request form a run, whose tokens are staged once.
 (
@@ -436,113 +358,8 @@ class DecodeScratch(NamedTuple):
 ) = range(7)
 
 
-def decode_pair(scalars, index):
-    """(request, kv block) of decode pair index."""
-    packed = scalars.decode_pairs[index]
-    return lax.shift_right_logical(packed, REQUEST_SHIFT), packed & INDEX_MASK
-
-
-class ItemEntries(NamedTuple):
-    """A decode item's entries: entry e is decode pair first + e, live below
-    live_entries."""
-
-    first: jax.Array
-    live_entries: jax.Array
-
-
-def item_entries(scalars, item) -> ItemEntries:
-    pairs_per_item = DECODE_SLOTS >> scalars.counts[COUNT_LOG2_PAIR_TOKENS]
-    first = item * pairs_per_item
-    return ItemEntries(
-        first=first,
-        live_entries=jnp.clip(
-            scalars.counts[COUNT_DECODE_PAIRS] - first, 0, pairs_per_item
-        ),
-    )
-
-
-def stage_decode_entry(scalars, hbm, stage, geometry, entries, entry, run):
-    """Record entry's run, the item's last run before it given, and start its
-    key copies, which move nothing for a dead entry; returns (the run, live
-    pieces)."""
-    request, block = decode_pair(scalars, entries.first + entry)
-    is_live = entry < entries.live_entries
-    entry_run = scalars.decode_runs[entries.first + entry]
-    opens_run = jnp.logical_and(is_live, entry_run != run)
-    # Note (david): an entry that opens no run records into the spare last
-    # element, so the stores need no branch.
-    column = jnp.where(opens_run, entry_run, DECODE_SLOTS)
-    stage.run_firsts[column] = entry
-    stage.run_requests[column] = request
-    plan = plan_key_copies(
-        scalars, geometry, request, block, scalars.kv_lens[request], is_live
-    )
-    live_pieces = start_planned_copies(
-        hbm,
-        stage.keys.at[pl.ds(entry * geometry.pieces, geometry.pieces)],
-        stage.sem(SEM_KEYS),
-        geometry,
-        plan,
-    )
-    return jnp.where(is_live, entry_run, run), live_pieces
-
-
-def record_decode_entries(stage, entries, run, live_pieces):
-    stage.counts[STAGED_FIRST_PAIR] = entries.first
-    stage.counts[STAGED_ENTRIES] = entries.live_entries
-    stage.counts[STAGED_RUNS] = run + 1
-    stage.counts[STAGED_PIECES] = live_pieces
-
-
-def stage_decode_entries(scalars, hbm, stage, geometry, item):
-    """Record the item's runs and start its entries' key copies."""
-    entries = item_entries(scalars, item)
-    run = jnp.int32(-1)
-    live_pieces = 0
-    for entry in range(DECODE_SLOTS):
-        run, pieces = stage_decode_entry(
-            scalars, hbm, stage, geometry, entries, entry, run
-        )
-        live_pieces += pieces
-    record_decode_entries(stage, entries, run, live_pieces)
-
-
-def run_bounds(stage, run):
-    """(first entry, entry count, request) of one of the item's runs."""
-    counts = stage.counts
-    first = stage.run_firsts[run]
-    is_last = run + 1 >= counts[STAGED_RUNS]
-    end = jnp.where(
-        is_last,
-        counts[STAGED_ENTRIES],
-        stage.run_firsts[jnp.minimum(run + 1, DECODE_SLOTS)],
-    )
-    return first, end - first, stage.run_requests[run]
-
-
-def start_decode_queries(scalars, hbm, stage):
-    """Start each run's query and weight copies, its request's tokens to
-    rows [run * pair tokens, + q_len)."""
-    log2_tokens = scalars.counts[COUNT_LOG2_PAIR_TOKENS]
-
-    def start_run(run, rows):
-        _, _, request = run_bounds(stage, run)
-        q_start = scalars.cu_q_lens[request]
-        q_len = scalars.cu_q_lens[request + 1] - q_start
-        for source, stage_ref in (
-            (hbm.queries, stage.queries),
-            (hbm.weights, stage.weights),
-        ):
-            pltpu.make_async_copy(
-                source.at[pl.ds(q_start, q_len)],
-                stage_ref.at[pl.ds(run << log2_tokens, q_len)],
-                stage.sem(SEM_QUERIES),
-            ).start()
-        return rows + q_len
-
-    stage.counts[STAGED_ROWS] = lax.fori_loop(
-        0, stage.counts[STAGED_RUNS], start_run, 0
-    )
+# A stage's SMEM record: the rows its last score copy moves.
+ITEM_SCORES, NUM_ITEM_FIELDS = range(2)
 
 
 def wait_staged(stage_ref, count, sem):
@@ -551,118 +368,245 @@ def wait_staged(stage_ref, count, sem):
     pltpu.make_async_copy(staged, staged, sem).wait()
 
 
-def compute_decode_slot(scalars, stage, geometry, item, slot):
-    """Score slot (entry e, token offset o) against its staged kv block into
-    score row o * pairs_per_item + e, so an offset's entries are adjacent."""
-    log2_tokens = scalars.counts[COUNT_LOG2_PAIR_TOKENS]
-    pairs_per_item = DECODE_SLOTS >> log2_tokens
-    tiles = geometry.block_kv // NUM_LANES
-    entry = slot >> log2_tokens
-    offset = slot & ((1 << log2_tokens) - 1)
-    run = scalars.decode_runs[item * pairs_per_item + entry]
-    row = (run << log2_tokens) + offset
-    weights = jnp.concatenate(
-        [stage.weights[row]] * (geometry.chunk_keys // NUM_LANES), axis=1
-    )
-    score_index = offset * pairs_per_item + entry
-    stage.scores[pl.ds(pl.multiple_of(score_index * tiles, tiles), tiles)] = (
-        token_scores(
-            stage.queries[row],
+def run_decode_phase(
+    cu_q_lens_ref,
+    kv_lens_ref,
+    block_table_ref,
+    decode_pairs_ref,
+    decode_runs_ref,
+    counts_ref,
+    queries_hbm,
+    weights_hbm,
+    cache_hbm,
+    scores_hbm,
+    keys_ref,
+    queries_ref,
+    weights_ref,
+    scores_ref,
+    run_firsts_ref,
+    run_requests_ref,
+    staged_counts_ref,
+    sems_ref,
+    *,
+    geometry: KvGeometry,
+):
+    """Prefetch, score and drain decode items in a ring of DECODE_STAGES."""
+    key_rows_ref = word_rows(keys_ref)
+
+    def decode_pair(index):
+        """(request, kv block) of decode pair index."""
+        packed = decode_pairs_ref[index]
+        return (
+            lax.shift_right_logical(packed, REQUEST_SHIFT),
+            packed & INDEX_MASK,
+        )
+
+    def item_entries(item) -> tuple[jax.Array, jax.Array]:
+        """The first decode pair of this item and its number of live pairs."""
+        pairs_per_item = DECODE_SLOTS >> counts_ref[COUNT_LOG2_PAIR_TOKENS]
+        first = item * pairs_per_item
+        return first, jnp.clip(
+            counts_ref[COUNT_DECODE_PAIRS] - first, 0, pairs_per_item
+        )
+
+    def stage_decode_entry(stage, entries, entry, run):
+        """Record the entry's run and start its key copies.
+
+        A dead entry moves nothing. Return the run and live piece count.
+        """
+        first, live_entries = entries
+        request, block = decode_pair(first + entry)
+        is_live = entry < live_entries
+        entry_run = decode_runs_ref[first + entry]
+        opens_run = jnp.logical_and(is_live, entry_run != run)
+        # Note (david): an entry that opens no run records into the spare last
+        # element, so the stores need no branch.
+        column = jnp.where(opens_run, entry_run, DECODE_SLOTS)
+        run_firsts_ref.at[stage][column] = entry
+        run_requests_ref.at[stage][column] = request
+        plan = plan_key_copies(
+            block_table_ref,
+            geometry,
+            request,
+            block,
+            kv_lens_ref[request],
+            is_live,
+        )
+        live_pieces = start_planned_copies(
+            cache_hbm,
+            keys_ref.at[stage].at[
+                pl.ds(entry * geometry.pieces, geometry.pieces)
+            ],
+            sems_ref.at[SEM_KEYS, stage],
+            geometry,
+            plan,
+        )
+        return jnp.where(is_live, entry_run, run), live_pieces
+
+    def record_decode_entries(stage, entries, run, live_pieces):
+        counts = staged_counts_ref.at[stage]
+        counts[STAGED_FIRST_PAIR], counts[STAGED_ENTRIES] = entries
+        counts[STAGED_RUNS] = run + 1
+        counts[STAGED_PIECES] = live_pieces
+
+    def stage_decode_entries(stage, item):
+        """Record the item's runs and start its entries' key copies."""
+        entries = item_entries(item)
+        run = jnp.int32(-1)
+        live_pieces = 0
+        for entry in range(DECODE_SLOTS):
+            run, pieces = stage_decode_entry(stage, entries, entry, run)
+            live_pieces += pieces
+        record_decode_entries(stage, entries, run, live_pieces)
+
+    def run_bounds(stage, run):
+        """(first entry, entry count, request) of one of the item's runs."""
+        counts = staged_counts_ref.at[stage]
+        first = run_firsts_ref.at[stage][run]
+        is_last = run + 1 >= counts[STAGED_RUNS]
+        end = jnp.where(
+            is_last,
+            counts[STAGED_ENTRIES],
+            run_firsts_ref.at[stage][jnp.minimum(run + 1, DECODE_SLOTS)],
+        )
+        return first, end - first, run_requests_ref.at[stage][run]
+
+    def start_decode_queries(stage):
+        """Start each run's query and weight copies, its request's tokens to
+        rows [run * pair tokens, + q_len)."""
+        log2_tokens = counts_ref[COUNT_LOG2_PAIR_TOKENS]
+
+        def start_run(run, rows):
+            _, _, request = run_bounds(stage, run)
+            q_start = cu_q_lens_ref[request]
+            q_len = cu_q_lens_ref[request + 1] - q_start
+            for source, stage_ref in (
+                (queries_hbm, queries_ref.at[stage]),
+                (weights_hbm, weights_ref.at[stage]),
+            ):
+                pltpu.make_async_copy(
+                    source.at[pl.ds(q_start, q_len)],
+                    stage_ref.at[pl.ds(run << log2_tokens, q_len)],
+                    sems_ref.at[SEM_QUERIES, stage],
+                ).start()
+            return rows + q_len
+
+        staged_counts_ref.at[stage][STAGED_ROWS] = lax.fori_loop(
+            0, staged_counts_ref.at[stage][STAGED_RUNS], start_run, 0
+        )
+
+    def compute_decode_slot(stage, item, slot):
+        """Score slot (entry e, token offset o) against its staged kv block into
+        score row o * pairs_per_item + e, so an offset's entries are adjacent.
+        """
+        log2_tokens = counts_ref[COUNT_LOG2_PAIR_TOKENS]
+        pairs_per_item = DECODE_SLOTS >> log2_tokens
+        tiles = geometry.block_kv // NUM_LANES
+        entry = slot >> log2_tokens
+        offset = slot & ((1 << log2_tokens) - 1)
+        run = decode_runs_ref[item * pairs_per_item + entry]
+        row = (run << log2_tokens) + offset
+        weights = jnp.concatenate(
+            [weights_ref.at[stage][row]] * (geometry.chunk_keys // NUM_LANES),
+            axis=1,
+        )
+        score_index = offset * pairs_per_item + entry
+        scores_ref.at[stage][
+            pl.ds(pl.multiple_of(score_index * tiles, tiles), tiles)
+        ] = token_scores(
+            queries_ref.at[stage][row],
             weights,
-            stage.key_rows,
+            key_rows_ref.at[stage],
             entry * geometry.pieces,
             geometry,
         )
-    )
 
+    def start_decode_scores(stage):
+        """Start, per run and token, one copy of the run's adjacent score rows
+        to the token's row, and record the rows copied for the wait."""
+        log2_tokens = counts_ref[COUNT_LOG2_PAIR_TOKENS]
+        pairs_per_item = DECODE_SLOTS >> log2_tokens
+        tiles = geometry.block_kv // NUM_LANES
 
-def start_decode_scores(scalars, hbm, stage, geometry):
-    """Start, per run and token, one copy of the run's adjacent score rows
-    to the token's row, and record the rows copied for the wait."""
-    log2_tokens = scalars.counts[COUNT_LOG2_PAIR_TOKENS]
-    pairs_per_item = DECODE_SLOTS >> log2_tokens
-    tiles = geometry.block_kv // NUM_LANES
+        def start_run(run, rows):
+            first, length, request = run_bounds(stage, run)
+            q_start = cu_q_lens_ref[request]
+            _, block = decode_pair(
+                staged_counts_ref.at[stage][STAGED_FIRST_PAIR] + first
+            )
+            num_rows = pl.multiple_of(length * tiles, tiles)
 
-    def start_run(run, rows):
-        first, length, request = run_bounds(stage, run)
-        q_start = scalars.cu_q_lens[request]
-        _, block = decode_pair(scalars, stage.counts[STAGED_FIRST_PAIR] + first)
-        num_rows = pl.multiple_of(length * tiles, tiles)
+            def start_token(offset, carry):
+                source = (offset * pairs_per_item + first) * tiles
+                pltpu.make_async_copy(
+                    scores_ref.at[stage].at[
+                        pl.ds(pl.multiple_of(source, tiles), num_rows)
+                    ],
+                    scores_hbm.at[
+                        q_start + offset,
+                        pl.ds(pl.multiple_of(block * tiles, tiles), num_rows),
+                    ],
+                    sems_ref.at[SEM_SCORES, stage],
+                ).start()
+                return carry
 
-        def start_token(offset, carry):
-            source = (offset * pairs_per_item + first) * tiles
-            pltpu.make_async_copy(
-                stage.scores.at[pl.ds(pl.multiple_of(source, tiles), num_rows)],
-                hbm.scores.at[
-                    q_start + offset,
-                    pl.ds(pl.multiple_of(block * tiles, tiles), num_rows),
-                ],
-                stage.sem(SEM_SCORES),
-            ).start()
-            return carry
+            q_len = cu_q_lens_ref[request + 1] - q_start
+            lax.fori_loop(0, q_len, start_token, 0)
+            return rows + q_len * num_rows
 
-        q_len = scalars.cu_q_lens[request + 1] - q_start
-        lax.fori_loop(0, q_len, start_token, 0)
-        return rows + q_len * num_rows
+        staged_counts_ref.at[stage][STAGED_SCORES] = lax.fori_loop(
+            0, staged_counts_ref.at[stage][STAGED_RUNS], start_run, 0
+        )
 
-    stage.counts[STAGED_SCORES] = lax.fori_loop(
-        0, stage.counts[STAGED_RUNS], start_run, 0
-    )
-
-
-def wait_decode_scores(stage):
-    wait_staged(
-        stage.scores, stage.counts[STAGED_SCORES], stage.sem(SEM_SCORES)
-    )
-
-
-def run_decode_item(scalars, hbm, scratch, geometry, item):
-    """Wait for the item's copies, compute its slots, stage item +
-    DECODE_LOOKAHEAD, and start the item's score copies. Entry e of the ahead
-    item stages after slot e, since an earlier slot may read its buffer."""
-    stage = scratch.stage(lax.rem(item, DECODE_STAGES))
-    ahead_item = item + DECODE_LOOKAHEAD
-    ahead = scratch.stage(lax.rem(ahead_item, DECODE_STAGES))
-    wait_staged(
-        stage.keys.at[:, :, :, pl.ds(0, geometry.piece_keys)],
-        stage.counts[STAGED_PIECES],
-        stage.sem(SEM_KEYS),
-    )
-    for stage_ref in (stage.queries, stage.weights):
+    def wait_decode_scores(stage):
         wait_staged(
-            stage_ref, stage.counts[STAGED_ROWS], stage.sem(SEM_QUERIES)
+            scores_ref.at[stage],
+            staged_counts_ref.at[stage][STAGED_SCORES],
+            sems_ref.at[SEM_SCORES, stage],
         )
 
-    @pl.when(item >= DECODE_STAGES)
-    def _free_scores():
-        wait_decode_scores(stage)
+    def run_decode_item(item, carry):
+        """Score the current item while staging item + DECODE_LOOKAHEAD.
 
-    entries = item_entries(scalars, ahead_item)
-    run = jnp.int32(-1)
-    live_pieces = 0
-    for slot in range(DECODE_SLOTS):
-        compute_decode_slot(scalars, stage, geometry, item, slot)
-        run, pieces = stage_decode_entry(
-            scalars, hbm, ahead, geometry, entries, slot, run
+        Stage entry e after slot e, since earlier slots may read its buffer.
+        """
+        stage = lax.rem(item, DECODE_STAGES)
+        ahead_item = item + DECODE_LOOKAHEAD
+        ahead = lax.rem(ahead_item, DECODE_STAGES)
+        wait_staged(
+            keys_ref.at[stage].at[:, :, :, pl.ds(0, geometry.piece_keys)],
+            staged_counts_ref.at[stage][STAGED_PIECES],
+            sems_ref.at[SEM_KEYS, stage],
         )
-        live_pieces += pieces
-    record_decode_entries(ahead, entries, run, live_pieces)
-    start_decode_queries(scalars, hbm, ahead)
-    start_decode_scores(scalars, hbm, stage, geometry)
+        for stage_ref in (queries_ref.at[stage], weights_ref.at[stage]):
+            wait_staged(
+                stage_ref,
+                staged_counts_ref.at[stage][STAGED_ROWS],
+                sems_ref.at[SEM_QUERIES, stage],
+            )
 
+        @pl.when(item >= DECODE_STAGES)
+        def _free_scores():
+            wait_decode_scores(stage)
 
-def run_decode_phase(scalars, hbm, scratch, geometry):
-    """The decode items, one loop step each on the stage of its index."""
-    num_items = scalars.counts[COUNT_DECODE_ITEMS]
-
-    def stage_item(item, carry):
-        stage = scratch.stage(item)
-        stage_decode_entries(scalars, hbm, stage, geometry, item)
-        start_decode_queries(scalars, hbm, stage)
+        entries = item_entries(ahead_item)
+        run = jnp.int32(-1)
+        live_pieces = 0
+        for slot in range(DECODE_SLOTS):
+            compute_decode_slot(stage, item, slot)
+            run, pieces = stage_decode_entry(ahead, entries, slot, run)
+            live_pieces += pieces
+        record_decode_entries(ahead, entries, run, live_pieces)
+        start_decode_queries(ahead)
+        start_decode_scores(stage)
         return carry
 
-    def run_item(item, carry):
-        run_decode_item(scalars, hbm, scratch, geometry, item)
+    num_items = counts_ref[COUNT_DECODE_ITEMS]
+
+    def stage_item(item, carry):
+        stage = item
+        stage_decode_entries(stage, item)
+        start_decode_queries(stage)
         return carry
 
     def drain(item, carry):
@@ -670,60 +614,13 @@ def run_decode_phase(scalars, hbm, scratch, geometry):
         # in flight.
         @pl.when(item < num_items)
         def _drain():
-            wait_decode_scores(scratch.stage(item))
+            wait_decode_scores(item)
 
         return carry
 
     lax.fori_loop(0, DECODE_LOOKAHEAD, stage_item, 0)
-    lax.fori_loop(0, num_items, run_item, 0)
+    lax.fori_loop(0, num_items, run_decode_item, 0)
     lax.fori_loop(0, DECODE_STAGES, drain, 0)
-
-
-# A stage's SMEM record: the rows its last score copy moves.
-ITEM_SCORES, NUM_ITEM_FIELDS = range(2)
-
-
-class PrefillStage(NamedTuple):
-    """One stage of the prefill phase's keys, scores and item record."""
-
-    index: jax.Array
-    keys: jax.Array
-    key_rows: jax.Array
-    scores: jax.Array
-    score_rows: jax.Array
-    items: jax.Array
-    sems: jax.Array
-
-    def sem(self, kind: int) -> jax.Array:
-        return self.sems.at[kind, self.index]
-
-
-class PrefillScratch(NamedTuple):
-    """The prefill phase's scratch: keys, scores and item records
-    PREFILL_STAGES buffers along their leading axis, item i in buffer i %
-    PREFILL_STAGES; queries and weights a q block parity."""
-
-    keys: jax.Array
-    queries: jax.Array
-    weights: jax.Array
-    head_queries: jax.Array
-    head_weights: jax.Array
-    scores: jax.Array
-    items: jax.Array
-    sems: jax.Array
-
-    def stage(self, index: jax.Array) -> PrefillStage:
-        stages, tokens, pitch, _ = self.scores.shape
-        score_rows = self.scores.reshape(stages, tokens * pitch, NUM_LANES)
-        return PrefillStage(
-            index=index,
-            keys=self.keys.at[index],
-            key_rows=word_rows(self.keys).at[index],
-            scores=self.scores.at[index],
-            score_rows=score_rows.at[index],
-            items=self.items.at[index],
-            sems=self.sems,
-        )
 
 
 class QueryBlock(NamedTuple):
@@ -737,13 +634,13 @@ class QueryBlock(NamedTuple):
     num_blocks: jax.Array
 
 
-def query_block(scalars, ordinal) -> QueryBlock:
+def query_block(prefill_table_ref, ordinal) -> QueryBlock:
     """Prefill q block `ordinal` from the prefill table, its fields read
     independently of each other."""
-    max_q_blocks = scalars.prefill_table.shape[0] // NUM_BLOCK_FIELDS
+    max_q_blocks = prefill_table_ref.shape[0] // NUM_BLOCK_FIELDS
     index = jnp.minimum(ordinal, max_q_blocks - 1)
     fields = [
-        scalars.prefill_table[field * max_q_blocks + index]
+        prefill_table_ref[field * max_q_blocks + index]
         for field in range(NUM_BLOCK_FIELDS)
     ]
     return QueryBlock(
@@ -762,183 +659,205 @@ class PrefillItem(NamedTuple):
     block: jax.Array
     q_start: jax.Array
     q_count: jax.Array
-    copies: tuple[PieceCopy, ...]
+    copies: tuple[tuple[jax.Array, jax.Array, jax.Array], ...]
 
 
-def plan_prefill_item(scalars, geometry, item, state):
-    """The PrefillItem of item at (q block, kv block) state, all scalar
-    work, and the next item's state."""
-    ordinal, block = state
-    is_live = item < scalars.counts[COUNT_PREFILL_ITEMS]
-    query = query_block(scalars, ordinal)
-    copies = plan_key_copies(
-        scalars, geometry, query.request, block, query.frontier, is_live
-    )
-    wraps = block + 1 >= query.num_blocks
-    next_state = (
-        ordinal + wraps.astype(jnp.int32),
-        jnp.where(wraps, 0, block + 1),
-    )
-    return PrefillItem(block, query.q_start, query.q_count, copies), next_state
+def run_prefill_phase(
+    block_table_ref,
+    prefill_table_ref,
+    counts_ref,
+    queries_hbm,
+    weights_hbm,
+    cache_hbm,
+    scores_hbm,
+    keys_ref,
+    queries_ref,
+    weights_ref,
+    head_queries_ref,
+    head_weights_ref,
+    scores_ref,
+    items_ref,
+    sems_ref,
+    *,
+    geometry: KvGeometry,
+):
+    """Open each prefill query block once and stream its KV blocks."""
+    key_rows_ref = word_rows(keys_ref)
+    stages, tokens, pitch, _ = scores_ref.shape
+    score_rows_ref = scores_ref.reshape(stages, tokens * pitch, NUM_LANES)
 
-
-def build_head_major(scratch, parity):
-    """The q block's queries and weight columns as head-major slabs: query
-    row h * SLAB_TOKENS + t and weight column [h, t] hold token t's head h."""
-    num_heads = scratch.queries.shape[2]
-
-    def build_slab(slab, carry):
-        first = pl.multiple_of(slab * SLAB_TOKENS, SLAB_TOKENS)
-        tokens = pl.ds(first, SLAB_TOKENS)
-        scratch.head_queries[slab] = jnp.swapaxes(
-            scratch.queries[parity, tokens], 0, 1
-        ).reshape(num_heads * SLAB_TOKENS, INDEX_HEAD_DIM)
-        scratch.head_weights[slab] = jnp.swapaxes(
-            scratch.weights[parity, tokens], 0, 1
+    def plan_prefill_item(item, state):
+        """The PrefillItem of item at (q block, kv block) state, all scalar
+        work, and the next item's state."""
+        ordinal, block = state
+        is_live = item < counts_ref[COUNT_PREFILL_ITEMS]
+        query = query_block(prefill_table_ref, ordinal)
+        copies = plan_key_copies(
+            block_table_ref,
+            geometry,
+            query.request,
+            block,
+            query.frontier,
+            is_live,
         )
-        return carry
+        wraps = block + 1 >= query.num_blocks
+        next_state = (
+            ordinal + wraps.astype(jnp.int32),
+            jnp.where(wraps, 0, block + 1),
+        )
+        return (
+            PrefillItem(block, query.q_start, query.q_count, copies),
+            next_state,
+        )
 
-    lax.fori_loop(0, NUM_SLABS, build_slab, 0)
+    def build_head_major(parity):
+        """The q block's queries and weight columns as head-major slabs: query
+        row h * SLAB_TOKENS + t and weight column [h, t] hold token t's head h.
+        """
+        num_heads = queries_ref.shape[2]
 
+        def build_slab(slab, carry):
+            first = pl.multiple_of(slab * SLAB_TOKENS, SLAB_TOKENS)
+            tokens = pl.ds(first, SLAB_TOKENS)
+            head_queries_ref[slab] = jnp.swapaxes(
+                queries_ref[parity, tokens], 0, 1
+            ).reshape(num_heads * SLAB_TOKENS, INDEX_HEAD_DIM)
+            head_weights_ref[slab] = jnp.swapaxes(
+                weights_ref[parity, tokens], 0, 1
+            )
+            return carry
 
-def start_query_copies(scalars, hbm, scratch, ordinal):
-    """Start q block ordinal's query and weight copies into the buffers of
-    its parity; past the last q block they move nothing."""
-    query = query_block(scalars, ordinal)
-    is_live = ordinal < scalars.counts[COUNT_PREFILL_BLOCKS]
-    count = jnp.where(is_live, query.q_count, 0)
-    parity = lax.rem(ordinal, PREFILL_STAGES)
-    for source, stage_ref in (
-        (hbm.queries, scratch.queries),
-        (hbm.weights, scratch.weights),
-    ):
+        lax.fori_loop(0, NUM_SLABS, build_slab, 0)
+
+    def start_query_copies(ordinal):
+        """Start q block ordinal's query and weight copies into the buffers of
+        its parity; past the last q block they move nothing."""
+        query = query_block(prefill_table_ref, ordinal)
+        is_live = ordinal < counts_ref[COUNT_PREFILL_BLOCKS]
+        count = jnp.where(is_live, query.q_count, 0)
+        parity = lax.rem(ordinal, PREFILL_STAGES)
+        for source, stage_ref in (
+            (queries_hbm, queries_ref),
+            (weights_hbm, weights_ref),
+        ):
+            pltpu.make_async_copy(
+                source.at[pl.ds(jnp.where(is_live, query.q_start, 0), count)],
+                stage_ref.at[parity, pl.ds(0, count)],
+                sems_ref.at[SEM_QUERIES, parity],
+            ).start()
+
+    def open_query_block(ordinal):
+        """Wait for q block ordinal's query and weight copies, start the next q
+        block's into the other parity, and build ordinal's head-major slabs."""
+        parity = lax.rem(ordinal, PREFILL_STAGES)
+        count = query_block(prefill_table_ref, ordinal).q_count
+        for stage_ref in (queries_ref, weights_ref):
+            wait_staged(
+                stage_ref.at[parity], count, sems_ref.at[SEM_QUERIES, parity]
+            )
+        start_query_copies(ordinal + 1)
+        build_head_major(parity)
+
+    def compute_prefill_item(stage):
+        """Score the open q block's tokens against the staged kv block into the
+        score stage, a token's key tiles score_pitch rows apart."""
+        tiles_per_chunk = geometry.chunk_keys // NUM_LANES
+        for chunk in range(geometry.block_kv // geometry.chunk_keys):
+            start = chunk * geometry.chunk_keys
+            keys, scales = chunk_keys(
+                key_rows_ref.at[stage],
+                start // geometry.piece_keys,
+                (start % geometry.piece_keys) // NUM_LANES,
+                tiles_per_chunk,
+            )
+            scale_row = jnp.concatenate(
+                [scales[tile : tile + 1] for tile in range(tiles_per_chunk)],
+                axis=1,
+            )
+            for slab in range(NUM_SLABS):
+                logits = jnp.dot(
+                    head_queries_ref[slab],
+                    keys,
+                    preferred_element_type=jnp.float32,
+                )
+                acc = (
+                    slab_scores(
+                        logits, head_weights_ref, slab, geometry.chunk_keys
+                    )
+                    * scale_row
+                )
+                for tile in range(tiles_per_chunk):
+                    first_row = (
+                        slab * SLAB_TOKENS * pitch
+                        + chunk * tiles_per_chunk
+                        + tile
+                    )
+                    score_rows_ref.at[stage][
+                        pl.ds(first_row, SLAB_TOKENS, stride=pitch)
+                    ] = acc[:, tile * NUM_LANES : (tile + 1) * NUM_LANES]
+
+    def prefill_scores_window(stage, count):
+        tiles = geometry.block_kv // NUM_LANES
+        return scores_ref.at[stage].at[pl.ds(0, count), pl.ds(0, tiles)]
+
+    def start_prefill_scores(stage, record):
+        """Start the copy of the item's scores to its tokens' rows."""
+        tiles = geometry.block_kv // NUM_LANES
         pltpu.make_async_copy(
-            source.at[pl.ds(jnp.where(is_live, query.q_start, 0), count)],
-            stage_ref.at[parity, pl.ds(0, count)],
-            scratch.sems.at[SEM_QUERIES, parity],
+            prefill_scores_window(stage, record.q_count),
+            scores_hbm.at[
+                pl.ds(record.q_start, record.q_count),
+                pl.ds(pl.multiple_of(record.block * tiles, tiles), tiles),
+            ],
+            sems_ref.at[SEM_SCORES, stage],
         ).start()
+        items_ref.at[stage][ITEM_SCORES] = record.q_count
 
+    def wait_prefill_scores(stage):
+        window = prefill_scores_window(stage, items_ref.at[stage][ITEM_SCORES])
+        sem = sems_ref.at[SEM_SCORES, stage]
+        pltpu.make_async_copy(window, window, sem).wait()
 
-def open_query_block(scalars, hbm, scratch, ordinal):
-    """Wait for q block ordinal's query and weight copies, start the next q
-    block's into the other parity, and build ordinal's head-major slabs."""
-    parity = lax.rem(ordinal, PREFILL_STAGES)
-    count = query_block(scalars, ordinal).q_count
-    for stage_ref in (scratch.queries, scratch.weights):
+    def start_prefill_keys(item, record):
+        """Start the item's key copies into its stage; returns the live piece
+        count."""
+        stage = lax.rem(item, PREFILL_STAGES)
+        return start_planned_copies(
+            cache_hbm,
+            keys_ref.at[stage],
+            sems_ref.at[SEM_KEYS, stage],
+            geometry,
+            record.copies,
+        )
+
+    def run_prefill_item(item, carry):
+        """Start the next item's key copies, wait for this item's keys and the
+        score copy that last read its stage, score, and start this item's score
+        copy. Item + 2 is planned among the compute."""
+        record, pieces, next_record, state = carry
+        next_pieces = start_prefill_keys(item + 1, next_record)
+        stage = lax.rem(item, PREFILL_STAGES)
         wait_staged(
-            stage_ref.at[parity], count, scratch.sems.at[SEM_QUERIES, parity]
+            keys_ref.at[stage].at[:, :, :, pl.ds(0, geometry.piece_keys)],
+            pieces,
+            sems_ref.at[SEM_KEYS, stage],
         )
-    start_query_copies(scalars, hbm, scratch, ordinal + 1)
-    build_head_major(scratch, parity)
-
-
-def compute_prefill_item(scratch, stage, geometry):
-    """Score the open q block's tokens against the staged kv block into the
-    score stage, a token's key tiles score_pitch rows apart."""
-    pitch = stage.scores.shape[1]
-    tiles_per_chunk = geometry.chunk_keys // NUM_LANES
-    for chunk in range(geometry.block_kv // geometry.chunk_keys):
-        start = chunk * geometry.chunk_keys
-        keys, scales = chunk_keys(
-            stage.key_rows,
-            start // geometry.piece_keys,
-            (start % geometry.piece_keys) // NUM_LANES,
-            tiles_per_chunk,
-        )
-        scale_row = jnp.concatenate(
-            [scales[tile : tile + 1] for tile in range(tiles_per_chunk)], axis=1
-        )
-        for slab in range(NUM_SLABS):
-            logits = jnp.dot(
-                scratch.head_queries[slab],
-                keys,
-                preferred_element_type=jnp.float32,
-            )
-            acc = (
-                slab_scores(
-                    logits, scratch.head_weights, slab, geometry.chunk_keys
-                )
-                * scale_row
-            )
-            for tile in range(tiles_per_chunk):
-                first_row = (
-                    slab * SLAB_TOKENS * pitch + chunk * tiles_per_chunk + tile
-                )
-                stage.score_rows[
-                    pl.ds(first_row, SLAB_TOKENS, stride=pitch)
-                ] = acc[:, tile * NUM_LANES : (tile + 1) * NUM_LANES]
-
-
-def prefill_scores_window(stage, geometry, count):
-    tiles = geometry.block_kv // NUM_LANES
-    return stage.scores.at[pl.ds(0, count), pl.ds(0, tiles)]
-
-
-def start_prefill_scores(hbm, stage, geometry, record):
-    """Start the copy of the item's scores to its tokens' rows."""
-    tiles = geometry.block_kv // NUM_LANES
-    pltpu.make_async_copy(
-        prefill_scores_window(stage, geometry, record.q_count),
-        hbm.scores.at[
-            pl.ds(record.q_start, record.q_count),
-            pl.ds(pl.multiple_of(record.block * tiles, tiles), tiles),
-        ],
-        stage.sem(SEM_SCORES),
-    ).start()
-    stage.items[ITEM_SCORES] = record.q_count
-
-
-def wait_prefill_scores(stage, geometry):
-    window = prefill_scores_window(stage, geometry, stage.items[ITEM_SCORES])
-    pltpu.make_async_copy(window, window, stage.sem(SEM_SCORES)).wait()
-
-
-def start_prefill_keys(hbm, scratch, geometry, item, record):
-    """Start the item's key copies into its stage; returns the live piece
-    count."""
-    stage = scratch.stage(lax.rem(item, PREFILL_STAGES))
-    return start_planned_copies(
-        hbm, stage.keys, stage.sem(SEM_KEYS), geometry, record.copies
-    )
-
-
-def run_prefill_item(scalars, hbm, scratch, geometry, item, carry):
-    """Start the next item's key copies, wait for this item's keys and the
-    score copy that last read its stage, score, and start this item's score
-    copy. Item + 2 is planned among the compute."""
-    record, pieces, next_record, state = carry
-    next_pieces = start_prefill_keys(
-        hbm, scratch, geometry, item + 1, next_record
-    )
-    stage = scratch.stage(lax.rem(item, PREFILL_STAGES))
-    wait_staged(
-        stage.keys.at[:, :, :, pl.ds(0, geometry.piece_keys)],
-        pieces,
-        stage.sem(SEM_KEYS),
-    )
-    wait_prefill_scores(stage, geometry)
-    compute_prefill_item(scratch, stage, geometry)
-    later_record, later_state = plan_prefill_item(
-        scalars, geometry, item + 2, state
-    )
-    start_prefill_scores(hbm, stage, geometry, record)
-    return next_record, next_pieces, later_record, later_state
-
-
-def run_prefill_phase(scalars, hbm, scratch, geometry):
-    """The prefill q blocks, each opened once and then scored against its kv
-    blocks, one item per loop step."""
+        wait_prefill_scores(stage)
+        compute_prefill_item(stage)
+        later_record, later_state = plan_prefill_item(item + 2, state)
+        start_prefill_scores(stage, record)
+        return next_record, next_pieces, later_record, later_state
 
     def run_query_block(ordinal, carry):
         first_item, items = carry
-        open_query_block(scalars, hbm, scratch, ordinal)
-        end_item = first_item + query_block(scalars, ordinal).num_blocks
+        open_query_block(ordinal)
+        end_item = (
+            first_item + query_block(prefill_table_ref, ordinal).num_blocks
+        )
         items = lax.fori_loop(
             first_item,
             end_item,
-            lambda item, items: run_prefill_item(
-                scalars, hbm, scratch, geometry, item, items
-            ),
+            run_prefill_item,
             items,
         )
         return end_item, items
@@ -946,21 +865,19 @@ def run_prefill_phase(scalars, hbm, scratch, geometry):
     zero = jnp.int32(0)
     for stage_index in range(PREFILL_STAGES):
         # Note (david): a stage's first score wait then waits for no rows.
-        scratch.stage(stage_index).items[ITEM_SCORES] = 0
-    start_query_copies(scalars, hbm, scratch, zero)
-    first_record, state = plan_prefill_item(
-        scalars, geometry, zero, (zero, zero)
-    )
-    second_record, state = plan_prefill_item(scalars, geometry, 1, state)
-    first_pieces = start_prefill_keys(hbm, scratch, geometry, 0, first_record)
+        items_ref.at[stage_index][ITEM_SCORES] = 0
+    start_query_copies(zero)
+    first_record, state = plan_prefill_item(zero, (zero, zero))
+    second_record, state = plan_prefill_item(1, state)
+    first_pieces = start_prefill_keys(0, first_record)
     lax.fori_loop(
         0,
-        scalars.counts[COUNT_PREFILL_BLOCKS],
+        counts_ref[COUNT_PREFILL_BLOCKS],
         run_query_block,
         (zero, (first_record, first_pieces, second_record, state)),
     )
     for stage_index in range(PREFILL_STAGES):
-        wait_prefill_scores(scratch.stage(stage_index), geometry)
+        wait_prefill_scores(stage_index)
 
 
 def score_pitch(block_kv: int) -> int:
@@ -1055,26 +972,30 @@ def indexer_kernel(
 ) -> None:
     """Run the decode phase, then the prefill phase, each with its own
     scratch."""
-    scalars = Scalars(
-        cu_q_lens_ref,
-        kv_lens_ref,
-        block_table_ref,
-        decode_pairs_ref,
-        decode_runs_ref,
-        prefill_table_ref,
-        counts_ref,
-    )
-    hbm = Hbm(queries_hbm, weights_hbm, cache_hbm, scores_hbm)
+    hbm = queries_hbm, weights_hbm, cache_hbm, scores_hbm
     num_heads = queries_hbm.shape[1]
     pl.run_scoped(
-        lambda *refs: run_decode_phase(
-            scalars, hbm, DecodeScratch(*refs), decode_geometry
+        functools.partial(
+            run_decode_phase,
+            cu_q_lens_ref,
+            kv_lens_ref,
+            block_table_ref,
+            decode_pairs_ref,
+            decode_runs_ref,
+            counts_ref,
+            *hbm,
+            geometry=decode_geometry,
         ),
         *decode_scratch_shapes(decode_geometry, num_heads),
     )
     pl.run_scoped(
-        lambda *refs: run_prefill_phase(
-            scalars, hbm, PrefillScratch(*refs), prefill_geometry
+        functools.partial(
+            run_prefill_phase,
+            block_table_ref,
+            prefill_table_ref,
+            counts_ref,
+            *hbm,
+            geometry=prefill_geometry,
         ),
         *prefill_scratch_shapes(prefill_geometry, num_heads),
     )

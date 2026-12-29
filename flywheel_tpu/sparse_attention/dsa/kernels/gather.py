@@ -359,7 +359,7 @@ def dsa_gather_pallas(
         so every chunk of one size shares one kernel.
       indices: (R * top_k,) int32 flat rows of top_k logical positions, a
         real token's row inside them; read in place.
-      token_meta: (T, META_WORDS) int32 rows of token_metadata.
+      token_meta: (T, META_WORDS) int32 rows of sparse_metadata.
       block_table: (B * pages_per_seq,) int32 flat block table.
       nope_cache: (num_rows, NOPE_WORDS) int32 token rows.
       rope_cache: (num_rows, ROPE_WORDS) int32 token rows.
@@ -402,135 +402,108 @@ def fused_topk_vmem_words() -> int:
     return sparse_core_vmem_words() >> FUSED_TOPK_SHIFT
 
 
-class WorkerRows(NamedTuple):
-    """A worker's part of the top-k and gather call: its local rows, each
-    row's slot chunks [first_chunk, first_chunk + chunks_per_row), and
-    whether it selects each row as the ring reaches it."""
+def worker_rows(topk, chunks_per_token: int) -> tuple:
+    """Split the worker's work into rows and slot chunks.
 
-    num_rows: jax.Array
-    first_chunk: int | jax.Array
-    chunks_per_row: int | jax.Array
-    selects_in_ring: bool
-
-
-def worker_rows(topk, chunks_per_token: int) -> WorkerRows:
-    """Row mode: the worker's top-k rows whole, each selected as the ring
+    Returns (num_rows, first_chunk, chunks_per_row, selects_in_ring).
+    Row mode: the worker's top-k rows whole, each selected as the ring
     reaches it. Split mode: the top-k selects first, then every member of a
     row's group holds the row's selection and gathers its share of the
     row's chunks."""
     if not topk.geometry.is_split:
-        return WorkerRows(topk.num_local_rows, 0, chunks_per_token, True)
+        return (topk.num_local_rows, 0, chunks_per_token, True)
     topk.run()
     topk.share_selection()
     per_part = pl.cdiv(chunks_per_token, topk.num_parts)
     first_chunk = jnp.minimum(topk.part * per_part, chunks_per_token)
     end = jnp.minimum(first_chunk + per_part, chunks_per_token)
     is_member = topk.column < topk.geometry.num_rows
-    return WorkerRows(
-        is_member.astype(jnp.int32), first_chunk, end - first_chunk, False
-    )
+    return (is_member.astype(jnp.int32), first_chunk, end - first_chunk, False)
 
 
-class TokenBuffers(NamedTuple):
-    """The top-k and gather call's metadata rows and table rows, of a token
-    and the next one, and their prefetch semaphores."""
-
-    meta: jax.Array
-    table: jax.Array
-    sems: jax.Array
-
-
-class _SelectGatherRing:
+def select_gather_ring(
+    ring: GatherRing,
+    topk,
+    first_token: jax.Array,
+    meta_buffers: jax.Array,
+    table_buffers: jax.Array,
+    sems: jax.Array,
+    *,
+    chunks_per_token: int,
+) -> None:
     """A worker's ring over its rows' slot chunks, row-major, whose start of
     a row's first chunk selects the row in row mode: while the ring's last
     chunks of the row before still gather. Each row's metadata and table
     rows are fetched during the row before."""
+    num_rows, first_chunk, chunks_per_row, selects_in_ring = worker_rows(
+        topk, chunks_per_token
+    )
+    num_chunks = num_rows * chunks_per_row
 
-    def __init__(
-        self,
-        ring: GatherRing,
-        topk,
-        rows: WorkerRows,
-        tokens: TokenBuffers,
-        first_token: jax.Array,
-        *,
-        chunks_per_token: int,
-    ):
-        self.ring = ring
-        self.topk = topk
-        self.rows = rows
-        self.tokens = tokens
-        self.first_token = first_token
-        self.chunks_per_token = chunks_per_token
-        self.num_chunks = rows.num_rows * rows.chunks_per_row
-
-    def place(self, step):
+    def place(step):
         """(local row, row, slot chunk, chunk within the row) of the
         worker's chunk step."""
-        rows = self.rows
-        local_row = step // rows.chunks_per_row
-        within = step - local_row * rows.chunks_per_row
+        local_row = step // chunks_per_row
+        within = step - local_row * chunks_per_row
         return (
             local_row,
-            self.topk.row_of(local_row),
-            rows.first_chunk + within,
+            topk.row_of(local_row),
+            first_chunk + within,
             within,
         )
 
-    def token_rows(self, local_row):
+    def token_rows(local_row):
         """(metadata row, table row) buffers of local row local_row."""
         buffer = lax.rem(local_row, NUM_PREFETCH_BUFFERS)
-        return self.tokens.meta.at[buffer], self.tokens.table.at[buffer]
+        return meta_buffers.at[buffer], table_buffers.at[buffer]
 
-    def meta_copy(self, local_row):
-        token = self.first_token + self.topk.row_of(local_row)
-        meta, _ = self.token_rows(local_row)
-        sem = self.tokens.sems.at[SEM_PREFETCH_META]
-        return self.ring.meta_copy(token, meta, sem)
+    def meta_copy(local_row):
+        token = first_token + topk.row_of(local_row)
+        meta, _ = token_rows(local_row)
+        sem = sems.at[SEM_PREFETCH_META]
+        return ring.meta_copy(token, meta, sem)
 
-    def table_copy(self, local_row):
-        meta, table = self.token_rows(local_row)
-        sem = self.tokens.sems.at[SEM_PREFETCH_TABLE]
-        return self.ring.table_copy(meta, table, sem)
+    def table_copy(local_row):
+        meta, table = token_rows(local_row)
+        sem = sems.at[SEM_PREFETCH_TABLE]
+        return ring.table_copy(meta, table, sem)
 
-    def start(self, step, stream):
+    def start(step, stream):
         """Starts chunk step's gather; returns the top-k's stream state."""
-        ring, topk = self.ring, self.topk
-        local_row, _, chunk, within = self.place(step)
-        has_next = local_row + 1 < self.rows.num_rows
+        local_row, _, chunk, within = place(step)
+        has_next = local_row + 1 < num_rows
 
         def begin_row(stream):
-            if self.rows.selects_in_ring:
+            if selects_in_ring:
                 stream = topk.select_row(local_row, stream)
-            pl.when(local_row > 0)(lambda: self.table_copy(local_row).wait())
-            pl.when(has_next)(lambda: self.meta_copy(local_row + 1).start())
+            pl.when(local_row > 0)(lambda: table_copy(local_row).wait())
+            pl.when(has_next)(lambda: meta_copy(local_row + 1).start())
             return stream
 
         stream = lax.cond(within == 0, begin_row, lambda s: s, stream)
 
-        @pl.when(has_next & (within == self.prefetch_chunk()))
+        @pl.when(has_next & (within == prefetch_chunk()))
         def _prefetch_table():
-            self.meta_copy(local_row + 1).wait()
-            self.table_copy(local_row + 1).start()
+            meta_copy(local_row + 1).wait()
+            table_copy(local_row + 1).start()
 
         first_slot = chunk * ring.chunk_slots
         ring.start_chunk(
             lax.rem(step, ring.num_buffers),
             first_slot,
-            self.index_reader(first_slot),
-            *self.token_rows(local_row),
+            index_reader(first_slot),
+            *token_rows(local_row),
         )
         return stream
 
-    def index_reader(self, first_slot):
+    def index_reader(first_slot):
         """index_at of the chunk from first_slot: the row's selection in the
         top-k's stage, or UNUSED_INDEX in the slots past it. A chunk lies
         wholly inside the selection or past it; one past it reads the
         selection's last chunk, within the stage, and drops it."""
-        ring, topk = self.ring, self.topk
         lanes = ring.num_lanes
         num_selected = topk.geometry.k
-        if num_selected == self.chunks_per_token * ring.chunk_slots:
+        if num_selected == chunks_per_token * ring.chunk_slots:
             return lambda lane: topk.out_stage[pl.ds(first_slot + lane, lanes)]
         is_selected = jnp.full((lanes,), first_slot) < num_selected
         stage_slot = jnp.minimum(first_slot, num_selected - ring.chunk_slots)
@@ -540,16 +513,16 @@ class _SelectGatherRing:
             UNUSED_INDEX,
         )
 
-    def prefetch_chunk(self):
+    def prefetch_chunk():
         """The chunk within a row that starts the next row's table copy."""
-        return self.rows.chunks_per_row // TABLE_PREFETCH_SHARE
+        return chunks_per_row // TABLE_PREFETCH_SHARE
 
-    def step(self, step, stream):
+    def run_step(step, stream):
         """Starts chunk step and finishes chunk step - GATHER_LEAD: one loop
         body, so the top-k's code exists once."""
         stream = lax.cond(
-            step < self.num_chunks,
-            functools.partial(self.start, step),
+            step < num_chunks,
+            functools.partial(start, step),
             lambda s: s,
             stream,
         )
@@ -557,28 +530,27 @@ class _SelectGatherRing:
 
         @pl.when(done >= 0)
         def _finish():
-            _, row, chunk, _ = self.place(done)
-            slot = lax.rem(done, self.ring.num_buffers)
-            self.ring.finish(row * self.chunks_per_token + chunk, slot)
+            _, row, chunk, _ = place(done)
+            slot = lax.rem(done, ring.num_buffers)
+            ring.finish(row * chunks_per_token + chunk, slot)
 
         return stream
 
-    def run(self) -> None:
-        @pl.when(self.num_chunks > 0)
-        def _work():
-            self.ring.reset()
-            # Note (david): a table copy reads its metadata row's table
-            # offset, so it is made once that row has landed.
-            for make_copy in (self.meta_copy, self.table_copy):
-                copy = make_copy(0)
-                copy.start()
-                copy.wait()
-            num_steps = self.num_chunks + GATHER_LEAD
-            lax.fori_loop(0, num_steps, self.step, self.topk.empty_stream())
-            self.ring.drain()
+    @pl.when(num_chunks > 0)
+    def _work():
+        ring.reset()
+        # Note (david): a table copy reads its metadata row's table
+        # offset, so it is made once that row has landed.
+        for make_copy in (meta_copy, table_copy):
+            copy = make_copy(0)
+            copy.start()
+            copy.wait()
+        num_steps = num_chunks + GATHER_LEAD
+        lax.fori_loop(0, num_steps, run_step, topk.empty_stream())
+        ring.drain()
 
-        if self.rows.selects_in_ring:
-            self.topk.finish_rows()
+    if selects_in_ring:
+        topk.finish_rows()
 
 
 def dsa_topk_gather_kernel(
@@ -601,10 +573,10 @@ def dsa_topk_gather_kernel(
 ) -> None:
     """The top-k of the call's score rows, and the gather of each token's
     selected rows straight from the top-k's output in the worker's VMEM, in
-    a _SelectGatherRing. The top-k writes each row's positions to
+    a pipelined ring. The top-k writes each row's positions to
     indices_hbm as well. scratch: select_gather_scratch_types, then the
     top-k's."""
-    num_tokens_scratch = len(TokenBuffers._fields)
+    num_tokens_scratch = 3  # Metadata, block table, prefetch semaphores.
     num_ring_scratch = len(scratch) - len(TOPK_SCRATCH_NAMES)
     ring = gather_ring(
         (token_meta_hbm, block_table_hbm, nope_cache_hbm, nope_out_hbm),
@@ -623,21 +595,20 @@ def dsa_topk_gather_kernel(
         geometry=topk_geometry,
     )
     first_token = ring.load_chunk_row(chunk_hbm)[CHUNK_FIRST_TOKEN]
-    _SelectGatherRing(
+    select_gather_ring(
         ring,
         topk,
-        worker_rows(topk, chunks_per_token),
-        TokenBuffers(*scratch[:num_tokens_scratch]),
         first_token,
+        *scratch[:num_tokens_scratch],
         chunks_per_token=chunks_per_token,
-    ).run()
+    )
 
 
 def select_gather_scratch_types(
     num_buffers: int, chunk_slots: int, pages_per_seq: int
 ) -> tuple:
-    """dsa_topk_gather_kernel's scratch before the top-k's: TokenBuffers,
-    then a GatherRing's (gather_ring)."""
+    """dsa_topk_gather_kernel's metadata, table, semaphores and ring
+    scratch before the top-k's own scratch."""
     return (
         pltpu.VMEM((NUM_PREFETCH_BUFFERS, META_WORDS), jnp.int32),
         pltpu.VMEM((NUM_PREFETCH_BUFFERS, pages_per_seq), jnp.int32),
