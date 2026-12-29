@@ -1176,6 +1176,8 @@ def fused_conv1d_gdn(
     compute_chunk_size: int = 64,
     split_out_heads: bool = False,
     batched_only: bool = False,
+    track_indices: jax.Array | None = None,
+    track_end: jax.Array | None = None,
 ) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
     """Conv1D + silu + gated delta rule in one fused kernel.
 
@@ -1236,6 +1238,12 @@ def fused_conv1d_gdn(
         batched_only: The call holds only decode sequences (verify windows
             with num_spec_tokens > 0): distribution[0] == distribution[2].
             Skips the prefill kernel, which would launch with no tile to run.
+        track_indices: Optional int32 [num_seqs] snapshot slots for both
+            state caches, distinct from active slots and each other. Supply
+            with track_end on non-speculative calls.
+        track_end: Exclusive int32 [num_seqs] packed token offsets. For
+            sequence s, use an end in (query_start_loc[s], query_start_loc[s+1]]
+            or -1 to skip the snapshot. Final states still go to state_indices.
 
     Returns:
         (new_conv_state, new_recurrent_state): The updated state caches.
@@ -1275,6 +1283,8 @@ def fused_conv1d_gdn(
         replay_window=0,
         split_out_heads=split_out_heads,
         batched_only=batched_only,
+        track_indices=track_indices,
+        track_end=track_end,
     )
     return (conv_state, recurrent_state), out
 
@@ -1463,6 +1473,8 @@ def launch_fused_conv1d_gdn(
     replay_window: int,
     split_out_heads: bool = False,
     batched_only: bool = False,
+    track_indices: jax.Array | None = None,
+    track_end: jax.Array | None = None,
 ) -> tuple[
     tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None], jax.Array
 ]:
@@ -1473,6 +1485,25 @@ def launch_fused_conv1d_gdn(
         raise TypeError(f"qkv must be bfloat16, got {qkv.dtype}")
     if qkv.ndim != 2 or qkv.shape[0] == 0:
         raise ValueError("qkv must be a nonempty [tokens, dim] array")
+    snapshots = None
+    if track_indices is not None or track_end is not None:
+        if track_indices is None or track_end is None:
+            raise ValueError(
+                "track_indices and track_end must be supplied together"
+            )
+        if num_spec_tokens or replay_window:
+            raise ValueError(
+                "Radix snapshots exclude verify windows and replay"
+            )
+        for name, rows in (
+            ("track_indices", track_indices),
+            ("track_end", track_end),
+        ):
+            if rows.shape != (state_indices.size,):
+                raise ValueError(f"{name} must have one entry per sequence")
+            if rows.dtype != jnp.int32:
+                raise TypeError(f"{name} must be int32")
+        snapshots = memory_ref.SnapshotPlan(track_indices, track_end)
     # Note (david): the chunked math and the conv halo work on whole bf16
     # sublane tiles.
     sublane_rows = BF16_TILE_ROWS
@@ -1786,6 +1817,7 @@ def launch_fused_conv1d_gdn(
                 start_seq=distribution[0],
                 end_seq=distribution[-1],
                 read_indices=read_state_indices,
+                snapshots=snapshots,
             )
         elif not cfg.is_replay:
             seq_metadata = memory_ref.DecodeSeqRefs(
@@ -1795,6 +1827,7 @@ def launch_fused_conv1d_gdn(
                 read_offsets=read_offsets.astype(jnp.int32),
                 read_indices=read_state_indices.astype(jnp.int32),
                 distribution=distribution.astype(jnp.int32),
+                snapshots=snapshots,
             )
         else:
             seq_metadata = metadata.compute_batched_seq_metadata(

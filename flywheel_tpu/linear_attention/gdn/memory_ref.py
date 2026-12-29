@@ -16,7 +16,7 @@
 
 import dataclasses
 from collections.abc import Callable
-from typing import Self
+from typing import NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
@@ -45,6 +45,18 @@ class GDNWeightsRef:
 class WeightRefs:
     conv: ConvWeightsRef
     gdn: GDNWeightsRef
+
+
+class SnapshotPlan(NamedTuple):
+    """One optional checkpoint per sequence, addressed by a packed end row."""
+
+    indices: jax.Array
+    end: jax.Array
+
+    def num_checkpoints(self, record) -> jax.Array:
+        """One checkpoint if this nonempty tile ends at the requested row."""
+        at_end = record.r_base + record.r_size == self.end[record.s_idx]
+        return ((record.r_size > 0) & at_end).astype(jnp.int32)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -119,6 +131,7 @@ class MetadataRef:
     s_idx_to_replay_len: jax.Array | None
     s_idx_to_flush: jax.Array | None
     records_per_tile: int = dataclasses.field(metadata={"static": True})
+    snapshots: SnapshotPlan | None = None
 
     def get_record(self, p_id: int | jax.Array, idx: int) -> PackedPIdRecord:
         record_idx = p_id * self.records_per_tile + idx
@@ -143,6 +156,7 @@ class MetadataRef:
         s_idx_to_read_indices: jax.Array,
         s_idx_to_replay_len: jax.Array | None = None,
         s_idx_to_flush: jax.Array | None = None,
+        snapshots: SnapshotPlan | None = None,
     ) -> Self:
         assert s_idx_has_initial_state.shape[0] <= PackedPIdRecord.MAX_SEQS, (
             f"Number of sequences ({s_idx_has_initial_state.shape[0]}) exceeds"
@@ -187,6 +201,7 @@ class MetadataRef:
             s_idx_to_replay_len=s_idx_to_replay_len,
             s_idx_to_flush=s_idx_to_flush,
             records_per_tile=cfg.seq_tile_size,
+            snapshots=snapshots,
         )
 
     def replay_base(self, s_idx: jax.Array) -> jax.Array:
@@ -214,6 +229,7 @@ class DecodeSeqRefs:
     read_offsets: jax.Array
     read_indices: jax.Array
     distribution: jax.Array
+    snapshots: SnapshotPlan | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -266,6 +282,7 @@ class DecodeMetadataRef:
         self.s_idx_to_state_indices = refs.state_indices
         self.s_idx_to_read_offset = refs.read_offsets
         self.s_idx_to_read_indices = refs.read_indices
+        self.snapshots = refs.snapshots
 
     def get_record(self, p_id: int | jax.Array, idx: int) -> DecodeRecord:
         qsl = self.refs.query_start_loc
@@ -542,6 +559,16 @@ def wait_state_in(
     wait_row_dma(buf_ref, num_states, sem)
 
 
+def _state_writes(slot, count, record, snapshots):
+    """An end at the last token writes to both slots from the same buffer."""
+    writes = [(slot, count)]
+    if snapshots is not None:
+        writes.append(
+            (snapshots.indices[record.s_idx], snapshots.num_checkpoints(record))
+        )
+    return writes
+
+
 def start_state_out(
     hbm_ref: jax.Ref,
     buf_ref: jax.Ref,
@@ -550,21 +577,21 @@ def start_state_out(
     metadata_ref: MetadataRef,
     cfg: config.GDNConfig,
 ) -> None:
-    """On a sequence's last tile, write one checkpoint per valid window
-    position from its base slot state_indices[s] on."""
+    """Write the tile's recurrent checkpoints to their state slots."""
     for idx in range(cfg.seq_tile_size):
         record = metadata_ref.get_record(p_id, idx)
         write_slot = metadata_ref.s_idx_to_state_indices[record.s_idx]
-        # Note (david): r_size never exceeds window_size for windowed
-        # sequences; the clamp is for PER_SEQ tiles, which hold many tokens but
-        # keep only the final state.
+        # PER_SEQ tiles hold many tokens, but only one final state.
         num_ckpts = jnp.minimum(record.r_size, cfg.window_size)
         num_states = jnp.where(record.is_last_tile, num_ckpts, 0)
-        pltpu.make_async_copy(
-            buf_ref.at[idx, pl.ds(0, num_states)],
-            hbm_ref.at[pl.ds(write_slot, num_states)],
-            sem,
-        ).start()
+        for slot, count in _state_writes(
+            write_slot, num_states, record, metadata_ref.snapshots
+        ):
+            pltpu.make_async_copy(
+                buf_ref.at[idx, pl.ds(0, count)],
+                hbm_ref.at[pl.ds(slot, count)],
+                sem,
+            ).start()
 
 
 def wait_state_out(
@@ -579,6 +606,8 @@ def wait_state_out(
         record = metadata_ref.get_record(p_id, idx)
         num_ckpts = jnp.minimum(record.r_size, cfg.window_size)
         num_states += jnp.where(record.is_last_tile, num_ckpts, 0)
+        if metadata_ref.snapshots is not None:
+            num_states += metadata_ref.snapshots.num_checkpoints(record)
     wait_row_dma(buf_ref, num_states, sem)
 
 
@@ -667,8 +696,7 @@ def conv_out_copies(
     metadata_ref: MetadataRef,
     cfg: config.GDNConfig,
 ):
-    """(is_written, DMA) per sequence and window position: position t of a
-    sequence's last tile goes to state_indices[s] + t, as start_state_out."""
+    """Conv checkpoints for the same destinations as start_state_out."""
     copies = []
     for idx in range(cfg.seq_tile_size):
         record = metadata_ref.get_record(p_id, idx)
@@ -676,13 +704,16 @@ def conv_out_copies(
         num_ckpts = jnp.where(
             record.is_last_tile, jnp.minimum(record.r_size, cfg.window_size), 0
         )
-        for pos in range(cfg.window_size):
-            for dst, src in _conv_rows(
-                hbm_ref, write_slot + pos, buf_ref.at[idx, pos], cfg
-            ):
-                copies.append(
-                    (pos < num_ckpts, pltpu.make_async_copy(src, dst, sem))
-                )
+        for slot, count in _state_writes(
+            write_slot, num_ckpts, record, metadata_ref.snapshots
+        ):
+            for pos in range(cfg.window_size):
+                for dst, src in _conv_rows(
+                    hbm_ref, slot + pos, buf_ref.at[idx, pos], cfg
+                ):
+                    copies.append(
+                        (pos < count, pltpu.make_async_copy(src, dst, sem))
+                    )
     return copies
 
 
