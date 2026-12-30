@@ -26,6 +26,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.core.tiling import round_up
 from flywheel_tpu.core.tpu import BF16_TILE_ROWS, F32_BYTES
+from flywheel_tpu import block_heuristics_config as block_heuristics
 from flywheel_tpu.linear_attention.gdn import (
     compute_conv1d,
     compute_gdn,
@@ -1169,11 +1170,10 @@ def fused_conv1d_gdn(
     zero_initialize_out: bool = True,
     compute_precision: jnp.dtype = jnp.float32.dtype,
     decode_tile_size: int | None = None,
-    # Note (david): 128 is the widest tile no slower than 64 at every measured
-    # v6e shape; wider tiles win 3-9% on long sequences but lose on short
-    # ones, whose tail tile runs its chunks without cross-chunk overlap.
-    mixed_tile_size: int = 128,
-    compute_chunk_size: int = 64,
+    # None selects the per-shape GDN prefill tile and chunk on TPU v6 bf16;
+    # other shapes use the default 128 / 64.
+    mixed_tile_size: int | None = None,
+    compute_chunk_size: int | None = None,
     split_out_heads: bool = False,
     batched_only: bool = False,
     track_indices: jax.Array | None = None,
@@ -1231,9 +1231,10 @@ def fused_conv1d_gdn(
         decode_tile_size: Sequences per tile for decode sequences; None
             picks it from the batch and head counts.
         mixed_tile_size: Rows one prefill / mixed DMA tile moves; a multiple
-            of compute_chunk_size.
+            of compute_chunk_size. None selects the per-shape prefill tile.
         compute_chunk_size: Tokens per chunked-GDN math step; a mixed tile
-            unrolls mixed_tile_size // compute_chunk_size of them.
+            unrolls mixed_tile_size // compute_chunk_size of them. None
+            selects the per-shape math chunk.
         split_out_heads: Return out as [batch_size, n_v, d_v].
         batched_only: The call holds only decode sequences (verify windows
             with num_spec_tokens > 0): distribution[0] == distribution[2].
@@ -1328,8 +1329,8 @@ def fused_conv1d_gdn_replay(
     zero_initialize_out: bool = True,
     compute_precision: jnp.dtype = jnp.float32.dtype,
     decode_tile_size: int = 4,
-    mixed_tile_size: int = 128,
-    compute_chunk_size: int = 64,
+    mixed_tile_size: int | None = None,
+    compute_chunk_size: int | None = None,
 ) -> tuple[tuple[jax.Array, jax.Array, jax.Array, jax.Array], jax.Array]:
     """fused_conv1d_gdn whose decode segment runs ReplaySSM.
 
@@ -1468,8 +1469,8 @@ def launch_fused_conv1d_gdn(
     zero_initialize_out: bool,
     compute_precision: jnp.dtype,
     decode_tile_size: int | None,
-    mixed_tile_size: int,
-    compute_chunk_size: int,
+    mixed_tile_size: int | None,
+    compute_chunk_size: int | None,
     replay_window: int,
     split_out_heads: bool = False,
     batched_only: bool = False,
@@ -1485,6 +1486,26 @@ def launch_fused_conv1d_gdn(
         raise TypeError(f"qkv must be bfloat16, got {qkv.dtype}")
     if qkv.ndim != 2 or qkv.shape[0] == 0:
         raise ValueError("qkv must be a nonempty [tokens, dim] array")
+    # Choose the prefill tile and math chunk from static shapes only. An
+    # explicit caller wins; outside the supported domain and outside plain
+    # prefill the defaults are used.
+    mixed_tile_size, compute_chunk_size = (
+        block_heuristics.resolve_gdn_block_sizes(
+            num_tokens=qkv.shape[0],
+            nseqs=state_indices.size,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            mixed_tile_size=mixed_tile_size,
+            compute_chunk_size=compute_chunk_size,
+            num_spec_tokens=num_spec_tokens,
+            replay_window=replay_window,
+            dtype=qkv.dtype.name,
+        )
+    )
+
     snapshots = None
     if track_indices is not None or track_end is not None:
         if track_indices is None or track_end is None:
