@@ -28,7 +28,11 @@ chosen with G from the shapes (step_shape):
   first + (k + 1) G); tables map each token to its request and position;
 - TWO_RUNS: a step holds at most G tokens in at most two runs, each with
   its tile; a token's matmuls on the other run's tile take a zero row;
-- ONE_RUN: a step holds one run and reads one tile.
+- ONE_RUN: one run per step, sharing a single tile.
+
+The streaming schedule uses TOKEN_TILES to batch independent queries and
+ONE_RUN to share an SWA window across consecutive queries. Prefill can
+additionally cache the raw SWA pages across steps of a long request.
 
 The shared-tile steps are packed greedily into a table before the stream
 starts. A one-run call that routes its requests (routes given) attends
@@ -87,6 +91,10 @@ TOKEN_TILES = "token_tiles"
 TWO_RUNS = "two_runs"
 ONE_RUN = "one_run"
 
+# Target width, not a constraint on request length. A long request occupies
+# several tiles, and only the live prefix of a partial tile is written.
+STREAM_WIDTH = 6
+
 
 class StepCost(NamedTuple):
     """Nanoseconds of a step: fixed[layout], plus for each of its slots,
@@ -126,15 +134,22 @@ def packed_steps(lengths: list[int], group: int, layout: str) -> int:
 
 
 def step_shape(
-    num_tokens: int, num_requests: int, num_heads: int, has_records: bool
+    num_tokens: int,
+    num_requests: int,
+    num_heads: int,
+    has_records: bool,
+    *,
+    streaming: bool = False,
 ) -> tuple[str, int]:
-    """The static (layout, slots per step G) rule: a tile per token when a
-    call has no more tokens than requests (decode); else the shared-tile
-    layout and G of the least cost over the call's steps, each request
-    holding the call's mean tokens. Ties take the larger G, then one run."""
+    """Static layout and slots per step. Stream independent queries in a
+    full group, or share a tile within each request for wider batches.
+    Prefill minimizes cost assuming equal lengths, preferring wider groups,
+    then one run, on ties."""
     largest = max_tokens_per_step(num_heads)
     if num_tokens <= num_requests:
         return TOKEN_TILES, largest
+    if streaming:
+        return ONE_RUN, min(largest, STREAM_WIDTH)
     per_request, extra = divmod(num_tokens, num_requests)
     lengths = [per_request + 1] * extra + [per_request] * (num_requests - extra)
     cost = RECORD_STEP_COST if has_records else SWA_STEP_COST
@@ -209,6 +224,7 @@ class Schedule:
         end_real,
         group: int,
         layout: str,
+        streaming: bool,
         routes=None,
         attends_routed: bool = False,
         skips=False,
@@ -226,6 +242,7 @@ class Schedule:
         self.first = first
         self.end_real = end_real
         self.group = group
+        self.streaming = streaming
         self.is_token_tiles = layout == TOKEN_TILES
         self.has_two_runs = layout == TWO_RUNS
         self.num_tiles = tiles_per_step(layout, group)
@@ -258,6 +275,8 @@ class Schedule:
             self.map_requests()
             num_tokens = jnp.maximum(self.end_real - self.first, 0)
             return (num_tokens + self.group - 1) // self.group
+        if self.streaming and self.windows is None:
+            return self.pack_runs()
         if isinstance(self.skips, bool):
             return self.pack_steps(self.skips)
         # A call whose requests all take its mode packs as one without routes.
@@ -348,6 +367,33 @@ class Schedule:
             return jnp.maximum(position, end), request + 1
 
         return lax.while_loop(_is_skipped, _skip, (position, request))
+
+    def pack_runs(self) -> jax.Array:
+        """Stream causal runs in one pass over the actual request boundaries."""
+
+        def _step(carry):
+            first, request, index = carry
+            end = jnp.minimum(self.cu_q_lens[request + 1], self.end_real)
+            count = jnp.clip(end - first, 0, self.group)
+            # Empty requests advance only the request cursor. The next
+            # nonempty run overwrites their provisional row.
+            row = index * STEP_WORDS
+            self.steps[row + STEP_FIRST] = first
+            self.steps[row + STEP_COUNT] = count
+            self.steps[row + STEP_REQUEST_A] = request
+            self.steps[row + STEP_POS_BASE_A] = self.position(first, request)
+            return (
+                first + count,
+                request + (first + count >= end).astype(jnp.int32),
+                index + (count > 0).astype(jnp.int32),
+            )
+
+        _, _, steps = lax.while_loop(
+            lambda carry: carry[0] < self.end_real,
+            _step,
+            (self.first, jnp.int32(0), jnp.int32(0)),
+        )
+        return steps
 
     def pack_steps(self, skips: bool) -> jax.Array:
         """Greedy shared-tile steps: a run from the step's first token, then

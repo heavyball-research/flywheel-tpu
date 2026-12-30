@@ -32,15 +32,11 @@ Without main records and with one run a step (LOGITS_PV_LAG), step i holds
 the softmax of step i - 1 from its logits in VMEM, the SWA QK of step i,
 whose scores pop into logits, and the P @ V and output of step i - 2.
 
-The softmax takes one pass. Each row's anchor is the max of its sink and
-its SWA logits (log2 units), so a common shift of a token's logits and sink
-leaves every exp2 argument unchanged: p = exp2(logit - anchor), P = bf16(p
-* record scale) rounded once, an f32 denominator with exp2(sink - anchor),
-the output normalized after P @ V by 1 / denominator, which the softmax
-stores as lanes. Without main records the denominator lies in [1,
-TILE_ROWS + 1]. A record logit may exceed the anchor: a step with a token
-whose denominator exceeds DEN_HIGH in a row is flagged and its tokens are
-recomputed after the stream with the row max over all keys (two passes).
+The softmax normally anchors each row at the larger of its SWA logits and
+sink (log2 units). For packed, single-run sparse attention a zero anchor
+lets record softmax proceed independently of the SWA maximum. PV uses
+bf16 weights, the denominator is FP32. If a row falls outside the safe
+range, replay the step with a maximum over all keys and the sink.
 
 The first lag steps (fill) run before the loop without the parts of the
 steps before the first, the last step's P @ V and output (drain) after it.
@@ -57,6 +53,7 @@ tile and masked scales are its gathered rows.
 """
 
 import functools
+import itertools
 from typing import NamedTuple
 
 import jax
@@ -128,9 +125,9 @@ ROPE_LANE = NUM_LANES - ROPE_DIM
 # [cos | sin] rows of ROPE_BLOCK_POSITIONS positions.
 ROPE_BLOCK = TABLE_BLOCK
 ROPE_BLOCK_POSITIONS = ROPE_BLOCK // ROPE_DIM
-# Note (david): the anchor term makes a denominator at least 1; one up to
-# this bound keeps every row's sum of up to RECORD_SLOTS + TILE_ROWS terms
-# and its P @ V finite. A step with a token above it is recomputed.
+# A max-based anchor guarantees a sum >= 1. A zero anchor permits smaller
+# sums; cap the reciprocal at four before using the unshifted result.
+DEN_LOW = 0.25
 DEN_HIGH = 2.0**100
 # Note (david): a sink past +-SINK_LIMIT attends as one at the limit, which
 # takes a row's whole denominator, or none of it, exactly: an infinite sink
@@ -145,11 +142,17 @@ LOOP_STEPS = 2
 # there, and slower with two runs a step or a tile per token at 64 heads.
 PV_LAG = 1
 LOGITS_PV_LAG = 2
+# For grouped PV, issue the first block of each token in a group
+# before the second blocks. Forward the last two tokens' probabilities.
+PV_GROUP_TOKENS = 4
+PV_FORWARD_TOKENS = 2
 # Note (david): ring depths are powers of two so every slot index lowers to a
 # single-cycle bitmask instead of sdivrem.u32. Prefetch leads give 2-4 full
 # steps of HBM latency hiding so DMA waits never stall the VIF.
 Q_LEAD = 6
 KEY_SLOTS = 8
+# Streaming unpacks into QK directly; PV only needs the previous step.
+PV_KEY_SLOTS = 2
 WORDS_LEAD = 4
 KEYS_LEAD = 6
 CHUNK_LEAD = 4
@@ -166,8 +169,6 @@ WRITEBACK_LAG = 2
 # stay compact, while real decode batches (T >= 32) unroll so every DMA and
 # mask packs inside the MXU body with zero loop branches.
 ROLLED_STEPS = 2
-# Rows of the copy that primes an output slot's semaphore for its first wait.
-PRIME_TOKENS = 1
 MAX_SLOTS = max(
     KEY_SLOTS,
     TABLE_SLOTS,
@@ -330,6 +331,7 @@ class Csa2KernelParams(NamedTuple):
     group: int
     has_windows: bool
     layout: str
+    streaming: bool
     main: str
     writes_keys: bool
     chunk_tokens: int
@@ -341,6 +343,14 @@ class Csa2KernelParams(NamedTuple):
     is_flat_q: bool = False
     caches_full_table: bool = False
     has_swa_pages: bool = True
+
+    @property
+    def streams_words(self) -> bool:
+        return self.streaming and self.main == MAIN_WORDS
+
+    @property
+    def caches_swa(self) -> bool:
+        return self.layout == ONE_RUN and not self.streaming
 
 
 FULL_TABLE_MAX_ENTRIES = 32768
@@ -394,6 +404,7 @@ class Csa2Refs(NamedTuple):
     flags: jax.Array | None
     prev_flag: jax.Array | None
     keys_ring: jax.Array | None
+    pv_keys: tuple[jax.Array, ...] | None
     scales_ring: jax.Array | None
     token_scales: jax.Array | None
     p_main: jax.Array | None
@@ -469,9 +480,22 @@ def exp2_in_lane0(logits: jax.Array) -> jax.Array:
     return jnp.where(lane == 0, jnp.exp2(logits), 0.0)
 
 
+def swa_only_sum_terms(weights: jax.Array) -> jax.Array:
+    """Round each weight as for PV before any folding or f32 reduction."""
+    return weights.astype(jnp.bfloat16).astype(jnp.float32)
+
+
 def inverse_lanes(lanes: jax.Array) -> jax.Array:
     """(rows, NUM_LANES) lanes of 1 / each row's lane sum."""
     return jnp.broadcast_to(1.0 / lanes.sum(axis=1, keepdims=True), lanes.shape)
+
+
+def denominator_in_range(inverse: jax.Array, *, zero_anchor: bool) -> jax.Array:
+    """Check the reciprocal already computed for PV; NaNs fail both bounds."""
+    valid = inverse >= 1.0 / DEN_HIGH
+    if zero_anchor:
+        valid &= inverse <= 1.0 / DEN_LOW
+    return valid
 
 
 class Csa2Kernel:
@@ -534,23 +558,37 @@ class Csa2Kernel:
         ns = functools.partial(pltpu.annotate, no_store=True)
         self.q_nd = ns(refs.q_ring)
         self.rope_nd = ns(refs.rope_ring)
-        self.swa_nd = ns(refs.swa_ring)
-        self.p_swa_nd = ns(refs.p_swa)
-        self.inv_den_nd = ns(refs.inv_den)
-        self.sink_nd = ns(refs.sink_rows)
+        # The streaming loop writes and reads the same buffers in alternating
+        # slots. Preserve true dependencies across spills and rematerialization.
+        prior = (
+            functools.partial(pltpu.annotate, no_hazard=True)
+            if self.streams_words
+            else ns
+        )
+        self.swa_nd = prior(refs.swa_ring)
+        self.p_swa_nd = prior(refs.p_swa)
+        self.inv_den_nd = (
+            refs.inv_den if self.streams_words else ns(refs.inv_den)
+        )
+        self.sink_nd = (
+            refs.sink_rows if self.streams_words else ns(refs.sink_rows)
+        )
         if self.has_main:
-            self.keys_nd = (
-                ns(refs.keys_ring)
-                if not self.stages_words
-                else nd(refs.keys_ring)
-            )
+            if not self.streams_words:
+                self.keys_nd = (
+                    nd(refs.keys_ring)
+                    if self.stages_words
+                    else ns(refs.keys_ring)
+                )
             self.scales_nd = ns(refs.scales_ring)
-            self.p_main_nd = ns(refs.p_main)
-            if self.stages_words:
+            self.p_main_nd = prior(refs.p_main)
+            if refs.words_ring is not None:
                 self.words_nd = ns(refs.words_ring)
             if self.is_paged:
                 self.bitmap_nd = ns(refs.bitmap_ring)
-            self.keys_nh = nd(refs.keys_ring)
+            self.keys_nh = (
+                refs.keys_ring if self.streams_words else nd(refs.keys_ring)
+            )
 
     def make_schedule(self) -> Schedule:
         """The call's steps: of every request, or with pages of the
@@ -567,6 +605,7 @@ class Csa2Kernel:
             end_real=self.end_real,
             group=params.group,
             layout=params.layout,
+            streaming=params.streaming,
             routes=refs.routes,
             attends_routed=self.is_paged,
             skips=True if self.is_paged else self.has_routed,
@@ -611,7 +650,7 @@ class Csa2Kernel:
         self.out_slots = rings.out_slots
         self.q_ring_slots = rings.q_slots
         self.swa_ring_slots = rings.swa_slots
-        self.caches_swa = params.layout == ONE_RUN
+        self.caches_swa = params.caches_swa
         # In TOKEN_TILES with default SWA_WINDOW=128, a single token's window
         # spans at most 3 chunks (lo % 64 <= 63, hi - lo <= 128 => <= 191 rows).
         self.active_swa_chunks = (
@@ -679,13 +718,25 @@ class Csa2Kernel:
         pages the record pages and table windows."""
         params, refs = self.params, self.refs
         self.has_main = params.main != MAIN_NONE
+        self.streams_words = params.streams_words
+        # No writeback or page selection is pending on this packed input.
+        self.zero_anchor = (
+            params.main == MAIN_WORDS
+            and (self.caches_swa or self.streams_words)
+            and not self.pairs_swa
+            and self.folds_swa_logits
+            and not params.has_modes
+            and not params.writes_keys
+        )
         if self.is_paged_qp:
             self.tail_count = 0
         elif self.is_paged:
             self.tail_count = params.group
         else:
             self.tail_count = 4 if params.group >= 6 else min(2, params.group)
-        self.stages_words = params.main in (MAIN_WORDS, MAIN_PAGES)
+        self.stages_words = (
+            params.main in (MAIN_WORDS, MAIN_PAGES) and not self.streams_words
+        )
         self.caches_pages = self.is_paged and self.caches_swa
         self.fast_paged_dmas = (
             self.is_paged_qp
@@ -770,7 +821,7 @@ class Csa2Kernel:
     def run_firsts(self, view) -> list:
         """The first slot of each run region of a shared-tile step (the
         second repeats the last token when the step has one run)."""
-        if self.params.layout == ONE_RUN:
+        if not self.schedule.has_two_runs:
             return [0]
         return [0, jnp.minimum(view.split, view.count - 1)]
 
@@ -1186,41 +1237,16 @@ class Csa2Kernel:
             pl.when(is_written)(copy.start if start else copy.wait)
 
     def out_copy(self, index):
-        """Step index's output rows; a step before the first waits for the
-        copy that primed its slot."""
+        """An unused output slot has no outstanding bytes to wait for."""
         refs = self.refs
         is_step = index >= 0
         view = self.view(jnp.maximum(index, 0))
-        count = jnp.where(is_step, view.count, PRIME_TOKENS)
+        count = jnp.where(is_step, view.count, 0)
         first = jnp.where(is_step, view.first, 0)
         slot = index & (self.out_slots - 1)
         return self.out_hbm_copy(
             slot, first, count, refs.sems.at[SEM_OUT, slot]
         )
-
-    def prime_out_copies(self) -> None:
-        """A copy into each output slot, which the first waits on the slot
-        take. Those waits name the slot's output copy, so the copy has an
-        HBM side as it has (q rows): one between VMEM refs counts on the
-        semaphore as an output copy does only on whole tiles of heads."""
-        refs, heads = self.refs, self.params.num_heads
-        for slot in range(self.out_slots):
-            if self.is_flat_q:
-                stride = self.params.group * heads
-                pltpu.make_async_copy(
-                    refs.q.at[pl.ds(0, PRIME_TOKENS * heads)],
-                    refs.out_ring.at[
-                        pl.ds(slot * stride, PRIME_TOKENS * heads)
-                    ],
-                    refs.sems.at[SEM_OUT, slot],
-                ).start()
-            else:
-                rows = pl.ds(0, PRIME_TOKENS)
-                pltpu.make_async_copy(
-                    refs.q.at[rows],
-                    self.q_rows(refs.out_ring, slot, rows),
-                    refs.sems.at[SEM_OUT, slot],
-                ).start()
 
     def check_table_cache(
         self,
@@ -1742,6 +1768,12 @@ class Csa2Kernel:
         return jnp.concatenate([zeros, p], axis=1)
 
     def key_tile(self, slot, record_tile: int, block: int, half: int):
+        if self.streams_words:
+            return self.refs.pv_keys[record_tile][
+                slot & (PV_KEY_SLOTS - 1),
+                pl.ds(block * MXU_TILE, MXU_TILE),
+                pl.ds(half * MXU_TILE, MXU_TILE),
+            ]
         return self.keys_nd[
             slot,
             pl.ds(record_tile * RECORD_SLOTS + block * MXU_TILE, MXU_TILE),
@@ -1822,26 +1854,26 @@ class Csa2Kernel:
             ))
         return items
 
-    def record_pv_items(self, index, yset, parity: int, tiles=None) -> list:
-        """The P @ V of step index's main records, record block m on MXU m."""
+    def record_pv_items(
+        self, index, yset, parity: int, tiles=None, forwarded=None
+    ) -> list:
+        """Main P @ V, with optional same-step probabilities by token."""
         key_slot = self.pg_key_slot(index)
         tile_indices = range(self.record_tiles) if tiles is None else tiles
         tail_start = self.params.group - self.tail_count
+
+        def probability(token, block):
+            if forwarded is not None and token in forwarded:
+                return forwarded[token][block]
+            ref = self.p_main_nd if token < tail_start else self.refs.p_main
+            return ref[parity, token, :, pl.ds(block * MXU_TILE, MXU_TILE)]
+
         items = []
         for record_tile in tile_indices:
             for block in range(RECORD_BLOCKS):
                 matmuls = [
                     (
-                        functools.partial(
-                            lambda t, b, ref: ref[
-                                parity, t, :, pl.ds(b * MXU_TILE, MXU_TILE)
-                            ],
-                            token,
-                            block,
-                            self.p_main_nd
-                            if token < tail_start
-                            else self.refs.p_main,
-                        ),
+                        functools.partial(probability, token, block),
                         yset[0][token],
                         None,
                         yset[1][token],
@@ -1858,6 +1890,16 @@ class Csa2Kernel:
                     False,
                     matmuls,
                 ))
+        if forwarded is not None:
+            # Interleave independent tokens, preserving each token's order.
+            return [
+                item
+                for batch in itertools.batched(
+                    items, PV_GROUP_TOKENS * RECORD_BLOCKS
+                )
+                for block in range(RECORD_BLOCKS)
+                for item in batch[block::RECORD_BLOCKS]
+            ]
         return items
 
     def swa_pv_items(self, index, view, yset, parity: int) -> list:
@@ -1905,6 +1947,43 @@ class Csa2Kernel:
             ))
         return items
 
+    def key_planes(
+        self, slot, base: int, rows: int, offset: int = 0, records=None
+    ) -> tuple[jax.Array, ...]:
+        """Unpack each word's four FP8 bytes into 128-column planes."""
+        words = []
+        height = rows // WORD_BYTES
+        for byte in range(WORD_BYTES):
+            packed = self.words_nd.at[slot][
+                pl.ds(base + offset + byte, height, stride=WORD_BYTES)
+            ]
+            if records is not None:
+                row = lax.broadcasted_iota(jnp.int32, packed.shape, 0)
+                valid = offset + WORD_BYTES * row + byte < records
+                packed = jnp.where(valid, packed, 0)
+            words.append(packed)
+        return tuple(pltpu.bitcast(x, FP8_DTYPE) for x in byte_planes(words))
+
+    def prepare_qk_halves(self, slot, tile: int, block: int) -> list[jax.Array]:
+        """Feed QK from the unpack and store only for the subsequent PV."""
+        base = tile * RECORD_SLOTS + block * MXU_TILE
+        planes = self.key_planes(slot, base, MXU_TILE)
+        width = MXU_TILE // RECORD_WORDS
+        halves = []
+        for i in range(NUM_MXUS):
+            values = jnp.concatenate(
+                planes[i * width : (i + 1) * width], axis=1
+            )
+            # A spilled QK operand may reload from this very store. Keep
+            # the store ordered and isolate independent tokens by ref.
+            self.refs.pv_keys[tile][
+                slot & (PV_KEY_SLOTS - 1),
+                pl.ds(block * MXU_TILE, MXU_TILE),
+                pl.ds(i * MXU_TILE, MXU_TILE),
+            ] = values
+            halves.append(values)
+        return halves
+
     def main_qk_items(self, index, view, record_tile: int, xset) -> list:
         """The QK of record tile (record block m on MXU m) with its slots' q
         rows; with pages a slot past the step's tokens takes the zero row, as
@@ -1914,14 +1993,23 @@ class Csa2Kernel:
         rows = {token: token for token in self.record_tile_tokens(record_tile)}
         if self.is_paged:
             rows = {token: self.member_row(view, 0, token) for token in rows}
+        # Delay the unpack until this block's first RHS push. The second
+        # push consumes the other half without going through VMEM.
+        halves = {}
+
+        def keys(block, half):
+            if not self.streams_words:
+                return self.key_tile(key_slot, record_tile, block, half)
+            if block not in halves:
+                halves[block] = self.prepare_qk_halves(
+                    key_slot, record_tile, block
+                )
+            return halves[block][half]
+
         return [
             (
-                functools.partial(
-                    self.key_tile, key_slot, record_tile, 0, half
-                ),
-                functools.partial(
-                    self.key_tile, key_slot, record_tile, 1, half
-                ),
+                functools.partial(keys, 0, half),
+                functools.partial(keys, 1, half),
                 True,
                 [
                     (
@@ -1942,35 +2030,21 @@ class Csa2Kernel:
         32-word strips to avoid register spills; with records, rows from
         records on zero."""
         refs = self.refs
-        strip_words = 32
-        strip_rows = strip_words * WORD_BYTES
-        shape = (strip_words, RECORD_WORDS)
-        iota = WORD_BYTES * lax.broadcasted_iota(jnp.int32, shape, 0)
-        tile_base = record_tile * RECORD_SLOTS
+        strip_rows = 32 * WORD_BYTES
+        keys_dst = (
+            self.keys_nh
+            if self.params.main == MAIN_WORDS and self.params.group == 6
+            else refs.keys_ring
+        )
+        base = record_tile * RECORD_SLOTS
         for offset in range(0, RECORD_SLOTS, strip_rows):
-            words = []
-            for byte in range(WORD_BYTES):
-                rows = self.words_nd.at[slot][
-                    pl.ds(
-                        tile_base + offset + byte,
-                        strip_words,
-                        stride=WORD_BYTES,
-                    )
-                ]
-                if records is not None:
-                    rows = jnp.where(offset + iota + byte < records, rows, 0)
-                words.append(rows)
-            keys_dst = (
-                self.keys_nh
-                if (self.params.main == MAIN_WORDS and self.params.group == 6)
-                else refs.keys_ring
-            )
-            for byte, plane in enumerate(byte_planes(words)):
+            planes = self.key_planes(slot, base, strip_rows, offset, records)
+            for byte, plane in enumerate(planes):
                 keys_dst[
                     slot,
-                    pl.ds(tile_base + offset, strip_rows),
+                    pl.ds(base + offset, strip_rows),
                     pl.ds(byte * RECORD_WORDS, RECORD_WORDS),
-                ] = pltpu.bitcast(plane, FP8_DTYPE)
+                ] = plane
 
     def stage_step_keys(self, index, record_tile: int) -> None:
         """Byte transposes step index's record tile."""
@@ -2039,6 +2113,8 @@ class Csa2Kernel:
         anchor = jnp.maximum(sink, logits.max(axis=1, keepdims=True))
         p = jnp.exp2(logits - lane_tiles(anchor, SWA_LANE_TILES))
         refs.p_swa[parity, token] = p.astype(jnp.bfloat16)
+        if not self.has_main:
+            p = swa_only_sum_terms(p)
         sums = p[:, :NUM_LANES] + p[:, NUM_LANES:]
         if self.has_main:
             refs.part_sum[parity, token] = sums
@@ -2077,7 +2153,11 @@ class Csa2Kernel:
                 in_lo, scores[:, :NUM_LANES], scores[:, NUM_LANES:]
             )
             logits = jnp.where(in_lo | in_hi, folded_scores * scale, -jnp.inf)
-            anchor = jnp.maximum(sink, logits.max(axis=1, keepdims=True))
+            anchor = (
+                jnp.zeros_like(sink)
+                if self.zero_anchor
+                else jnp.maximum(sink, logits.max(axis=1, keepdims=True))
+            )
             p_folded = jnp.exp2(logits - anchor)
             p_lo = jnp.where(in_lo, p_folded, 0.0)
             p_hi = jnp.where(in_hi, p_folded, 0.0)
@@ -2086,9 +2166,10 @@ class Csa2Kernel:
             ).astype(jnp.bfloat16)
         if self.has_main:
             refs.part_sum[parity, token] = p_folded
-            refs.anchors[parity, token] = anchor
+            if not self.zero_anchor:
+                refs.anchors[parity, token] = anchor
         else:
-            refs.inv_den[parity, token] = p_folded
+            refs.inv_den[parity, token] = swa_only_sum_terms(p_folded)
         return sink - anchor, p_folded
 
     def swa_softmax_step(self, view, parity: int, xset) -> None:
@@ -2151,6 +2232,8 @@ class Csa2Kernel:
                 self.refs.inv_den[parity, token] = inverse_lanes(lanes)
 
     def tile_first_position(self, view, token: int):
+        if self.num_swa_tiles == 1:
+            return view.tile(0).first_position
         if self.params.layout == TOKEN_TILES:
             return view.tile(token).first_position
         return jnp.where(
@@ -2168,6 +2251,7 @@ class Csa2Kernel:
         xset,
         sink_exp,
         step_flag=None,
+        forward_to=None,
     ):
         """The token's main scores into P and 1 / den, tiled per MXU/128-lane
         strip to cut peak live registers 4x; folds its (1, 128) row-reduced
@@ -2188,7 +2272,7 @@ class Csa2Kernel:
                 pl.ds(0, 1),
                 pl.ds(token * RECORD_SLOTS, RECORD_SLOTS),
             ] = jnp.concatenate(scale_tiles, axis=1)
-        neg_anchor = -refs.anchors[parity, token]
+        neg_anchor = 0.0 if self.zero_anchor else -refs.anchors[parity, token]
         lane = lax.broadcasted_iota(jnp.int32, sink_exp.shape, 1)
         lanes = refs.part_sum[parity, token] + jnp.where(
             lane == token, sink_exp, 0.0
@@ -2199,6 +2283,7 @@ class Csa2Kernel:
         )
         for m in range(NUM_MXUS):
             scores_m = scores_pair[m]
+            strips = []
             for sub in range(2):
                 tile_idx = m * 2 + sub
                 s_tile = scale_tiles[tile_idx]
@@ -2209,14 +2294,19 @@ class Csa2Kernel:
                     jnp.where(is_used, sc * factor + neg_anchor, -jnp.inf)
                 )
                 lanes = lanes + p_tile
-                refs.p_main[
-                    parity, token, :, pl.ds(tile_idx * NUM_LANES, NUM_LANES)
-                ] = (p_tile * s_tile).astype(jnp.bfloat16)
+                part = (p_tile * s_tile).astype(jnp.bfloat16)
+                if forward_to is not None:
+                    strips.append(part)
+                else:
+                    refs.p_main[
+                        parity, token, :, pl.ds(tile_idx * NUM_LANES, NUM_LANES)
+                    ] = part
+            if forward_to is not None:
+                forward_to.append(jnp.concatenate(strips, axis=1))
         inverse = inverse_lanes(lanes)
         refs.inv_den[parity, token] = inverse
-        tok_flag = jnp.where(inverse >= 1.0 / DEN_HIGH, 0.0, 1.0).max(
-            axis=0, keepdims=True
-        )
+        valid = denominator_in_range(inverse, zero_anchor=self.zero_anchor)
+        tok_flag = jnp.where(valid, 0.0, 1.0).max(axis=0, keepdims=True)
         tok_flag = jnp.where(token < view.count, tok_flag, 0.0)
         return (
             tok_flag if step_flag is None else jnp.maximum(step_flag, tok_flag)
@@ -2783,7 +2873,9 @@ class Csa2Kernel:
                     need_mask,
                 )
 
-    def finish_tail_main(self, prev_index, previous, prev_parity: int, yset):
+    def finish_tail_main(
+        self, prev_index, previous, prev_parity: int, yset, forwarded=None
+    ):
         """Finishes the last tail_count tokens' main_softmax of prev_index and
         stores its step flag (and starts paged writeback if enabled)."""
         group = self.params.group
@@ -2802,11 +2894,18 @@ class Csa2Kernel:
                 yset,
                 sink_exp,
                 step_flag,
+                forward_to=None if forwarded is None else forwarded.get(token),
             )
         if step_flag is not None:
             self.store_flags(prev_index, step_flag)
         if self.is_paged and self.params.writes_keys:
             self.move_writebacks(prev_index, start=True)
+
+    def main_sets(self, parity):
+        """The streaming loop retires the QK tail before issuing any new QK."""
+        if self.streams_words:
+            return self.sets
+        return self.sets[parity], self.sets[1 - parity]
 
     def step(self, index, parity: int, stage: int = PV_LAG) -> None:
         """Unified zero-cliff continuous MXU stream for has_main=True:
@@ -2815,9 +2914,19 @@ class Csa2Kernel:
         XLU mode-change stalls and tail latency."""
         view = self.view(index)
         previous = self.view(index - 1) if stage else None
-        xset, yset = self.sets[parity], self.sets[1 - parity]
+        xset, yset = self.main_sets(parity)
         group = self.params.group
         main_sm_count = group - self.tail_count
+        # Build the PV thunks now. finish_tail_main fills these lists before
+        # run_item reads them. Fill and drain use the regular VMEM path.
+        forwarded = None
+        if (
+            previous is not None
+            and (self.caches_swa or self.streams_words)
+            and group >= 6
+            and (self.params.main == MAIN_KEYS or self.zero_anchor)
+        ):
+            forwarded = {t: [] for t in range(group - PV_FORWARD_TOKENS, group)}
         self.cur_q_slot_ref = self.bind_q_slot(index)
         self.cur_out_slot_ref = (
             self.bind_out_slot(index - 1) if previous is not None else None
@@ -2884,7 +2993,9 @@ class Csa2Kernel:
             ) + interleaved
         else:
             rec_pv = (
-                self.record_pv_items(index - 1, yset, 1 - parity)
+                self.record_pv_items(
+                    index - 1, yset, 1 - parity, forwarded=forwarded
+                )
                 if previous is not None
                 else []
             )
@@ -2910,50 +3021,44 @@ class Csa2Kernel:
             else num_items
         )
 
-        def reg0_of(item_idx: int) -> int:
-            return item_idx & 1
+        # Start main QK with MXU0 leading. With inline unpack the two MXUs
+        # converge again, so let MXU1 lead halfway through the QK pushes.
+        # Each switch reuses one MSR: its old RHS must be consumed before
+        # the new push. The other MXU can already push into its free MSR.
+        switch_at = (
+            (phase_lock_start + num_items) // 2
+            if self.streams_words
+            else num_items,
+            phase_lock_start,
+        )
 
-        def reg1_of(item_idx: int) -> int:
-            return (
-                ((item_idx + 1) & 1)
-                if item_idx >= phase_lock_start
-                else (item_idx & 1)
-            )
+        def register(item_idx: int, mxu: int) -> int:
+            return (item_idx + int(item_idx >= switch_at[mxu])) & 1
 
-        def push(item_idx: int) -> None:
-            rhs0, rhs1, transpose, _ = all_items[item_idx]
+        def push(item_idx: int, mxu: int) -> None:
+            item = all_items[item_idx]
             pltpu.matmul_push_rhs(
-                rhs0(), reg0_of(item_idx), 0, transpose=transpose
-            )
-            pltpu.matmul_push_rhs(
-                rhs1(), reg1_of(item_idx), 1, transpose=transpose
+                item[mxu](), register(item_idx, mxu), mxu, transpose=item[2]
             )
 
         def run_item(item_idx: int) -> None:
-            if item_idx + 1 < num_items:
-                if item_idx + 1 == phase_lock_start:
-                    # Push MXU0 ahead on its fresh MSR, delay MXU1 push until
-                    # after MXU1's vlgmr consumes reg1 to phase-lock MXU1 32
-                    # cycles behind MXU0 across H=64 main_qk, damping di/dt.
-                    rhs0, _, transpose, _ = all_items[item_idx + 1]
-                    pltpu.matmul_push_rhs(
-                        rhs0(), reg0_of(item_idx + 1), 0, transpose=transpose
-                    )
-                else:
-                    push(item_idx + 1)
+            next_idx = item_idx + 1
+            if next_idx < num_items:
+                for mxu in range(NUM_MXUS):
+                    if next_idx != switch_at[mxu]:
+                        push(next_idx, mxu)
             _, _, _, matmuls = all_items[item_idx]
             for position, (lhs0, acc0, lhs1, acc1) in enumerate(matmuls):
-                load0 = reg0_of(item_idx) if position == 0 else None
-                load1 = reg1_of(item_idx) if position == 0 else None
+                load0 = register(item_idx, 0) if position == 0 else None
+                load1 = register(item_idx, 1) if position == 0 else None
                 value0 = lhs0()
                 value1 = value0 if lhs1 is None else lhs1()
                 pltpu.matmul_acc_lhs(acc0, value0, load_staged_rhs=load0)
                 pltpu.matmul_acc_lhs(acc1, value1, load_staged_rhs=load1)
-            if item_idx + 1 < num_items and item_idx + 1 == phase_lock_start:
-                _, rhs1, transpose, _ = all_items[item_idx + 1]
-                pltpu.matmul_push_rhs(
-                    rhs1(), reg1_of(item_idx + 1), 1, transpose=transpose
-                )
+            if next_idx < num_items:
+                for mxu in range(NUM_MXUS):
+                    if next_idx == switch_at[mxu]:
+                        push(next_idx, mxu)
 
         # Phase A: SWA QK(i) [preceded by SWA PV(i-1) when swa_pv_first] ||
         # finish_tail_main(i-1) (+ first quarter of stage_step_keys).
@@ -2963,11 +3068,18 @@ class Csa2Kernel:
             else 0
         )
         if not early_push_0:
-            push(0)
+            for mxu in range(NUM_MXUS):
+                push(0, mxu)
         cursor = 0
         if swa_pv_first:
             if previous is not None:
-                self.finish_tail_main(index - 1, previous, 1 - parity, yset)
+                self.finish_tail_main(
+                    index - 1,
+                    previous,
+                    1 - parity,
+                    xset if self.streams_words else yset,
+                    forwarded=forwarded,
+                )
             for _ in range(len(swa_front)):
                 run_item(cursor)
                 cursor += 1
@@ -3358,7 +3470,7 @@ class Csa2Kernel:
             self.refs.p_swa[parity, t] = jnp.concatenate(
                 [p_lo, p_hi], axis=1
             ).astype(jnp.bfloat16)
-            self.refs.inv_den[parity, t] = pf
+            self.refs.inv_den[parity, t] = swa_only_sum_terms(pf)
             diff = sink - anchor
             packed_sink = (
                 diff
@@ -3457,7 +3569,7 @@ class Csa2Kernel:
                         sink, logits.max(axis=1, keepdims=True)
                     )
                     pf = jnp.exp2(logits - anchor)
-                    self.refs.inv_den[1 - parity, t] = pf
+                    self.refs.inv_den[1 - parity, t] = swa_only_sum_terms(pf)
                     diff = sink - anchor
                     packed_sink = (
                         diff
@@ -3844,7 +3956,6 @@ class Csa2Kernel:
                 self.move_tokens(index, start=True)
             if self.has_main and index < self.key_lead:
                 self.move_records(index, start=True)
-        self.prime_out_copies()
         self.wait_chunks(0)
         self.mask_swa_tiles(0)
         if self.has_main:
@@ -3874,7 +3985,7 @@ class Csa2Kernel:
         else:
             view = self.view(last)
             if self.has_main:
-                xset, yset = self.sets[parity], self.sets[1 - parity]
+                xset, yset = self.main_sets(parity)
                 if self.is_paged and self.params.writes_keys:
                     self.move_writebacks(last - WRITEBACK_LAG, start=False)
                 self.finish_tail_main(last, view, parity, xset)
@@ -3953,6 +4064,16 @@ class Csa2Kernel:
             run = self.step
         for stage in range(self.lag):
             run(jnp.int32(stage), stage % 2, stage)
+
+        if self.streams_words:
+            # Fixed QK/PV accumulator sets need only one loop body. The
+            # probabilities, inverse denominators and decoded keys rotate.
+            @pl.loop(1, num_steps)
+            def _stream_step(index):
+                self.step(index, index & 1)
+
+            self.drain(last, last & 1)
+            return
 
         uncond_first = self.caches_swa
 
@@ -4305,7 +4426,7 @@ def ref_fields(params: Csa2KernelParams) -> list[str]:
         "rope_ring",
         "swa_ring",
     ]
-    if params.layout == ONE_RUN or pairs_swa_of(params):
+    if params.caches_swa or pairs_swa_of(params):
         fields += ["swa_raw"]
     fields += ["swa_cache_meta"]
     fields += [
@@ -4326,7 +4447,7 @@ def ref_fields(params: Csa2KernelParams) -> list[str]:
             "anchors",
             "flags",
             "prev_flag",
-            "keys_ring",
+            "pv_keys" if params.streams_words else "keys_ring",
             "scales_ring",
             "p_main",
         ]
@@ -4341,6 +4462,9 @@ def ref_fields(params: Csa2KernelParams) -> list[str]:
 
 def csa2_kernel(*refs, params: Csa2KernelParams) -> None:
     named = dict(zip(ref_fields(params), refs, strict=True))
+    if params.streams_words:
+        # A replay happens after drain and needs scratch for one token.
+        named["keys_ring"] = named["pv_keys"][0]
     kernel_refs = Csa2Refs(*(named.get(field) for field in Csa2Refs._fields))
     acc_tokens = params.group // 2 if is_2g_swa_of(params) else params.group
     accs = [
@@ -4392,7 +4516,7 @@ def scratch_shapes(
     if params.layout == TOKEN_TILES:
         rope_lanes_count = group * ROPE_BLOCK
     else:
-        num_runs = 1 if params.layout == ONE_RUN else 2
+        num_runs = num_swa_tiles
         rope_lanes_count = num_runs * rope_run_blocks(group) * ROPE_BLOCK
     # Keep every VMEM scratch allocation a multiple of 16 KiB (0x4000 bytes) so
     # all subsequent ring buffers (swa_ring, keys_ring, p_main) and spill slots
@@ -4407,7 +4531,7 @@ def scratch_shapes(
             jnp.bfloat16,
         ),
     ]
-    if params.layout == ONE_RUN:
+    if params.caches_swa:
         shapes.append(
             pltpu.VMEM((rings.swa_slots * TILE_ROWS, HEAD_DIM), jnp.bfloat16)
         )
@@ -4445,7 +4569,12 @@ def scratch_shapes(
                 jnp.float32,
             ),
             pltpu.VMEM((4 * NUM_SUBLANES, NUM_LANES), jnp.float32),
-            pltpu.VMEM((KEY_SLOTS, record_rows, HEAD_DIM), FP8_DTYPE),
+            tuple(
+                pltpu.VMEM((PV_KEY_SLOTS, RECORD_SLOTS, HEAD_DIM), FP8_DTYPE)
+                for _ in range(group)
+            )
+            if params.streams_words
+            else pltpu.VMEM((KEY_SLOTS, record_rows, HEAD_DIM), FP8_DTYPE),
             pltpu.VMEM((KEY_SLOTS, 1, record_rows), jnp.float32),
             pltpu.VMEM((2, group, heads, HEAD_DIM), jnp.bfloat16),
         ]

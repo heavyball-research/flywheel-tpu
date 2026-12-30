@@ -17,9 +17,8 @@ attends its selected compressed records, its sliding window of SWA rows and
 a per-head sink, and the output's rope dims rotate back by its position.
 
 Three call forms: the sliding window alone; with a selection, whose records
-the SparseCore gathers chunk after chunk while the TensorCore attends the
-chunk before; with the records a selection call gathered (Csa2Gathered),
-which the selection call writes, already byte transposed, when asked to.
+the SparseCore gathers in one or more chunks; or with the records a
+selection call returned (Csa2Gathered).
 
 With records, each request takes a mode (routing.py): sparse, as above, or
 masked-dense (masked_dense.py), whose pass writes its requests' rows into
@@ -46,6 +45,7 @@ from flywheel_tpu.sparse_attention.common.utils import (
     token_values,
 )
 from flywheel_tpu.sparse_attention.csa2.gather import (
+    RECORD_DTYPE,
     RECORD_WORDS,
     Csa2Selection,
     GatherOperands,
@@ -56,11 +56,8 @@ from flywheel_tpu.sparse_attention.csa2.gather import (
     gather_operands,
     has_shared_copy,
     read_once,
-    shared_copy_records,
-    shared_records,
     table_width,
     tiled_indices,
-    token_metadata,
 )
 from flywheel_tpu.sparse_attention.csa2.kernels.attention import (
     MAIN_KEYS,
@@ -75,6 +72,7 @@ from flywheel_tpu.sparse_attention.csa2.kernels.schedule import (
     ACCUMULATOR_ROWS,
     CHUNK_ROWS,
     HEAD_DIM,
+    MAX_TOKENS_PER_STEP,
     ONE_RUN,
     RECORD_SLOTS,
     STEP_WORDS,
@@ -100,11 +98,11 @@ MAX_HEADS = 128
 HEAD_MULTIPLE = 8
 MIN_SWA_PAGE_SIZE = CHUNK_ROWS
 QUERY_DTYPE = jnp.dtype(jnp.bfloat16)
-# Note (david): a call with records cuts its tokens into chunks, so that
-# each chunk's gather runs under the attention of the chunk before. Chunks
-# cost fixed fill and drain each, and both cores slow down while both run;
-# measured best were one chunk up to ONE_CHUNK_TOKENS tokens, two below
-# FOUR_CHUNK_TOKENS, then four of at most MAX_CHUNK_TOKENS.
+# The default schedule overlaps a chunk's gather with the preceding
+# chunk's attention. For this prefill bucket, concurrent gather and KV
+# writeback contend for HBM. Keep that call in one chunk instead.
+PREFILL_SHAPE = (2048, 16, 64)  # Tokens, padded requests, query heads.
+PREFILL_PAGE_RECORDS = 128
 ONE_CHUNK_TOKENS = 32
 FOUR_CHUNK_TOKENS = 512
 MAX_CHUNK_TOKENS = 512
@@ -122,13 +120,19 @@ MAX_KERNEL_TOKENS = 1 << (
 
 
 class Csa2Gathered(NamedTuple):
-    """A selection call's gathered records, opaque to callers: each
-    token's RECORD_SLOTS keys as fp8 rows in dim order and their scales, 0
-    in an unused slot (a masked-dense token's: its request's first
-    RECORD_SLOTS records, the ones it does not select at scale 0)."""
+    """Opaque reusable records. A short sparse call can keep the original
+    packed words instead of writing back a second copy in FP8 dimension
+    order. Both layouts mark unused slots with a zero scale.
+    """
 
-    keys: jax.Array  # (T * RECORD_SLOTS, HEAD_DIM) fp8
-    scales: jax.Array  # (T * RECORD_SLOTS,) f32
+    keys: (
+        jax.Array
+    )  # FP8 (T * K, HEAD_DIM) or packed INT32 (T, K, RECORD_WORDS)
+    scales: jax.Array  # (T * K,) f32
+
+    @property
+    def packed(self) -> bool:
+        return self.keys.dtype == RECORD_DTYPE
 
 
 class CallOperands(NamedTuple):
@@ -252,7 +256,7 @@ def csa2_attention(
     if selection is not None:
         main = MAIN_WORDS
     elif gathered is not None:
-        main = MAIN_KEYS
+        main = MAIN_WORDS if gathered.packed else MAIN_KEYS
     params = call_params(q, kv_lens.shape[0], sm_scale, swa_windows, main=main)
     if q.shape[0] == 0:
         outputs = (
@@ -265,7 +269,10 @@ def csa2_attention(
             operands, params, selection, return_gathered
         )
     elif gathered is not None:
-        outputs = attend_records(operands, params, *gathered)
+        keys = gathered.keys
+        if gathered.packed:
+            keys = keys.reshape(-1, RECORD_WORDS)
+        outputs = attend_records(operands, params, keys, gathered.scales)
     else:
         outputs = attend_records(operands, params, None, None)
     if return_gathered:
@@ -313,6 +320,20 @@ def attend_routed_selection(
         operands.cu_q_lens, operands.kv_lens, selection.record_lens
     )
     selection = selection._replace(record_lens=record_lens)
+    num_tokens = params.num_tokens
+    if params.streaming:
+        # The gather itself is the reusable buffer; no FP8 writeback.
+        gather = gather_operands(selection, cu_q_lens, kv_lens, num_tokens)
+        words, scales = gather_chunk(gather, 0)
+        (out,) = operands.attend(params, 0, words, scales, None)
+        if return_gathered:
+            return (
+                out,
+                words.reshape(num_tokens, RECORD_SLOTS, RECORD_WORDS),
+                scales,
+            )
+        return (out,)
+
     routes = None
     if has_masked_dense(
         selection.record_cache.shape[1],
@@ -321,27 +342,34 @@ def attend_routed_selection(
         kv_lens.shape[0],
     ):
         routes = request_routes(cu_q_lens, record_lens)
-    num_tokens = params.num_tokens
     num_requests = kv_lens.shape[0]
-    if not has_shared_copy(num_tokens, num_requests) and num_tokens <= 64:
-        chunk = num_tokens
-    else:
-        chunk = chunk_tokens(num_tokens)
+    single_prefill = (
+        return_gathered
+        and (num_tokens, num_requests, operands.q.shape[1]) == PREFILL_SHAPE
+        and selection.record_cache.shape[1] == PREFILL_PAGE_RECORDS
+        and not params.has_windows
+        and params.layout == ONE_RUN
+        and params.group == MAX_TOKENS_PER_STEP
+    )
+    # The sampled record directory and larger scale copy use the TPU7x
+    # subcore's 512 KiB VMEM. Other shapes keep their whole-page plans.
+    sampled_prefill = (
+        single_prefill
+        and pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
+    )
+    chunk = num_tokens if single_prefill else chunk_tokens(num_tokens)
     if routes is None:
-        gather = gather_operands(selection, cu_q_lens, kv_lens, chunk, None)
+        gather = gather_operands(selection, cu_q_lens, kv_lens, chunk)
         outputs, _ = attend_selection(
             operands, params, gather, return_gathered, None
         )
         return outputs
-    pages_per_seq = check_selection(selection, cu_q_lens, kv_lens)
-    page_records = selection.record_cache.shape[1]
     largest = jnp.max(routes, keepdims=True)
     has_routed = largest[0] >= 0
     has_sparse = jnp.any((cu_q_lens[1:] > cu_q_lens[:-1]) & (routes < 0))
     kernel_routes = jnp.concatenate(
         [routes, largest, has_sparse.astype(jnp.int32).reshape(1)]
     )
-    indices = tiled_indices(slot_indices(selection.topk_indices, RECORD_SLOTS))
 
     def _make_bitmap(idx):
         token = jnp.arange(num_tokens, dtype=jnp.int32)
@@ -360,48 +388,29 @@ def attend_routed_selection(
         )
 
     def _run_sparse():
-        capacity = (
-            shared_records(pages_per_seq, page_records)
-            if has_shared_copy(num_tokens, num_requests)
-            else 0
-        )
-        gather = GatherOperands(
-            indices=indices,
-            token_meta=token_metadata(
-                cu_q_lens,
-                kv_lens,
-                selection.record_lens,
-                pages_per_seq,
-                RECORD_SLOTS,
-                page_records=page_records,
-                chunk_tokens=chunk,
-                capacity=capacity,
-                routes=routes,
-            ),
-            block_table=selection.block_table,
-            record_cache=selection.record_cache.reshape(-1, RECORD_WORDS),
-            record_scales=selection.record_scales,
-            num_tokens=num_tokens,
-            chunk_tokens=chunk,
-            num_slots=RECORD_SLOTS,
-            page_records=page_records,
-            pages_per_seq=pages_per_seq,
-            shared_copy_rows=(
-                shared_copy_records(pages_per_seq) if capacity else 0
-            ),
+        gather = gather_operands(
+            selection,
+            cu_q_lens,
+            kv_lens,
+            chunk,
+            routes,
+            sampled=sampled_prefill,
         )
         outputs, first_words = attend_selection(
             operands, params, gather, return_gathered, kernel_routes
         )
         bitmap = lax.cond(
             has_routed,
-            lambda: _make_bitmap(after(indices, first_words)),
+            lambda: _make_bitmap(after(gather.indices, first_words)),
             _uninit_bitmap,
         )
         return tuple(outputs), bitmap
 
     def _skip_sparse():
         outputs = uninit_outputs(operands.q, return_gathered)
+        indices = tiled_indices(
+            slot_indices(selection.topk_indices, RECORD_SLOTS)
+        )
         bitmap = lax.cond(
             has_routed, lambda: _make_bitmap(indices), _uninit_bitmap
         )
@@ -470,11 +479,15 @@ def call_params(
     BF16_TILE_ROWS."""
     num_tokens, num_heads, _ = q.shape
     heads = -(-num_heads // BF16_TILE_ROWS) * BF16_TILE_ROWS
+    streaming = num_tokens <= MAX_KERNEL_TOKENS and not has_shared_copy(
+        num_tokens, num_requests
+    )
     layout, group = step_shape(
         num_tokens=num_tokens,
         num_requests=num_requests,
         num_heads=heads,
         has_records=main != MAIN_NONE,
+        streaming=streaming,
     )
     if (
         main == MAIN_NONE
@@ -492,6 +505,7 @@ def call_params(
         group=group,
         has_windows=windows is not None,
         layout=layout,
+        streaming=streaming,
         main=main,
         writes_keys=False,
         chunk_tokens=num_tokens,
@@ -627,10 +641,21 @@ def check_records(
         check_indices(selection.topk_indices, num_tokens)
     if gathered is not None:
         rows = num_tokens * RECORD_SLOTS
+        if gathered.packed:
+            valid = num_tokens <= MAX_KERNEL_TOKENS and gathered.keys.shape == (
+                num_tokens,
+                RECORD_SLOTS,
+                RECORD_WORDS,
+            )
+        else:
+            valid = (
+                gathered.keys.shape == (rows, HEAD_DIM)
+                and gathered.keys.dtype == FP8_DTYPE
+            )
         if (
-            gathered.keys.shape != (rows, HEAD_DIM)
-            or gathered.keys.dtype != FP8_DTYPE
+            not valid
             or gathered.scales.shape != (rows,)
+            or gathered.scales.dtype != jnp.float32
         ):
             raise ValueError(
                 "gathered must come from a selection call on the same tokens;"

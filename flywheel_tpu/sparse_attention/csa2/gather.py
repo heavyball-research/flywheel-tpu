@@ -30,8 +30,11 @@ of all the records a token sees, which its request has written.
 A gather call's plan names the requests whose records its tokens read many
 times; each SparseCore copies their record words into its shared memory
 before the ring, and their tokens read the words from there.
+For a single large prefill chunk, the subcores instead share a sample of
+selected physical rows. Hits and misses go directly to their original slots.
 """
 
+from dataclasses import dataclass
 import functools
 from typing import NamedTuple
 
@@ -44,6 +47,7 @@ from jax.experimental.pallas import tpu as pltpu, tpu_sc as plsc
 
 from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.sparse_attention.common.gather import (
+    CHUNK_EMPTY_TOKENS,
     CHUNK_FIRST_INDEX_ROW,
     CHUNK_FIRST_TOKEN,
     CHUNK_SLOTS,
@@ -65,6 +69,7 @@ from flywheel_tpu.sparse_attention.common.gather import (
     gather_pallas,
     table_skew,
     table_words,
+    tiled_index_slot,
 )
 from flywheel_tpu.sparse_attention.common.utils import (
     lane_rows,
@@ -83,9 +88,15 @@ SCALE_DTYPE = jnp.dtype(jnp.float32)
 # reads of one line queue when many of its tokens read them at once. So a
 # worker reads a token's scales from its own VMEM copy of the request's
 # scales, made once per (worker, request), when the request has at most
-# SCALE_COPY_RECORDS records and the call's tokens of the request read at
+# the scale copy's capacity and the call's tokens of the request read at
 # least MIN_SCALE_COPY_READS slots per record.
 SCALE_COPY_RECORDS = 16384
+PREFILL_SCALE_RECORDS = 32768
+# Each subcore contributes one chunk. A directory entry packs a physical
+# row tag above the bucket bits and a shared row number below them.
+SAMPLE_BUCKETS = 8192
+SAMPLE_MASK = SAMPLE_BUCKETS - 1
+SCALE_WORDS_PER_SLOT = 1
 MIN_SCALE_COPY_READS = 4
 # Note (david): a scale page copy starts at word page * page_records, and a
 # SparseCore copy starts on a TABLE_GRANULE-word granule of HBM.
@@ -151,7 +162,7 @@ def shared_copy_records(pages_per_seq: int) -> int:
     shared ring (SHARED_RING_BUFFERS of SHARED_RING_SLOTS) and the scale
     copy."""
     num_subcores = pltpu.get_tpu_info().sparse_core.num_subcores
-    slot_words = RING_WORDS_PER_SLOT + ScaleStream.words_per_slot
+    slot_words = RING_WORDS_PER_SLOT + SCALE_WORDS_PER_SLOT
     scratch_words = (
         CHUNK_WORDS
         + META_WORDS
@@ -173,14 +184,23 @@ class ScaleStream(NamedTuple):
     """The CSA2 ring's second stream, static: each slot's record scale, 0 in
     an unused slot. A token whose metadata row says so reads its scales from
     the worker's scale copy of its request's scales; any other reads each
-    through its record's row. With shared_copy_rows > 0, the words of a
-    token of a planned request come from its SparseCore's shared copy of
-    that many record rows."""
+    through its record's row. Shared memory holds either whole pages of
+    planned requests or a sample of selected rows."""
 
     shared_copy_rows: int
+    sampled: bool = False
 
-    words_per_slot = 1
     num_outputs = 1
+
+    @property
+    def scale_records(self) -> int:
+        return PREFILL_SCALE_RECORDS if self.sampled else SCALE_COPY_RECORDS
+
+    @property
+    def words_per_slot(self) -> int:
+        # Sampled reads have separate HBM and shared indices. The original
+        # physical row remains intact for the scale stream.
+        return SCALE_WORDS_PER_SLOT + (2 if self.sampled else 0)
 
     @property
     def fixed_words(self) -> int:
@@ -188,64 +208,75 @@ class ScaleStream(NamedTuple):
         share of the shared copy."""
         num_subcores = pltpu.get_tpu_info().sparse_core.num_subcores
         shared_words = self.shared_copy_rows * RECORD_WORDS
-        return SCALE_COPY_RECORDS + pl.cdiv(shared_words, num_subcores)
+        if self.sampled:
+            # One shared row ID per record and a local copy of all IDs.
+            shared_words += self.shared_copy_rows
+        words = self.scale_records + pl.cdiv(shared_words, num_subcores)
+        if self.sampled:
+            words += self.shared_copy_rows + SAMPLE_BUCKETS
+        return words
 
     def out_types(self, num_slots: int) -> tuple[jax.ShapeDtypeStruct]:
         return (jax.ShapeDtypeStruct((num_slots,), SCALE_DTYPE),)
 
     def scratch_types(self, num_buffers: int, chunk_slots: int) -> tuple:
         """The scale buffers, the scale copy, its state
-        (SCALE_COPY_STATE_WORDS), whether each buffer's chunk reads it, and
-        the semaphore of its page copies; with a shared copy, whether each
-        buffer's chunk reads it, the shared copy, the plan state
-        (PLAN_STATE_ROWS of MAX_SHARED_REQUESTS), the count of page copies
-        started and their semaphore."""
+        (SCALE_COPY_STATE_WORDS), the per-buffer flags and page semaphore,
+        then the sampled row directory or whole-page plan scratch."""
         scratch = (
             pltpu.VMEM((num_buffers, chunk_slots), SCALE_DTYPE),
-            pltpu.VMEM((SCALE_COPY_RECORDS,), SCALE_DTYPE),
+            pltpu.VMEM((self.scale_records,), SCALE_DTYPE),
             pltpu.SMEM((SCALE_COPY_STATE_WORDS,), jnp.int32),
             pltpu.SMEM((num_buffers,), jnp.int32),
             pltpu.SemaphoreType.DMA(()),
         )
         if not self.shared_copy_rows:
             return scratch
+        shared = pltpu.VMEM_SHARED(
+            (self.shared_copy_rows, RECORD_WORDS), RECORD_DTYPE
+        )
+        if self.sampled:
+            if chunk_slots != CHUNK_SLOTS:
+                raise ValueError("The sampled prefill ring needs full chunks.")
+            samples = (self.shared_copy_rows // chunk_slots, chunk_slots)
+            slots = (num_buffers, chunk_slots)
+            return scratch + (
+                shared,
+                pltpu.VMEM_SHARED(samples, jnp.int32),
+                pltpu.VMEM(samples, jnp.int32),
+                pltpu.VMEM((SAMPLE_BUCKETS,), jnp.int32),
+                pltpu.VMEM(slots, jnp.int32),
+                pltpu.VMEM(slots, jnp.int32),
+                pltpu.SemaphoreType.DMA((num_buffers,)),
+            )
         return scratch + (
             pltpu.SMEM((num_buffers,), jnp.int32),
-            pltpu.VMEM_SHARED(
-                (self.shared_copy_rows, RECORD_WORDS), RECORD_DTYPE
-            ),
+            shared,
             pltpu.SMEM((PLAN_STATE_ROWS, MAX_SHARED_REQUESTS), jnp.int32),
             pltpu.SMEM((1,), jnp.int32),
             pltpu.SemaphoreType.DMA(()),
         )
 
     def bind(self, cache_hbm, outputs, scratch) -> "ScaleRows":
+        if self.sampled:
+            return SampledRows(cache_hbm, *outputs, *scratch)
         if not self.shared_copy_rows:
             return ScaleRows(cache_hbm, *outputs, *scratch)
         return SharedScaleRows(cache_hbm, *outputs, *scratch)
 
 
+@dataclass(frozen=True)
 class ScaleRows(SecondStream):
     """ScaleStream on the record scales, the scale output and its
     scratch."""
 
-    def __init__(
-        self,
-        cache_hbm: jax.Array,
-        out_hbm: jax.Array,
-        buffer: jax.Array,
-        scale_copy: jax.Array,
-        scale_copy_state: jax.Array,
-        reads_scale_copy: jax.Array,
-        scale_copy_sem: jax.Array,
-    ):
-        self.cache_hbm = cache_hbm
-        self.out_hbm = out_hbm
-        self.buffer = buffer
-        self.scale_copy = scale_copy
-        self.scale_copy_state = scale_copy_state
-        self.reads_scale_copy = reads_scale_copy
-        self.scale_copy_sem = scale_copy_sem
+    cache_hbm: jax.Ref
+    out_hbm: jax.Ref
+    buffer: jax.Ref
+    scale_copy: jax.Ref
+    scale_copy_state: jax.Ref
+    reads_scale_copy: jax.Ref
+    scale_copy_sem: jax.Ref
 
     def reset(self) -> None:
         self.scale_copy_state[SCALE_COPY_OFFSET] = NO_REQUEST
@@ -358,47 +389,149 @@ def ring_pages(ring, records) -> jax.Array:
     return lax.shift_right_logical(records + page_records - 1, ring.page_shift)
 
 
+@dataclass(frozen=True)
+class SampledRows(ScaleRows):
+    """Share one selected chunk per subcore, indexed by physical record row.
+
+    Logical indices can name different records across requests. The low
+    bits choose the directory bucket; comparing the remaining bits makes
+    eviction a miss, never a read of another record.
+    """
+
+    shared: jax.Ref
+    shared_ids: jax.Ref
+    sample_ids: jax.Ref
+    directory: jax.Ref
+    hbm_rows: jax.Ref
+    shared_rows: jax.Ref
+    shared_sems: jax.Ref
+
+    def call_prologue(
+        self, ring, rows, chunk_row, pages_per_seq, indices_hbm, first_chunk
+    ) -> None:
+        """Stage a chunk of the worker's first token before the ring starts.
+        All workers participate, even when every sampled slot is unused."""
+        subcore = lax.axis_index("subcore")
+        chunks = RECORD_SLOTS // CHUNK_SLOTS
+        token = first_chunk // chunks
+        first_slot = lax.rem(subcore, chunks) * CHUNK_SLOTS
+        offset = tiled_index_slot(
+            chunk_row[CHUNK_FIRST_INDEX_ROW] + token, first_slot, RECORD_SLOTS
+        )
+        lanes = ring.num_lanes
+        refs = ring.refs
+        # Reuse the local ID buffer and ring slot zero until the barrier.
+        pltpu.sync_copy(
+            indices_hbm.at[pl.ds(offset, CHUNK_SLOTS)], self.sample_ids.at[0]
+        )
+        ring.load_token_rows(
+            chunk_row[CHUNK_FIRST_TOKEN] + token, rows, pages_per_seq
+        )
+        ring.compute_rows(
+            0,
+            first_slot,
+            lambda lane: self.sample_ids[0, pl.ds(lane, lanes)],
+            rows.meta,
+            rows.table,
+        )
+        addresses = plsc.Indices(refs.row_vmem.at[0], ignored_value=IGNORED_ROW)
+        read = pltpu.make_async_copy(
+            refs.rows_cache_hbm.at[addresses],
+            refs.rows_buffer.at[0],
+            refs.sems.at[SEM_ROWS, 0],
+        )
+        read.start()
+
+        @plsc.parallel_loop(0, SAMPLE_BUCKETS, lanes)
+        def _clear(i):
+            self.directory[pl.ds(i, lanes)] = jnp.full(
+                (lanes,), IGNORED_ROW, jnp.int32
+            )
+
+        pltpu.sync_copy(refs.row_vmem.at[0], self.shared_ids.at[subcore])
+        read.wait()
+        pltpu.sync_copy(
+            refs.rows_buffer.at[0],
+            self.shared.at[pl.ds(subcore * CHUNK_SLOTS, CHUNK_SLOTS)],
+        )
+        plsc.subcore_barrier()
+        pltpu.sync_copy(self.shared_ids, self.sample_ids)
+        self.build_directory(lanes)
+
+    def build_directory(self, lanes):
+        """Use the last valid entry of each bucket, including lane ties."""
+        vectors = CHUNK_SLOTS // lanes
+        lane = lax.broadcasted_iota(jnp.int32, (lanes,), 0)
+
+        @pl.loop(0, self.shared.shape[0] // lanes)
+        def _register(i):
+            start = lax.rem(i, vectors) * lanes
+            row = self.sample_ids[i // vectors, pl.ds(start, lanes)]
+            bucket = row & SAMPLE_MASK
+            valid = row != IGNORED_ROW
+            _, last = plsc.scan_count(bucket, mask=valid)
+            entry = (row & ~SAMPLE_MASK) | (i * lanes + lane)
+            plsc.store_scatter(
+                self.directory, [bucket], entry, mask=valid & last
+            )
+
+    def fill(self, ring, slot, positions) -> None:
+        for lane, _, valid in positions:
+            span = pl.ds(lane, ring.num_lanes)
+            row = ring.refs.row_vmem[slot, span]
+            entry = plsc.load_gather(self.directory, [row & SAMPLE_MASK])
+            hit = valid & ((entry & ~SAMPLE_MASK) == (row & ~SAMPLE_MASK))
+            self.hbm_rows[slot, span] = jnp.where(hit, IGNORED_ROW, row)
+            self.shared_rows[slot, span] = jnp.where(
+                hit, entry & SAMPLE_MASK, IGNORED_ROW
+            )
+        super().fill(ring, slot, positions)
+
+    def primary_rows(self, rows, slot):
+        del rows
+        return plsc.Indices(self.hbm_rows.at[slot], ignored_value=IGNORED_ROW)
+
+    def shared_copy(self, ring, slot):
+        rows = plsc.Indices(
+            self.shared_rows.at[slot], ignored_value=IGNORED_ROW
+        )
+        return pltpu.make_async_copy(
+            self.shared.at[rows],
+            ring.refs.rows_buffer.at[slot],
+            self.shared_sems.at[slot],
+        )
+
+    def start_rows(self, ring, rows_copy, rows, slot) -> None:
+        # Disjoint masks give each used slot exactly one writer.
+        rows_copy.start()
+        self.shared_copy(ring, slot).start()
+
+    def wait_rows(self, ring, rows_copy, rows, slot) -> None:
+        rows_copy.wait()
+        self.shared_copy(ring, slot).wait()
+
+
+@dataclass(frozen=True)
 class SharedScaleRows(ScaleRows):
     """ScaleRows with the SparseCore's shared copy of the record words of the
     call's planned requests, and its scratch."""
 
-    def __init__(
-        self,
-        cache_hbm: jax.Array,
-        out_hbm: jax.Array,
-        buffer: jax.Array,
-        scale_copy: jax.Array,
-        scale_copy_state: jax.Array,
-        reads_scale_copy: jax.Array,
-        scale_copy_sem: jax.Array,
-        reads_shared: jax.Array,
-        shared: jax.Array,
-        plan: jax.Array,
-        num_started: jax.Array,
-        shared_sem: jax.Array,
-    ):
-        super().__init__(
-            cache_hbm,
-            out_hbm,
-            buffer,
-            scale_copy,
-            scale_copy_state,
-            reads_scale_copy,
-            scale_copy_sem,
-        )
-        self.reads_shared = reads_shared
-        self.shared = shared
-        self.plan = plan
-        self.num_started = num_started
-        self.shared_sem = shared_sem
+    reads_shared: jax.Ref
+    shared: jax.Ref
+    plan: jax.Ref
+    num_started: jax.Ref
+    shared_sem: jax.Ref
 
-    def call_prologue(self, ring, rows, chunk_row, pages_per_seq) -> None:
+    def call_prologue(
+        self, ring, rows, chunk_row, pages_per_seq, indices_hbm, first_chunk
+    ) -> None:
         """Copies the requests of the call's plan (its metadata row at the
         chunk row's CHUNK_PLAN_ROW) into the SparseCore's shared copy, entry
         after entry from row 0, each one's records from whole pages; this
         subcore copies the copy's pages p with p mod num_subcores ==
         subcore. Then meets the SparseCore's other subcores. An empty plan
         copies nothing and meets none."""
+        del indices_hbm, first_chunk
         plan_row = chunk_row[CHUNK_PLAN_ROW]
         pltpu.sync_copy(ring.refs.token_meta_hbm.at[plan_row], rows.meta)
         plan = ring.meta_row(rows.meta)
@@ -547,14 +680,12 @@ def csa2_gather_pallas(
     num_slots: int,
     page_records: int,
     pages_per_seq: int,
-    shared_copy_rows: int,
+    stream: ScaleStream,
 ) -> tuple[jax.Array, jax.Array]:
     """The gather's SparseCore call for num_tokens consecutive tokens, on
-    GatherOperands' operands, with a shared copy of shared_copy_rows
-    records if more than 0; chunk_row (CHUNK_WORDS,) int32 holds the first
-    token in lanes CHUNK_FIRST_INDEX_ROW and CHUNK_FIRST_TOKEN, the metadata
-    row of the call's plan (read with the shared copy) in lane
-    CHUNK_PLAN_ROW, 0 in the others."""
+    GatherOperands' operands, with the static scale and record stream;
+    chunk_row holds the chunk's first token, skippable padding and plan
+    index (GatherOperands.chunk_row)."""
     return gather_pallas(
         chunk_row,
         indices,
@@ -566,7 +697,7 @@ def csa2_gather_pallas(
         top_k=num_slots,
         page_size=page_records,
         pages_per_seq=pages_per_seq,
-        stream=ScaleStream(shared_copy_rows),
+        stream=stream,
         tiled_indices=True,
         name="csa2_gather",
     )
@@ -581,7 +712,7 @@ gather_chunk_records = jax.jit(
         "num_slots",
         "page_records",
         "pages_per_seq",
-        "shared_copy_rows",
+        "stream",
     ),
 )
 
@@ -601,7 +732,27 @@ class GatherOperands(NamedTuple):
     num_slots: int
     page_records: int
     pages_per_seq: int
-    shared_copy_rows: int  # the shared copy's records, 0 for none
+    stream: ScaleStream
+    live_tokens: jax.Array | None  # Unrouted gathers write padding too.
+
+    def chunk_row(self, first_token: int | jax.Array) -> jax.Array:
+        """Pack the SparseCore range, constant when all lanes are static."""
+        plan = (first_token + self.chunk_tokens - 1) // self.chunk_tokens
+        lanes = {
+            CHUNK_FIRST_INDEX_ROW: first_token,
+            CHUNK_FIRST_TOKEN: first_token,
+            CHUNK_PLAN_ROW: self.num_tokens + plan,
+        }
+        if self.live_tokens is not None:
+            # Only drop trailing padding, never masked-dense rows within the
+            # live prefix. The final chunk may overlap the preceding one.
+            end = first_token + self.chunk_tokens
+            lanes[CHUNK_EMPTY_TOKENS] = jnp.clip(
+                end - self.live_tokens, 0, self.chunk_tokens
+            )
+        return jnp.asarray(
+            [lanes.get(i, 0) for i in range(CHUNK_WORDS)], jnp.int32
+        )
 
 
 def read_once(*arrays: jax.Array) -> tuple[jax.Array, ...]:
@@ -635,6 +786,8 @@ def gather_operands(
     kv_lens: jax.Array,
     chunk_tokens: int,
     routes: jax.Array | None = None,
+    *,
+    sampled: bool = False,
 ) -> GatherOperands:
     """The shared operands of a call's gather calls of chunk_tokens tokens
     each (chunk_starts), on its checked selection and requests (cu_q_lens
@@ -645,8 +798,21 @@ def gather_operands(
     page_records = selection.record_cache.shape[1]
     num_tokens = selection.record_lens.shape[0]
     capacity = 0
-    if has_shared_copy(num_tokens, kv_lens.shape[0]):
-        capacity = shared_records(pages_per_seq, page_records)
+    if sampled:
+        sc = pltpu.get_tpu_info().sparse_core
+        workers = sc.num_cores * sc.num_subcores
+        shared_rows = sc.num_subcores * CHUNK_SLOTS
+        if (
+            chunk_tokens != num_tokens
+            or num_tokens % workers
+            or shared_rows > SAMPLE_BUCKETS
+        ):
+            raise ValueError("Invalid sampled prefill gather geometry.")
+    else:
+        if has_shared_copy(num_tokens, kv_lens.shape[0]):
+            capacity = shared_records(pages_per_seq, page_records)
+        shared_rows = shared_copy_records(pages_per_seq) if capacity else 0
+    stream = ScaleStream(shared_rows, sampled)
     return GatherOperands(
         indices=tiled_indices(slot_indices(selection.topk_indices, num_slots)),
         token_meta=token_metadata(
@@ -659,6 +825,7 @@ def gather_operands(
             chunk_tokens=chunk_tokens,
             capacity=capacity,
             routes=routes,
+            scale_records=stream.scale_records,
         ),
         block_table=selection.block_table,
         record_cache=selection.record_cache.reshape(-1, RECORD_WORDS),
@@ -668,7 +835,8 @@ def gather_operands(
         num_slots=num_slots,
         page_records=page_records,
         pages_per_seq=pages_per_seq,
-        shared_copy_rows=shared_copy_records(pages_per_seq) if capacity else 0,
+        stream=stream,
+        live_tokens=cu_q_lens[-1] if routes is not None else None,
     )
 
 
@@ -705,6 +873,7 @@ def token_metadata(
     chunk_tokens: int,
     capacity: int,
     routes: jax.Array | None = None,
+    scale_records: int = SCALE_COPY_RECORDS,
 ) -> jax.Array:
     """The gather's token rows (token_rows), then for a shared copy of
     capacity records (0: none) the plan rows of its calls of chunk_tokens
@@ -717,6 +886,7 @@ def token_metadata(
         num_slots,
         page_records=page_records,
         routes=routes,
+        scale_records=scale_records,
     )
     if not capacity:
         return rows
@@ -742,11 +912,12 @@ def token_rows(
     *,
     page_records: int,
     routes: jax.Array | None,
+    scale_records: int,
 ) -> jax.Array:
     """The (T, META_WORDS) int32 rows the gather reads per token: its
     request's table offset, its last visible record (-1 in a padding row),
     num_slots, so that every slot is written, and whether it reads the
-    scale copy, which holds whole pages of up to SCALE_COPY_RECORDS; a
+    scale copy, which holds whole pages of up to scale_records; a
     token of a request routes (B,) sends masked-dense (routes >= 0), and with
     routes a padding row, sees no record and writes no slot."""
     num_tokens = record_lens.shape[0]
@@ -764,9 +935,9 @@ def token_rows(
     )
     reads_scale_copy = (
         (visible > 0)
-        & (visible <= SCALE_COPY_RECORDS)
+        & (visible <= scale_records)
         & (request_slots >= MIN_SCALE_COPY_READS * visible)
-        & (page_records <= SCALE_COPY_RECORDS)
+        & (page_records <= scale_records)
     )
     return lane_rows(
         {
@@ -882,41 +1053,18 @@ def gather_chunk(
       (words, scales): (chunk_tokens * K, RECORD_WORDS) int32 and
       (chunk_tokens * K,) f32, K = operands.num_slots, slot-major per token.
     """
-    chunk = operands.chunk_tokens
-    # Note (david): a call without the shared copy reads no plan row; its
-    # lane still keeps a first chunk's row from being all zeros, which XLA
-    # would write to HBM in an op before the call instead of passing a
-    # literal.
-    plan = (first_token + chunk - 1) // chunk
-    lanes = {
-        CHUNK_FIRST_INDEX_ROW: first_token,
-        CHUNK_FIRST_TOKEN: first_token,
-        CHUNK_PLAN_ROW: operands.num_tokens + plan,
-    }
-    if isinstance(first_token, int):
-        # Note (david): a known first token makes the row a constant, which
-        # saves the call an XLA op.
-        row = np.zeros(CHUNK_WORDS, np.int32)
-        for lane, value in lanes.items():
-            row[lane] = value
-        row = jnp.asarray(row)
-    else:
-        row = lane_rows(
-            {lane: jnp.reshape(value, (1,)) for lane, value in lanes.items()},
-            CHUNK_WORDS,
-        )[0].astype(jnp.int32)
     return gather_chunk_records(
-        row,
+        operands.chunk_row(first_token),
         indices=operands.indices,
         token_meta=operands.token_meta,
         block_table=operands.block_table,
         record_cache=operands.record_cache,
         record_scales=operands.record_scales,
-        num_tokens=chunk,
+        num_tokens=operands.chunk_tokens,
         num_slots=operands.num_slots,
         page_records=operands.page_records,
         pages_per_seq=operands.pages_per_seq,
-        shared_copy_rows=operands.shared_copy_rows,
+        stream=operands.stream,
     )
 
 
