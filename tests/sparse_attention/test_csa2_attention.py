@@ -47,6 +47,10 @@ from flywheel_tpu.sparse_attention.csa2.attention import (
     csa2_attention,
 )
 from flywheel_tpu.sparse_attention.csa2.gather import MIN_PAGE_RECORDS
+from flywheel_tpu.sparse_attention.csa2.kernels.attention import (
+    DEN_HIGH,
+    denominator_in_range,
+)
 from flywheel_tpu.sparse_attention.csa2.kernels.schedule import (
     MIN_TOKENS_PER_STEP,
     ONE_RUN,
@@ -251,6 +255,17 @@ def test_csa2_attention(param):
     case = make_csa2_case(param)
     out = run(case, selection=selection_operands(case))
     check_output(case, out, round_to_output(csa2_reference(case)))
+
+
+def test_csa2_denominator_range():
+    den = jnp.array(
+        [0, 0.249, 0.25, 0.72, 1, DEN_HIGH, 2 * DEN_HIGH, jnp.inf, jnp.nan],
+        jnp.float32,
+    )
+    np.testing.assert_array_equal(
+        denominator_in_range(1.0 / den, zero_anchor=True),
+        [False, False, True, True, True, True, False, False, False],
+    )
 
 
 @pytest.mark.parametrize("param", grid(EXTREME_PARAMS))

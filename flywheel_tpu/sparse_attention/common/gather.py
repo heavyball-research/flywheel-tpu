@@ -185,8 +185,6 @@ class SecondStream:
     chunk with gather_copy."""
 
     zeroed_buffers = ()
-    # A fixed stream fills every chunk, including zeroing its unused lanes.
-    fixed_slots = False
 
     def reset(self) -> None:
         """Runs at the ring's reset."""
@@ -217,22 +215,8 @@ class SecondStream:
         del ring, rows, slot
         rows_copy.wait()
 
-    def load_token_rows(
-        self, ring: "GatherRing", token, rows: "TokenRows", pages_per_seq
-    ):
-        pltpu.sync_copy(ring.refs.token_meta_hbm.at[token], rows.meta)
-        meta = ring.meta_row(rows.meta)
-        ring.load_table(
-            rows, meta[META_TABLE_OFFSET], meta[META_POSITION], pages_per_seq
-        )
-
     def load_token(self, ring: "GatherRing", rows: "TokenRows") -> None:
         """Runs once a token's metadata row and table entries are loaded."""
-
-    def prepare_indices(self, ring, slot, first_slot, index_at, meta, table):
-        """Resolve the shared gather indices and stage the second stream."""
-        positions = ring.compute_rows(slot, first_slot, index_at, meta, table)
-        self.fill(ring, slot, positions)
 
     def fill(self, ring: "GatherRing", slot, positions) -> None:
         """Runs once the chunk's rows are computed, positions its (lane,
@@ -333,7 +317,7 @@ def gather_plan(
 
 
 def gather_pallas(
-    chunk_row: jax.Array | None,
+    chunk_row: jax.Array,
     indices: jax.Array,
     token_meta: jax.Array,
     block_table: jax.Array,
@@ -476,7 +460,11 @@ class GatherRing:
     ) -> None:
         """Loads the token's metadata row, and its request's table entries
         through the page of the last entry its used slots may name."""
-        self.stream.load_token_rows(self, token, rows, pages_per_seq)
+        pltpu.sync_copy(self.refs.token_meta_hbm.at[token], rows.meta)
+        meta = self.meta_row(rows.meta)
+        self.load_table(
+            rows, meta[META_TABLE_OFFSET], meta[META_POSITION], pages_per_seq
+        )
 
     def load_table(self, rows: TokenRows, offset, bound, pages_per_seq: int):
         """Loads the pieces of the table entries of the request at table
@@ -554,18 +542,12 @@ class GatherRing:
             *self.stream.out_copies(self, first_slot, slot, sem),
         )
 
-    def store_rows(self, slot, lane, position, is_used, page) -> None:
-        """Write one vector of physical rows and the mask for skipped DMAs."""
-        page_mask = (1 << self.page_shift) - 1
-        row = lax.shift_left(page, self.page_shift) | (position & page_mask)
-        cols = pl.ds(lane, self.num_lanes)
-        self.refs.row_vmem[slot, cols] = jnp.where(is_used, row, IGNORED_ROW)
-        self.refs.flag_vmem[slot, cols] = jnp.where(is_used, 0, UNUSED_FLAG)
-
     def compute_rows(self, slot, first_slot, index_at, meta, table):
         """Write physical rows and unused flags; return logical positions
         and validity for the second stream."""
+        refs = self.refs
         lanes = self.num_lanes
+        page_mask = (1 << self.page_shift) - 1
         meta_row = self.meta_row(meta)
         bound = jnp.full((lanes,), meta_row[META_POSITION])
         skew = table_skew(meta_row[META_TABLE_OFFSET])
@@ -579,14 +561,15 @@ class GatherRing:
             position = jnp.where(is_used, index, 0)
             entry = lax.shift_right_logical(position, self.page_shift) + skew
             page = plsc.load_gather(table, [entry])
-            self.store_rows(slot, lane, position, is_used, page)
+            row = lax.shift_left(page, self.page_shift) | (position & page_mask)
+            refs.row_vmem[slot, pl.ds(lane, lanes)] = jnp.where(
+                is_used, row, IGNORED_ROW
+            )
+            refs.flag_vmem[slot, pl.ds(lane, lanes)] = jnp.where(
+                is_used, 0, UNUSED_FLAG
+            )
             positions.append((lane, position, is_used))
         return positions
-
-    def wait_out(self, slot) -> None:
-        """Retire a slot's outstanding fixed-size writes."""
-        for copy in self.out_copies(0, slot):
-            copy.wait()
 
     def start_chunk(self, slot, first_slot, index_at, meta, table) -> None:
         """Starts the gather of the chunk from first_slot into buffer slot, if
@@ -594,17 +577,19 @@ class GatherRing:
         is_active = first_slot < self.meta_row(meta)[META_SLOTS]
         state = self.refs.state_smem
 
-        pl.when(state[STATE_ACTIVE, slot] != 0)(
-            functools.partial(self.wait_out, slot)
-        )
+        @pl.when(state[STATE_ACTIVE, slot] != 0)
+        def _wait_former_out():
+            for copy in self.out_copies(0, slot):
+                copy.wait()
 
         state[STATE_ACTIVE, slot] = is_active.astype(jnp.int32)
 
         @pl.when(is_active)
         def _gather():
-            self.stream.prepare_indices(
-                self, slot, first_slot, index_at, meta, table
+            positions = self.compute_rows(
+                slot, first_slot, index_at, meta, table
             )
+            self.stream.fill(self, slot, positions)
             self.gather(slot, is_start=True)
 
     def zero_unused_rows(self, slot) -> None:
@@ -639,26 +624,23 @@ class GatherRing:
         state = self.refs.state_smem
         lanes = self.num_lanes
 
-        @pl.when(self.stream.fixed_slots or (state[STATE_ACTIVE, slot] != 0))
+        @pl.when(state[STATE_ACTIVE, slot] != 0)
         def _write_back():
             self.gather(slot, is_start=False)
 
-            # Variable streams need finite rows; zero once before first use.
-            # Verify returns every slot, so zero each skipped row on reuse.
-            def _clear_unused():
+            # Note (david): a buffer that held no chunk yet may hold any
+            # words where the chunk's gathers skip; after its first chunk it
+            # holds rows of the cache and zeros only.
+            @pl.when(state[STATE_FILLED, slot] == 0)
+            def _first_fill():
                 unused = jnp.zeros((lanes,), jnp.int32)
                 for lane in range(0, self.chunk_slots, lanes):
                     unused |= self.refs.flag_vmem[slot, pl.ds(lane, lanes)]
                 pl.when(jnp.max(unused) != 0)(
                     functools.partial(self.zero_unused_rows, slot)
                 )
-                if not self.stream.fixed_slots:
-                    state[STATE_FILLED, slot] = 1
+                state[STATE_FILLED, slot] = 1
 
-            if self.stream.fixed_slots:
-                _clear_unused()
-            else:
-                pl.when(state[STATE_FILLED, slot] == 0)(_clear_unused)
             self.stream.prepare(self, slot)
             for copy in self.out_copies(chunk, slot):
                 copy.start()
@@ -674,13 +656,15 @@ class GatherRing:
         """Waits the write-backs in flight: a kernel must not exit with DMAs
         in flight."""
         for slot in range(self.num_buffers):
-            pl.when(self.refs.state_smem[STATE_ACTIVE, slot] != 0)(
-                functools.partial(self.wait_out, slot)
-            )
+
+            @pl.when(self.refs.state_smem[STATE_ACTIVE, slot] != 0)
+            def _wait_last_out(slot=slot):
+                for copy in self.out_copies(0, slot):
+                    copy.wait()
 
 
 def gather_kernel(
-    chunk_hbm: jax.Array | None,
+    chunk_hbm: jax.Array,
     indices_hbm: jax.Array,
     token_meta_hbm: jax.Array,
     block_table_hbm: jax.Array,
@@ -724,18 +708,8 @@ def gather_kernel(
         num_lanes=num_lanes,
     )
     num_buffers, chunk_slots = ring.num_buffers, ring.chunk_slots
-    core = lax.axis_index("core")
-    subcore = lax.axis_index("subcore")
-    fixed = ring.stream.fixed_slots
-    assert fixed == (chunk_hbm is None)
-    if fixed:
-        # Verify has a live prefix and a padded suffix. Stripe consecutive
-        # workers across cores so both get live chunks in a partial batch.
-        worker = subcore * (num_workers // num_subcores) + core
-        chunk_row = jnp.zeros((num_lanes,), jnp.int32)
-    else:
-        worker = core * num_subcores + subcore
-        chunk_row = ring.load_chunk_row(chunk_hbm)
+    worker = lax.axis_index("core") * num_subcores + lax.axis_index("subcore")
+    chunk_row = ring.load_chunk_row(chunk_hbm)
     num_chunks = (num_tokens - chunk_row[CHUNK_EMPTY_TOKENS]) * chunks_per_token
     chunks_per_worker = (num_chunks + num_workers - 1) // num_workers
     first_chunk = worker * chunks_per_worker
@@ -779,11 +753,9 @@ def gather_kernel(
         next_slot = lax.rem(chunk + 1, chunks_per_token) * chunk_slots
         has_next = local + 1 < num_local
         is_token_start = (local == 0) | (first_slot == 0)
-        if fixed:
-            # Verify consumes every chunk, including fully masked padding.
-            pl.when(has_next)(index_copy(local + 1).start)
-        else:
-            pl.when(has_next & (next_slot == 0))(index_copy(local + 1).start)
+        # Note (david): a chunk that starts a token reads its indices; a later
+        # one only if its token's loaded row has slots there.
+        pl.when(has_next & (next_slot == 0))(index_copy(local + 1).start)
         # Note (david): a worker's chunks are consecutive, so a token's rows
         # are loaded once, at its first chunk or the worker's first.
         pl.when(is_token_start)(
@@ -794,45 +766,31 @@ def gather_kernel(
                 pages_per_seq,
             )
         )
-
-        def index_at(lane):
-            return index_vmem[slot, pl.ds(lane, num_lanes)]
-
-        if fixed:
-            index_copy(local).wait()
-            # Address scratch is independent of write-back. Since every
-            # chunk writes, the local index tells us when a slot is reused.
-            ring.stream.prepare_indices(
-                ring, slot, first_slot, index_at, meta_vmem, table_vmem
-            )
-            pl.when(local >= num_buffers)(
-                functools.partial(ring.wait_out, slot)
-            )
-            ring.gather(slot, is_start=True)
-        else:
-            pl.when(has_next & (next_slot != 0) & reads_indices(next_slot))(
-                index_copy(local + 1).start
-            )
-            pl.when(is_token_start | reads_indices(first_slot))(
-                index_copy(local).wait
-            )
-            ring.start_chunk(slot, first_slot, index_at, meta_vmem, table_vmem)
+        pl.when(has_next & (next_slot != 0) & reads_indices(next_slot))(
+            index_copy(local + 1).start
+        )
+        pl.when(is_token_start | reads_indices(first_slot))(
+            index_copy(local).wait
+        )
+        ring.start_chunk(
+            slot,
+            first_slot,
+            lambda lane: index_vmem[slot, pl.ds(lane, num_lanes)],
+            meta_vmem,
+            table_vmem,
+        )
 
     # Note (david): every worker runs the stream's prologue, one without
     # chunks too: it may meet the other subcores at a barrier.
     token_rows.table_state[TABLE_OFFSET] = NO_REQUEST
-    if fixed:
-        ring.stream.prime_verify(ring, token_rows, index_copy(0), num_local)
-    else:
-        ring.stream.call_prologue(
-            ring, token_rows, chunk_row, pages_per_seq, indices_hbm, first_chunk
-        )
+    ring.stream.call_prologue(
+        ring, token_rows, chunk_row, pages_per_seq, indices_hbm, first_chunk
+    )
 
     @pl.when(num_local > 0)
     def _work():
-        if not fixed:
-            ring.reset()
-            index_copy(0).start()
+        ring.reset()
+        index_copy(0).start()
 
         @pl.loop(0, num_local + GATHER_LEAD)
         def _step(step):
@@ -843,10 +801,4 @@ def gather_kernel(
                 done = step - GATHER_LEAD
                 ring.finish(first_chunk + done, lax.rem(done, num_buffers))
 
-        if fixed:
-            for slot in range(num_buffers):
-                pl.when(slot < num_local)(
-                    functools.partial(ring.wait_out, slot)
-                )
-        else:
-            ring.drain()
+        ring.drain()

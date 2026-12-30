@@ -1289,8 +1289,8 @@ GAPPED_WINDOW_PARAMS = gapped_window_params()
 # requests of MIN_MASKED_DENSE_CALL_TOKENS tokens that see one record below,
 # at and above a tile of RECORD_TILE records and half a tile, without padding
 # rows, so that the call routes; a prefill next to a long request; alternating
-# short and long requests of verify and of decode shape (no padding rows, so
-# that a decode call has a tile per token); the prefill and verify ones again
+# short and long requests of verify and decode shape, and a mix of empty,
+# partial and multi-tile runs; the prefill and verify ones again
 # with a top_k below their short requests' records, so that the tokens of a
 # request select different records of its tile; the prefill on pages of a
 # whole tile; a short request of empty windows ([p + 1, p + 1)) next to a
@@ -1334,6 +1334,12 @@ MODE_PARAMS = [
     Csa2Param(*MODE_VERIFY_LENS, name="mode_verify"),
     Csa2Param(*MODE_VERIFY_LENS, name="mode_verify", num_heads=128),
     Csa2Param(*MODE_DECODE_LENS, name="mode_decode", padded_tokens=0),
+    Csa2Param(
+        (1, 0, 3, 6, 7, 0, 2, 10),
+        (127, 0, 512, 2048, 4096, 0, 64, 1024),
+        padded_tokens=3,
+        name="mode_streaming",
+    ),
     Csa2Param(*MODE_PREFILL_LENS, name="mode_prefill", top_k=TOP_KS[2]),
     Csa2Param(*MODE_VERIFY_LENS, name="mode_verify", top_k=TOP_KS[3]),
     Csa2Param(

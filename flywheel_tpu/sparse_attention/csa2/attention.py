@@ -17,8 +17,8 @@ attends its selected compressed records, its sliding window of SWA rows and
 a per-head sink, and the output's rope dims rotate back by its position.
 
 Three call forms: the sliding window alone; with a selection, whose records
-the SparseCore gathers in one or more chunks; or with the byte-transposed
-records a selection call returned (Csa2Gathered).
+the SparseCore gathers in one or more chunks; or with the records a
+selection call returned (Csa2Gathered).
 
 With records, each request takes a mode (routing.py): sparse, as above, or
 masked-dense (masked_dense.py), whose pass writes its requests' rows into
@@ -45,6 +45,8 @@ from flywheel_tpu.sparse_attention.common.utils import (
     token_values,
 )
 from flywheel_tpu.sparse_attention.csa2.gather import (
+    RECORD_DTYPE,
+    RECORD_WORDS,
     Csa2Selection,
     GatherOperands,
     check_indices,
@@ -118,13 +120,19 @@ MAX_KERNEL_TOKENS = 1 << (
 
 
 class Csa2Gathered(NamedTuple):
-    """A selection call's gathered records, opaque to callers: each
-    token's RECORD_SLOTS keys as fp8 rows in dim order and their scales, 0
-    in an unused slot (a masked-dense token's: its request's first
-    RECORD_SLOTS records, the ones it does not select at scale 0)."""
+    """Opaque reusable records. A short sparse call can keep the original
+    packed words instead of writing back a second copy in FP8 dimension
+    order. Both layouts mark unused slots with a zero scale.
+    """
 
-    keys: jax.Array  # (T * RECORD_SLOTS, HEAD_DIM) fp8
-    scales: jax.Array  # (T * RECORD_SLOTS,) f32
+    keys: (
+        jax.Array
+    )  # FP8 (T * K, HEAD_DIM) or packed INT32 (T, K, RECORD_WORDS)
+    scales: jax.Array  # (T * K,) f32
+
+    @property
+    def packed(self) -> bool:
+        return self.keys.dtype == RECORD_DTYPE
 
 
 class CallOperands(NamedTuple):
@@ -248,7 +256,7 @@ def csa2_attention(
     if selection is not None:
         main = MAIN_WORDS
     elif gathered is not None:
-        main = MAIN_KEYS
+        main = MAIN_WORDS if gathered.packed else MAIN_KEYS
     params = call_params(q, kv_lens.shape[0], sm_scale, swa_windows, main=main)
     if q.shape[0] == 0:
         outputs = (
@@ -261,7 +269,10 @@ def csa2_attention(
             operands, params, selection, return_gathered
         )
     elif gathered is not None:
-        outputs = attend_records(operands, params, *gathered)
+        keys = gathered.keys
+        if gathered.packed:
+            keys = keys.reshape(-1, RECORD_WORDS)
+        outputs = attend_records(operands, params, keys, gathered.scales)
     else:
         outputs = attend_records(operands, params, None, None)
     if return_gathered:
@@ -309,6 +320,20 @@ def attend_routed_selection(
         operands.cu_q_lens, operands.kv_lens, selection.record_lens
     )
     selection = selection._replace(record_lens=record_lens)
+    num_tokens = params.num_tokens
+    if params.streaming:
+        # The gather itself is the reusable buffer; no FP8 writeback.
+        gather = gather_operands(selection, cu_q_lens, kv_lens, num_tokens)
+        words, scales = gather_chunk(gather, 0)
+        (out,) = operands.attend(params, 0, words, scales, None)
+        if return_gathered:
+            return (
+                out,
+                words.reshape(num_tokens, RECORD_SLOTS, RECORD_WORDS),
+                scales,
+            )
+        return (out,)
+
     routes = None
     if has_masked_dense(
         selection.record_cache.shape[1],
@@ -317,12 +342,14 @@ def attend_routed_selection(
         kv_lens.shape[0],
     ):
         routes = request_routes(cu_q_lens, record_lens)
-    num_tokens = params.num_tokens
     num_requests = kv_lens.shape[0]
     single_prefill = (
-        params.use_prefill_schedule
-        and return_gathered
+        return_gathered
+        and (num_tokens, num_requests, operands.q.shape[1]) == PREFILL_SHAPE
         and selection.record_cache.shape[1] == PREFILL_PAGE_RECORDS
+        and not params.has_windows
+        and params.layout == ONE_RUN
+        and params.group == MAX_TOKENS_PER_STEP
     )
     # The sampled record directory and larger scale copy use the TPU7x
     # subcore's 512 KiB VMEM. Other shapes keep their whole-page plans.
@@ -330,16 +357,9 @@ def attend_routed_selection(
         single_prefill
         and pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
     )
-    if single_prefill or (
-        num_tokens <= 64 and not has_shared_copy(num_tokens, num_requests)
-    ):
-        chunk = num_tokens
-    else:
-        chunk = chunk_tokens(num_tokens)
+    chunk = num_tokens if single_prefill else chunk_tokens(num_tokens)
     if routes is None:
-        gather = gather_operands(
-            selection, cu_q_lens, kv_lens, chunk, sampled=sampled_prefill
-        )
+        gather = gather_operands(selection, cu_q_lens, kv_lens, chunk)
         outputs, _ = attend_selection(
             operands, params, gather, return_gathered, None
         )
@@ -459,11 +479,15 @@ def call_params(
     BF16_TILE_ROWS."""
     num_tokens, num_heads, _ = q.shape
     heads = -(-num_heads // BF16_TILE_ROWS) * BF16_TILE_ROWS
+    streaming = num_tokens <= MAX_KERNEL_TOKENS and not has_shared_copy(
+        num_tokens, num_requests
+    )
     layout, group = step_shape(
         num_tokens=num_tokens,
         num_requests=num_requests,
         num_heads=heads,
         has_records=main != MAIN_NONE,
+        streaming=streaming,
     )
     if (
         main == MAIN_NONE
@@ -481,18 +505,12 @@ def call_params(
         group=group,
         has_windows=windows is not None,
         layout=layout,
+        streaming=streaming,
         main=main,
         writes_keys=False,
         chunk_tokens=num_tokens,
         sm_scale_log2=sm_scale * LOG2E,
         has_previous=False,
-        use_prefill_schedule=(
-            main in (MAIN_WORDS, MAIN_KEYS)
-            and (num_tokens, num_requests, num_heads) == PREFILL_SHAPE
-            and windows is None
-            and layout == ONE_RUN
-            and group == MAX_TOKENS_PER_STEP
-        ),
     )
 
 
@@ -623,10 +641,21 @@ def check_records(
         check_indices(selection.topk_indices, num_tokens)
     if gathered is not None:
         rows = num_tokens * RECORD_SLOTS
+        if gathered.packed:
+            valid = num_tokens <= MAX_KERNEL_TOKENS and gathered.keys.shape == (
+                num_tokens,
+                RECORD_SLOTS,
+                RECORD_WORDS,
+            )
+        else:
+            valid = (
+                gathered.keys.shape == (rows, HEAD_DIM)
+                and gathered.keys.dtype == FP8_DTYPE
+            )
         if (
-            gathered.keys.shape != (rows, HEAD_DIM)
-            or gathered.keys.dtype != FP8_DTYPE
+            not valid
             or gathered.scales.shape != (rows,)
+            or gathered.scales.dtype != jnp.float32
         ):
             raise ValueError(
                 "gathered must come from a selection call on the same tokens;"

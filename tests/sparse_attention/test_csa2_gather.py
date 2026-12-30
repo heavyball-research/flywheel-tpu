@@ -255,6 +255,32 @@ def test_csa2_gather(param):
     check_gathered(case, *run_gather(case, case.selection.block_table))
 
 
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_csa2_packed_reuse(ratio):
+    """Short sparse runs keep the packed words, including holes and padding."""
+    case = make_csa2_case(
+        Csa2Param(
+            (6,) * 15 + (2,),
+            (2048,) * 16,
+            padded_tokens=4,
+            compress_ratio=ratio,
+            page_records=256 // ratio,
+        )
+    )
+    out, gathered = csa2_attention(
+        *case.operands(),
+        sm_scale=SM_SCALE,
+        selection=Csa2Selection(*case.selection.operands()),
+        return_gathered=True,
+    )
+    assert gathered.keys.dtype == jnp.int32
+    check_gathered(case, np.asarray(gathered.keys), np.asarray(gathered.scales))
+    reused = csa2_attention(
+        *case.operands(), sm_scale=SM_SCALE, gathered=gathered
+    )
+    np.testing.assert_array_equal(out, reused)
+
+
 def test_csa2_routed_gather_padding():
     """A masked-dense prefix must not shorten the following sparse request."""
     if pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X:
