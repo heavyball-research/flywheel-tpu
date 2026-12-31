@@ -25,10 +25,15 @@
 
 from typing import Annotated
 
+import jax
 import jax.numpy as jnp
 import pydantic
 from jax.experimental import pallas as pl
 
+from flywheel_tpu.block_heuristics_config import (
+    choose_mla_prefill_config,
+    get_mla_prefill_cost_constants,
+)
 from flywheel_tpu.core.tpu import (
     BF16_BYTES,
     BF16_TILE_ROWS,
@@ -37,6 +42,7 @@ from flywheel_tpu.core.tpu import (
     NUM_SUBLANES,
 )
 from flywheel_tpu.softmax_attention.config import next_pow2, vmem_limit_bytes
+from flywheel_tpu.softmax_attention.dispatch import get_device_variant_name
 from flywheel_tpu.softmax_attention.mla.kernels.decode import (
     CACHE_ROW_DIM,
     LATENT_DIM,
@@ -130,7 +136,7 @@ def mla_prefill_vmem_bytes(
     )
 
 
-def default_mla_prefill_config(
+def _legacy_default_mla_prefill_config(
     *,
     num_heads: int,
     page_size: int,
@@ -184,3 +190,67 @@ def default_mla_prefill_config(
                 f" the {vmem_limit_bytes()}-byte VMEM limit at a one-token q"
                 f" block and a {block_kv}-token kv block."
             )
+
+
+# The Pallas interpreter has no chip to query, so it uses v6e's constants, as
+# vmem_limit_bytes uses v6e's limit.
+INTERPRET_CHIP = "TPU v6e"
+
+
+def _default_chip() -> str:
+    """The chip the default config plans for."""
+    if jax.default_backend() == "tpu":
+        return get_device_variant_name()
+    return INTERPRET_CHIP
+
+
+def default_mla_prefill_config(
+    *,
+    num_heads: int,
+    page_size: int,
+    pages_per_seq: int,
+    cache_dtype: jnp.dtype,
+    return_lse: bool,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    batch: int | None = None,
+    num_tokens: int | None = None,
+) -> MlaPrefillConfig:
+    """The config of one build: the (block_q, block_kv, row_groups) that the
+    chip's cost model and the workload prior make average-optimal when cost
+    constants are available, else the target block and row group of the
+    max_seqlen rule.
+
+    batch is the number of requests and num_tokens the call's total query
+    tokens; both are static in a compiled call. Without them the cost model
+    has no mean chunk and the max_seqlen rule picks the config, as it does
+    for a chip or dtype with no cost constants.
+    """
+    if batch is not None and num_tokens is not None:
+        constants = get_mla_prefill_cost_constants(
+            _default_chip(), jnp.dtype(cache_dtype).name
+        )
+        if constants is not None:
+            config = choose_mla_prefill_config(
+                constants,
+                num_heads=num_heads,
+                page_size=page_size,
+                pages_per_seq=pages_per_seq,
+                cache_dtype=cache_dtype,
+                return_lse=return_lse,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                batch=batch,
+                num_tokens=num_tokens,
+            )
+            if config is not None:
+                return config
+    return _legacy_default_mla_prefill_config(
+        num_heads=num_heads,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        cache_dtype=cache_dtype,
+        return_lse=return_lse,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+    )

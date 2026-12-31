@@ -52,6 +52,14 @@ import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 
+from flywheel_tpu.block_heuristics_config import (
+    choose_bwd_config,
+    choose_contiguous_kvcache_config,
+    choose_fwd_block_config,
+    choose_fwd_varlen_block_config,
+    choose_packed_kvcache_config,
+    choose_paged_block_sizes,
+)
 from flywheel_tpu.core.tiling import round_up
 from flywheel_tpu.core.tpu import BF16_TILE_ROWS, MXU_COLUMNS, NUM_LANES
 from flywheel_tpu.softmax_attention.config import (
@@ -634,6 +642,38 @@ def resolve_kvcache_config(
     num_kv_heads, head_dim = merged_cache_view(
         num_kv_heads, head_dim, is_packed=is_head_dim_packed
     )
+    # The packed cost model prices each candidate at its prior-weighted mean
+    # time. It takes precedence over the tuned table and declines outside its
+    # supported domain, leaving the tuned entry and the packed default as
+    # fallbacks. A head_dim-packed cache stays on the tuned/default chain
+    # below.
+    calibrated_config = None
+    if not is_head_dim_packed:
+        if merged_cache and query_tokens == 1 and page_size is not None:
+            calibrated_config = choose_packed_kvcache_config(
+                batch=batch,
+                page_size=page_size,
+                capacity=capacity,
+                num_query_heads=num_query_heads,
+                num_kv_heads=tuned_key_heads,
+                head_dim=tuned_key_head_dim,
+                dtype=dtype,
+                append=append,
+                device_name=get_device_name(),
+            )
+        elif not merged_cache and query_tokens == 1 and page_size is None:
+            calibrated_config = choose_contiguous_kvcache_config(
+                batch=batch,
+                page_size=page_size,
+                capacity=capacity,
+                num_query_heads=num_query_heads,
+                num_kv_heads=tuned_key_heads,
+                head_dim=tuned_key_head_dim,
+                dtype=dtype,
+                append=append,
+                device_name=get_device_name(),
+                sliding_window=variant.window[0],
+            )
     # Note (david): only a merged-cache decode, one query token a row, takes
     # the packed default. A window folds its tokens into the query rows, and
     # the packed step's score tiles, which the VMEM model leaves out, grow
@@ -664,7 +704,9 @@ def resolve_kvcache_config(
         sliding_window=variant.window[0],
         return_lse=variant.return_lse,
     )
-    if tuned_config is not None:
+    if calibrated_config is not None:
+        config = calibrated_config
+    elif tuned_config is not None:
         config = tuned_config
     elif packed_default is not None:
         config = packed_default
@@ -734,6 +776,28 @@ def resolve_bwd_config(
             return_lse=False,
         )
     if tuned_config is None:
+        # The exact table wins; on a miss the cost model covers the reduced
+        # sequence-dependent lattice, and only shapes outside its supported
+        # domain take the analytic blocks. The cost model is head-major, MHA
+        # and zero-offset only, like the bwd table itself.
+        heuristic_config = (
+            choose_bwd_config(
+                num_heads=num_heads,
+                q_seq_len=q_seq_len,
+                kv_seq_len=kv_seq_len,
+                head_dim=head_dim_qk,
+                head_dim_v=head_dim_v,
+                causal=causal,
+                causal_offset=causal_offset,
+                token_major=token_major,
+                device_name=get_device_name(),
+                dtype=jnp.dtype(q.dtype).name,
+            )
+            if variant.matches_tuned_table and not is_gqa
+            else None
+        )
+        if heuristic_config is not None:
+            return heuristic_config
         block_q = default_bwd_block(q_seq_len)
         block_kv = default_bwd_block(kv_seq_len)
         block_sizes = BlockSizes(
@@ -1322,6 +1386,8 @@ def get_kernel(
     head_dim_v: int,
     varlen_max_seqlen_kv: int | None = None,
     varlen_max_seqlen_q: int | None = None,
+    varlen_num_tokens: int | None = None,
+    varlen_nseqs: int | None = None,
     token_major: bool = False,
     kernel_batch: int | None = None,
     blocks_override: tuple[int, int, int, int] | None = None,
@@ -1381,45 +1447,112 @@ def get_kernel(
         )
     else:
         transposed_pv = False
+        # An explicit blocks_override wins. Otherwise the cost model may pick
+        # the blocks, tiles and layout, but only when the caller pinned
+        # nothing. Dense builds use the equal-length model; ragged batches use
+        # the separate one and need the packed total and sequence count, both
+        # compile-time static. Each declines outside its supported domain, and
+        # the analytic rule below stays the fallback.
+        heuristic = None
         if blocks_override is None:
-            block_sizes = default_block_sizes(
-                seqlen_q,
-                seqlen_kv,
-                varlen_max_seqlen_kv,
-                varlen_max_seqlen_q,
-                window_size=variant.window_size,
-                head_dim=head_dim,
-            )
-            if is_varlen and varlen_uses_mxu_pipeline(
-                block_sizes=block_sizes,
-                head_dim=head_dim,
-                head_dim_v=head_dim_v,
-                transposed_pv=False,
+            if not is_varlen:
+                heuristic = choose_fwd_block_config(
+                    num_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    seqlen_q=seqlen_q,
+                    seqlen_kv=seqlen_kv,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    causal=variant.causal,
+                    token_major=token_major,
+                    kernel_batch=kernel_batch,
+                    heads_outer_batch=heads_outer_batch,
+                    return_lse=variant.return_lse,
+                    varlen_max_seqlen_kv=varlen_max_seqlen_kv,
+                    window_size=variant.window_size,
+                    causal_offset=variant.causal_offset,
+                    softcap=variant.softcap,
+                    has_sinks=variant.has_sinks,
+                    chip=get_device_variant_name(),
+                    dtype="bfloat16",
+                )
+            elif (
+                varlen_num_tokens is not None
+                and varlen_nseqs is not None
+                and seqlen_q == seqlen_kv
             ):
-                gqa_fold = varlen_gqa_fold(
-                    num_heads // num_kv_heads, token_major
-                )
-                block_sizes = dataclasses.replace(
-                    block_sizes,
-                    block_q=max(
-                        block_sizes.block_q,
-                        pow2_fragment_tokens(
-                            MXU_TARGET_ROWS, gqa_fold, rounds_up=True
-                        ),
+                # Supported chips run the dot_general loop, so the pick
+                # reaches the kernel unchanged. An MXU-capable chip has no
+                # varlen cost constants; the pipeline's own block sizing
+                # (_resolve_mxu_pipeline) still owns the final blocks and
+                # resets head_fold there.
+                heuristic = choose_fwd_varlen_block_config(
+                    num_tokens=varlen_num_tokens,
+                    nseqs=varlen_nseqs,
+                    num_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    causal=variant.causal,
+                    max_seqlen=max(
+                        varlen_max_seqlen_kv or 0, varlen_max_seqlen_q or 0
                     ),
+                    padded_total=seqlen_q,
+                    chip=get_device_variant_name(),
+                    dtype="bfloat16",
                 )
-        else:
-            # Note (david): the caller already padded both axes to multiples of
-            # these blocks, and the kernel build rejects infeasible tiles.
-            block_q, block_kv, block_q_compute, block_kv_compute = (
-                blocks_override
-            )
+        if heuristic is not None:
             block_sizes = BlockSizes(
-                block_q=block_q,
-                block_kv=block_kv,
-                block_kv_compute=block_kv_compute,
-                block_q_compute=block_q_compute,
+                block_q=heuristic.block_q,
+                block_kv=heuristic.block_kv,
+                block_kv_compute=heuristic.block_kv_compute,
+                block_q_compute=heuristic.block_q_compute,
+                num_stages=heuristic.num_stages,
+                qkv_layout=QKVLayout[heuristic.qkv_layout.upper()],
             )
+            head_fold = heuristic.head_fold
+            transposed_pv = heuristic.transposed_pv
+        else:
+            if blocks_override is None:
+                block_sizes = default_block_sizes(
+                    seqlen_q,
+                    seqlen_kv,
+                    varlen_max_seqlen_kv,
+                    varlen_max_seqlen_q,
+                    window_size=variant.window_size,
+                    head_dim=head_dim,
+                )
+                if is_varlen and varlen_uses_mxu_pipeline(
+                    block_sizes=block_sizes,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    transposed_pv=False,
+                ):
+                    gqa_fold = varlen_gqa_fold(
+                        num_heads // num_kv_heads, token_major
+                    )
+                    block_sizes = dataclasses.replace(
+                        block_sizes,
+                        block_q=max(
+                            block_sizes.block_q,
+                            pow2_fragment_tokens(
+                                MXU_TARGET_ROWS, gqa_fold, rounds_up=True
+                            ),
+                        ),
+                    )
+            else:
+                # Note (david): the caller already padded both axes to
+                # multiples of these blocks, and the kernel build rejects
+                # infeasible tiles.
+                block_q, block_kv, block_q_compute, block_kv_compute = (
+                    blocks_override
+                )
+                block_sizes = BlockSizes(
+                    block_q=block_q,
+                    block_kv=block_kv,
+                    block_kv_compute=block_kv_compute,
+                    block_q_compute=block_q_compute,
+                )
         # Note (david): only varlen has a fold table of its own, so a dense
         # build that missed the tuned configs runs unfolded. The kernel folds
         # varlen only on square physical blocks, which chunked prefill breaks
@@ -1427,6 +1560,9 @@ def get_kernel(
         # but serves token-major too: the fold amortizes per-head step costs the
         # layout does not change, and halving it until it divides the per-row
         # num_heads keeps a token-major group inside one batch row.
+        # This rule runs after either model, so a model pick keeps its blocks,
+        # tiles and layout but its head fold is replaced here (a dense build
+        # stays unfolded).
         if (
             not is_varlen
             or num_heads != num_kv_heads
@@ -1624,7 +1760,7 @@ def resolve_paged_block_sizes(
     left window bound size the tiles. A pinned block_sizes is only checked
     against the VMEM budget.
     """
-    num_q_heads, total_q, _ = q.shape
+    num_q_heads, total_q, q_head_dim = q.shape
     # Note (david): the kernel computes at the cache's row width, q's head_dim
     # or, on a head_dim-packed cache, the packed row's.
     *_, head_dim = kv_cache.shape
@@ -1637,6 +1773,32 @@ def resolve_paged_block_sizes(
     # Note (david): the bounds key the tile cache, so power-of-two buckets keep
     # a wobbling longest sequence on one build. The caps hold because no q
     # block passes the 128-padded buffer and no sequence outgrows its table row.
+    if block_sizes is None:
+        # The cost model prices the tiles of every legal build from
+        # compile-time constants only and returns None when no constants are
+        # available or the shape is off-domain; the analytic rule above stays
+        # the fallback. It takes q's head_dim (not the cache's packed row
+        # width), so a head_dim-packed cache stays outside the standard-row
+        # domain.
+        chosen = choose_paged_block_sizes(
+            total_q=total_q,
+            nseqs=jnp.shape(block_table)[0],
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_size=page_size,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=q_head_dim,
+            has_window=variant.window[0] is not None,
+            causal=variant.causal,
+            return_lse=variant.return_lse,
+            rotary_dtype=None if rotary_dtype is None else str(rotary_dtype),
+            kv_dtype=str(kv_cache.dtype),
+            capacity=capacity,
+            device_name=get_device_name(),
+        )
+        if chosen is not None:
+            return chosen
     return resolve_paged_tiles(
         max_seqlen_q_bucket=min(
             next_pow2(max_seqlen_q), round_up(total_q, NUM_LANES)

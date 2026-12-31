@@ -27,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.core.tiling import round_up
 from flywheel_tpu.core.tpu import BF16_TILE_ROWS, F32_BYTES
+from flywheel_tpu import block_heuristics_config as block_heuristics
 from flywheel_tpu.linear_attention.kda import (
     compute_conv1d,
     compute_kda,
@@ -1157,8 +1158,8 @@ def fused_conv1d_kda(
     # Note (david): 128 is the widest tile no slower than 64 at every measured
     # v6e shape; wider tiles win 3-9% on long sequences but lose on short
     # ones, whose tail tile runs its chunks without cross-chunk overlap.
-    mixed_tile_size: int = 128,
-    compute_chunk_size: int = 64,
+    mixed_tile_size: int | None = None,
+    compute_chunk_size: int | None = None,
     lower_bound: float | None = None,
     beta_is_activated: bool = False,
     track_indices: jax.Array | None = None,
@@ -1466,6 +1467,38 @@ def launch_fused_conv1d_kda(
         raise TypeError(f"g must be bfloat16, got {g.dtype}")
     if qkv.ndim != 2 or qkv.shape[0] == 0:
         raise ValueError("qkv must be a nonempty [tokens, dim] array")
+    # Choose the prefill tile and math chunk from static shapes only. An
+    # explicit caller wins; outside the supported domain and outside plain
+    # prefill the defaults are used.
+    if num_spec_tokens or replay_window:
+        # Speculative-verify and replay builds keep the caller's knobs or the
+        # kernel defaults.
+        mixed_tile_size = (
+            block_heuristics.KDA_DEFAULT_TILE
+            if mixed_tile_size is None
+            else mixed_tile_size
+        )
+        compute_chunk_size = (
+            block_heuristics.KDA_DEFAULT_CHUNK
+            if compute_chunk_size is None
+            else compute_chunk_size
+        )
+    else:
+        mixed_tile_size, compute_chunk_size = (
+            block_heuristics.resolve_kda_block_sizes(
+                num_tokens=qkv.shape[0],
+                nseqs=state_indices.size,
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                mixed_tile_size=mixed_tile_size,
+                compute_chunk_size=compute_chunk_size,
+                dtype=qkv.dtype.name,
+            )
+        )
+
     snapshots = None
     if track_indices is not None or track_end is not None:
         if track_indices is None or track_end is None:

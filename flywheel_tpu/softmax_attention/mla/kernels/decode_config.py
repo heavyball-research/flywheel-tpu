@@ -32,6 +32,12 @@ import jax.numpy as jnp
 import pydantic
 from jax.experimental import pallas as pl
 
+from flywheel_tpu.block_heuristics_config import (
+    MLA_DECODE_MAX_ITEMS_PER_STEP as MAX_ITEMS_PER_STEP,
+    MLA_DECODE_TARGET_STEP_TOKENS as TARGET_STEP_TOKENS,
+    choose_mla_decode_config,
+    get_mla_cost_constants,
+)
 from flywheel_tpu.core.tpu import (
     BF16_BYTES,
     BF16_TILE_ROWS,
@@ -72,9 +78,11 @@ MAX_BLOCK_KV = {"TPU v6e": 1024, "TPU v7": 2048}
 # Note (david): the Pallas interpreter has no chip to ask, so it takes v6e's
 # blocks, as vmem_limit_bytes takes v6e's limit.
 INTERPRET_CHIP = "TPU v6e"
-# Note (david): longer steps and more items a step stopped paying off.
-TARGET_STEP_TOKENS = 16384
-MAX_ITEMS_PER_STEP = 8
+# A row-bound single-request decode at many rows and a small block bound
+# keeps the max_seqlen rule, since the cost model has no constants for that
+# many rows.
+SINGLE_REQUEST_MANY_ROWS = 64
+SINGLE_REQUEST_LARGE_BLOCK_BOUND = 4096
 # Note (david): the rest of the VMEM limit is Mosaic's room for a step's score
 # temporaries.
 VMEM_BUDGET_FRACTION = 0.75
@@ -177,7 +185,36 @@ def mla_vmem_bytes(
     )
 
 
-def default_mla_config(
+def mla_smem_bytes(
+    config: MlaDecodeConfig,
+    *,
+    batch: int,
+    page_size: int,
+    pages_per_seq: int,
+) -> int:
+    """SMEM bytes of the call's scalar prefetch arrays at config.
+
+    The schedule (max_items + 1 int32), then kv_lens (batch int32), then the
+    flat block table (batch * pages_per_seq int32) are the kernel's SMEM
+    operands. The count leaves out Mosaic's small fixed SMEM use, which
+    SMEM_BUDGET_FRACTION leaves room for.
+    """
+    block_kv, items_per_step = config.block_kv, config.items_per_step
+    blocks_per_request = pl.cdiv(pages_per_seq * page_size, block_kv)
+    max_items = (
+        pl.cdiv(batch * blocks_per_request, items_per_step) * items_per_step
+    )
+    return 4 * (max_items + 1 + batch + batch * pages_per_seq)
+
+
+def _default_chip() -> str:
+    """The chip the default config plans for."""
+    if jax.default_backend() == "tpu":
+        return get_device_variant_name()
+    return INTERPRET_CHIP
+
+
+def _legacy_default_mla_config(
     *,
     batch: int,
     page_size: int,
@@ -203,10 +240,7 @@ def default_mla_config(
     if tuned is not None:
         target_block_kv, max_items_per_step = tuned
     else:
-        if jax.default_backend() == "tpu":
-            chip = get_device_variant_name()
-        else:
-            chip = INTERPRET_CHIP
+        chip = _default_chip()
         if chip not in MAX_BLOCK_KV:
             raise NotImplementedError(
                 f"flash_mla_decode has no default config for {chip}."
@@ -274,3 +308,75 @@ def default_mla_config(
             )
         else:
             target_block_kv //= 2
+
+
+def _single_request_many_rows(
+    *, batch: int, query_tokens: int, num_query_rows: int, bound: int
+) -> bool:
+    """Whether the call is a row-bound single-request decode."""
+    return (
+        batch == 1
+        and query_tokens == 1
+        and num_query_rows >= SINGLE_REQUEST_MANY_ROWS
+        and bound <= SINGLE_REQUEST_LARGE_BLOCK_BOUND
+    )
+
+
+def default_mla_config(
+    *,
+    batch: int,
+    page_size: int,
+    pages_per_seq: int,
+    num_query_rows: int,
+    query_tokens: int,
+    cache_dtype: jnp.dtype,
+    return_lse: bool,
+    max_seqlen_k: int,
+) -> MlaDecodeConfig:
+    """The config of one build: the block that minimizes the chip's
+    prior-weighted cost when cost constants are available, else the target
+    block and items cap of its tuned_configs.json entry, else the chip's
+    block for max_seqlen_k, the call's bound on kv_lens.
+
+    A batch's lengths are runtime data, so with cost constants the choice
+    minimizes the prior's weighted average cost over them instead of one
+    length's cost; the block is fitted to the pages and the constants' VMEM
+    fraction. The tuned table serves a chip or dtype with no cost constants,
+    where it still beats the max_seqlen rule. A single-request many-row
+    decode keeps the max_seqlen rule.
+    """
+    bound = max(MIN_BLOCK_KV, next_pow2(max_seqlen_k))
+    # A row-bound single-request decode keeps the max_seqlen rule without
+    # consulting or warning about the cost model.
+    if not _single_request_many_rows(
+        batch=batch,
+        query_tokens=query_tokens,
+        num_query_rows=num_query_rows,
+        bound=bound,
+    ):
+        constants = get_mla_cost_constants(
+            _default_chip(), jnp.dtype(cache_dtype).name
+        )
+        if constants is not None:
+            config = choose_mla_decode_config(
+                constants,
+                batch=batch,
+                page_size=page_size,
+                pages_per_seq=pages_per_seq,
+                num_query_rows=num_query_rows,
+                query_tokens=query_tokens,
+                cache_dtype=cache_dtype,
+                return_lse=return_lse,
+            )
+            if config is not None:
+                return config
+    return _legacy_default_mla_config(
+        batch=batch,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        num_query_rows=num_query_rows,
+        query_tokens=query_tokens,
+        cache_dtype=cache_dtype,
+        return_lse=return_lse,
+        max_seqlen_k=max_seqlen_k,
+    )
